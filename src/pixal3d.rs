@@ -299,8 +299,7 @@ fn show_body(ui: &mut egui::Ui, state: &mut Pixal3DState, current_image: Option<
             "Extract from the last run",
             None,
             |ui| {
-                let extract = egui::Button::new(RichText::new("Extract GLB").color(TEXT()))
-                    .corner_radius(CornerRadius::same(10));
+                let extract = egui::Button::new(RichText::new("Extract GLB").color(TEXT())).corner_radius(crate::PILL);
                 if ui.add_enabled(!state.running, extract).clicked() {
                     state.status = "Pixal3D runtime not installed — Extract GLB unavailable".into();
                     state.status_err = true;
@@ -312,7 +311,7 @@ fn show_body(ui: &mut egui::Ui, state: &mut Pixal3DState, current_image: Option<
     // --- Generate (primary), after the settings like Z-Image. ---
     let gen_btn = egui::Button::new(RichText::new("Generate 3D").color(Color32::WHITE).strong())
         .fill(ACCENT1())
-        .corner_radius(CornerRadius::same(12));
+        .corner_radius(crate::PILL);
     let enabled = !state.running && current_image.is_some();
     if ui.add_enabled_ui(enabled, |ui| ui.add_sized(egui::vec2(ui.available_width(), 34.0), gen_btn)).inner.clicked() {
         start_generate(state, ui.ctx(), current_image);
@@ -447,7 +446,7 @@ fn settings_popup(anchor: &egui::Response, state: &mut Pixal3DState) {
                         let setup =
                             egui::Button::new(RichText::new("Setup Requirements").color(Color32::WHITE))
                                 .fill(Color32::from_rgb(96, 99, 105))
-                                .corner_radius(CornerRadius::same(12));
+                                .corner_radius(crate::PILL);
                         if ui
                             .add_enabled_ui(!state.running, |ui| {
                                 ui.add_sized(egui::vec2(150.0, 28.0), setup)

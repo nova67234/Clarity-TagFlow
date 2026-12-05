@@ -358,134 +358,138 @@ pub fn updates_tab(ui: &mut egui::Ui, state: &mut UpdateState, settings: &mut Se
 
     // --- App update ---
     crate::settings::section(ui, "App update", |ui| {
-        ui.label(RichText::new("Clarity TagFlow").color(TEXT()).strong());
-        ui.label(RichText::new(format!("Installed: v{CURRENT}")).color(MUTED()).size(12.0));
-        ui.add_space(4.0);
-        match &state.result {
-            Some(r) => {
-                if let Some(ri) = &r.app_latest {
-                    if is_newer(&ri.tag, CURRENT) {
-                        ui.label(RichText::new(format!("Update available — {}", ri.tag)).color(GREEN).strong());
-                        ui.add_space(4.0);
-                        if flash_button(ui, "Download from GitHub", Pill::Accent, &mut state.flash_download, FLASH_GREEN, true) {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(&ri.url));
-                        }
-                        ui.add_space(6.0);
-                        ui.label(RichText::new("What's new").color(TEXT()).strong().size(12.0));
-                        ui.add_space(2.0);
-                        notes_box(ui, "app_notes", &ri.notes, &mut state.md_cache);
-                    } else {
-                        ui.label(RichText::new("You're on the latest version.").color(MUTED()).size(12.0));
-                    }
-                } else if let Some(e) = &r.error {
-                    ui.label(RichText::new(format!("Couldn't check: {e}")).color(MUTED()).size(11.5));
+        let mut app_notes: Option<&str> = None;
+        let sub = match &state.result {
+            Some(r) => match &r.app_latest {
+                Some(ri) if is_newer(&ri.tag, CURRENT) => {
+                    app_notes = Some(&ri.notes);
+                    format!("Installed v{CURRENT} · {} available", ri.tag)
                 }
+                Some(_) => format!("Installed v{CURRENT}"),
+                None => match &r.error {
+                    Some(e) => format!("Installed v{CURRENT} · Couldn't check: {e}"),
+                    None => format!("Installed v{CURRENT}"),
+                },
+            },
+            None if checking => format!("Installed v{CURRENT} · Checking…"),
+            None => format!("Installed v{CURRENT} · Not checked yet"),
+        };
+        crate::settings::row_with(ui, "Clarity TagFlow", Some(&sub), 200.0, |ui| {
+            if let Some(r) = &state.result
+                && let Some(ri) = &r.app_latest
+            {
+                if is_newer(&ri.tag, CURRENT) {
+                    if flash_button(
+                        ui,
+                        "Download from GitHub",
+                        Pill::Accent,
+                        &mut state.flash_download,
+                        FLASH_GREEN,
+                        true,
+                    ) {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&ri.url));
+                    }
+                } else {
+                    crate::settings::status_pill(ui, "Up to date", GREEN);
+                }
+            } else if checking {
+                ui.add(egui::Spinner::new().size(16.0).color(MUTED()));
             }
-            None if checking => {
-                ui.label(RichText::new("Checking…").color(MUTED()).size(12.0));
-            }
-            None => {
-                ui.label(RichText::new("Not checked yet.").color(MUTED()).size(12.0));
-            }
+        });
+        if let Some(notes) = app_notes {
+            crate::settings::row_sep(ui);
+            ui.label(RichText::new("What's new").color(TEXT()).font(crate::settings::bold(12.5)));
+            ui.add_space(6.0);
+            notes_box(ui, "app_notes", notes, &mut state.md_cache);
         }
     });
 
     // --- ComfyUI ---
     crate::settings::section(ui, "ComfyUI", |ui| {
         let installed = state.result.as_ref().and_then(|r| r.comfy_installed.clone());
-        match &installed {
-            Some(v) => ui.label(RichText::new(format!("Installed: {v}")).color(MUTED()).size(12.0)),
-            None => ui.label(RichText::new("Not installed.").color(MUTED()).size(12.0)),
+        let latest = state.result.as_ref().and_then(|r| r.comfy_latest.clone());
+        let update_tag = match (&installed, &latest) {
+            (Some(inst), Some(lat)) if is_newer(&lat.tag, inst) => Some(lat.tag.clone()),
+            _ => None,
         };
-        // The release notes, shown below the update's progress.
-        let mut notes = None;
-        if let Some(r) = &state.result
-            && let (Some(inst), Some(latest)) = (&r.comfy_installed, &r.comfy_latest) {
-                if is_newer(&latest.tag, inst) {
-                    ui.add_space(2.0);
-                    // "Update available" line with a blue download arrow at the
-                    // right end (same icon as the Civitai panel's download) —
-                    // clicking it runs the in-place update; a spinner replaces
-                    // it while the update is running.
+        let sub = match (&installed, &update_tag) {
+            (Some(v), Some(new_tag)) => format!("Installed {v} · {new_tag} available"),
+            (Some(v), None) => format!("Installed {v}"),
+            (None, _) => "Not installed on this PC.".to_string(),
+        };
+        crate::settings::row_with(ui, "ComfyUI backend", Some(&sub), 200.0, |ui| {
+            if update_tag.is_some() {
+                if comfy_updating || (checking && state.comfy_done == Some(true)) {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Update available — {}", latest.tag)).color(GREEN).strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Also while the re-check after a successful
-                            // update runs: until it lands, the arrow would
-                            // start the same update over.
-                            if comfy_updating || (checking && state.comfy_done == Some(true)) {
-                                // In the arrow's 20-point slot, so the row
-                                // keeps its height.
-                                ui.add_sized([20.0, 20.0], egui::Spinner::new().size(18.0).color(ACCENT1()));
-                            } else {
-                                let arrow = egui::include_image!("../icons/arrow_circle_down.svg");
-                                let r = ui
-                                    .add(
-                                        egui::Image::new(arrow)
-                                            .fit_to_exact_size(egui::vec2(20.0, 20.0))
-                                            .tint(ACCENT1())
-                                            .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text("Update ComfyUI in place (keeps your models)");
-                                if r.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if r.clicked() {
-                                    do_comfy_update = true;
-                                }
-                            }
-                        });
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add(egui::Spinner::new().size(16.0).color(ACCENT1()));
+                        crate::settings::status_pill(ui, "Updating…", ACCENT1());
                     });
-                    if !latest.notes.trim().is_empty() {
-                        notes = Some(&latest.notes);
-                    }
-                } else {
-                    ui.add_space(2.0);
-                    ui.label(RichText::new("ComfyUI is up to date.").color(MUTED()).size(12.0));
+                } else if crate::scan::pill(ui, "Update ComfyUI", Pill::Accent, None, true)
+                    .on_hover_text("Update ComfyUI in place (keeps your downloaded models)")
+                    .clicked()
+                {
+                    do_comfy_update = true;
                 }
+            } else if installed.is_some() && latest.is_some() {
+                crate::settings::status_pill(ui, "Up to date", GREEN);
+            } else if installed.is_none() {
+                crate::settings::status_pill(ui, "Not installed", MUTED());
             }
+        });
+
+        let notes = latest
+            .as_ref()
+            .filter(|_| update_tag.is_some())
+            .map(|l| l.notes.as_str())
+            .filter(|n| !n.trim().is_empty());
+
         // Live progress / result of the in-place update, right under the
-        // arrow that starts it — above the notes, so it's in view.
+        // row that starts it — above the notes, so it's in view.
         if comfy_updating || state.comfy_done.is_some() {
-            ui.add_space(6.0);
+            crate::settings::row_sep(ui);
             log_box(ui, "comfy_update_log", &state.comfy_log);
             if let Some(ok) = state.comfy_done {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 let (txt, col) = if ok {
                     ("ComfyUI updated.", GREEN)
                 } else {
                     ("Update failed — see the log above.", Color32::from_rgb(220, 70, 70))
                 };
-                ui.label(RichText::new(txt).color(col).size(11.5));
+                ui.label(RichText::new(txt).color(col).size(12.0));
             }
         }
         if let Some(notes) = notes {
+            crate::settings::row_sep(ui);
+            ui.label(RichText::new("What's new").color(TEXT()).font(crate::settings::bold(12.5)));
             ui.add_space(6.0);
-            ui.label(RichText::new("What's new").color(TEXT()).strong().size(12.0));
-            ui.add_space(2.0);
             notes_box(ui, "comfy_notes", notes, &mut state.md_cache);
         }
     });
 
     // --- Footer: re-check + dismiss ---
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        if flash_button(ui, "Check now", Pill::Outline, &mut state.flash_check, FLASH_GREEN, !checking) {
-            do_check = true;
-        }
+    crate::settings::section(ui, "Actions", |ui| {
         let can_dismiss = state.result.as_ref().map(|r| r.app_update() || r.comfy_update()).unwrap_or(false);
-        if can_dismiss {
-            ui.add_space(8.0);
-            if flash_button(ui, "Dismiss", Pill::Outline, &mut state.flash_dismiss, FLASH_RED, true) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if flash_button(ui, "Check now", Pill::Outline, &mut state.flash_check, FLASH_GREEN, !checking) {
+                do_check = true;
+            }
+            if can_dismiss
+                && flash_button(ui, "Dismiss badge", Pill::Outline, &mut state.flash_dismiss, FLASH_RED, true)
+            {
                 do_dismiss = true;
             }
-        }
-        if checking {
-            ui.add_space(6.0);
-            ui.label(RichText::new("checking…").color(MUTED()).size(11.0));
-        }
+            if checking {
+                ui.add(egui::Spinner::new().size(14.0).color(MUTED()));
+                ui.label(RichText::new("Checking GitHub…").color(MUTED()).size(12.0));
+            }
+        });
+        crate::settings::hint(
+            ui,
+            "App updates open the GitHub release page. ComfyUI updates in place while keeping your downloaded models.",
+        );
     });
-    hint(ui, "Clarity TagFlow updates link to the GitHub download. ComfyUI updates in place, keeping your downloaded models.");
 
     if do_check {
         state.start_check(ui.ctx());
@@ -494,14 +498,15 @@ pub fn updates_tab(ui: &mut egui::Ui, state: &mut UpdateState, settings: &mut Se
         state.start_comfy_update(ui.ctx());
     }
     if do_dismiss
-        && let Some(r) = &state.result {
-            if let Some(ri) = &r.app_latest {
-                settings.dismissed_app_version.clone_from(&ri.tag);
-            }
-            if let Some(ri) = &r.comfy_latest {
-                settings.dismissed_comfy_version.clone_from(&ri.tag);
-            }
+        && let Some(r) = &state.result
+    {
+        if let Some(ri) = &r.app_latest {
+            settings.dismissed_app_version.clone_from(&ri.tag);
         }
+        if let Some(ri) = &r.comfy_latest {
+            settings.dismissed_comfy_version.clone_from(&ri.tag);
+        }
+    }
 }
 
 /// The release notes box's height once the notes are longer than that.
@@ -524,10 +529,10 @@ fn notes_box(
     let body = text.trim();
     let body = if body.is_empty() { "(no notes provided)" } else { body };
     egui::Frame::new()
-        .fill(PANEL())
-        .corner_radius(CornerRadius::same(22))
-        .inner_margin(Margin::same(8))
-        .stroke(Stroke::new(1.0_f32, EDGE()))
+        .fill(crate::settings::well_fill())
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(10))
+        .stroke(Stroke::new(1.0_f32, crate::settings::hairline()))
         .show(ui, |ui| {
             egui::ScrollArea::both()
                 .id_salt(id)
@@ -655,9 +660,9 @@ fn note_sections(body: &str) -> Vec<(Option<egui::Color32>, &str)> {
 fn log_box(ui: &mut egui::Ui, id: &str, lines: &[String]) {
     egui::Frame::new()
         .fill(crate::theme::console_bg())
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(8))
-        .stroke(Stroke::new(1.0_f32, EDGE()))
+        .stroke(Stroke::new(1.0_f32, crate::settings::hairline()))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(id)
@@ -673,12 +678,6 @@ fn log_box(ui: &mut egui::Ui, id: &str, lines: &[String]) {
                     }
                 });
         });
-}
-
-/// A small muted explanatory line (mirrors settings::hint).
-fn hint(ui: &mut egui::Ui, text: &str) {
-    ui.add_space(4.0);
-    ui.label(RichText::new(text).color(MUTED()).size(11.0));
 }
 
 /// A Create Backup–style button: Find Issues' pill (`kind`, src/scan.rs);

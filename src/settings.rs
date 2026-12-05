@@ -389,7 +389,9 @@ pub fn show(
         return;
     }
 
-    let mut want_close = false;
+    let mut want_close = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        && !egui::Popup::is_any_open(ctx)
+        && !ctx.egui_wants_keyboard_input();
     // One fixed window size for every tab (clamped only to the screen so it
     // still fits small displays) — the size never follows a tab's content.
     let (win_w, win_h) = settings_window_size(ctx.content_rect());
@@ -406,7 +408,6 @@ pub fn show(
         .frame(fresh_window_frame())
         .fixed_size(egui::vec2(win_w, win_h))
         .show(ctx, |ui| {
-
             // Pill-ish inputs everywhere (text fields, buttons, combos) — the
             // rounded-10 look the FTP Server fields established, applied
             // window-wide so every tab's boxes match.
@@ -419,15 +420,15 @@ pub fn show(
             visuals.widgets.open.corner_radius = radius;
 
             // Two columns: a left sidebar (gear + "Settings" title over a
-            // vertical tab list) and the active tab's body on the right, with
-            // the close button in its top-right corner. A hairline divider
-            // between them spans the window's full height.
+            // vertical tab list) and the active tab's header + body on the
+            // right. A hairline divider between them spans the window's full
+            // height.
             let row = ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
 
                 // --- Sidebar ---
                 ui.vertical(|ui| {
-                    ui.set_width(136.0);
+                    ui.set_width(SIDEBAR_W);
                     // The title as Find Issues has it: bold, a muted icon
                     // beside it.
                     ui.horizontal(|ui| {
@@ -447,41 +448,72 @@ pub fn show(
                     ui.add_space(12.0);
 
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    tab_button(ui, settings, SettingsTab::General, "General", false);
-                    tab_button(ui, settings, SettingsTab::Appearance, "Appearance", false);
-                    tab_button(ui, settings, SettingsTab::AiModel, "AI Model", false);
-                    tab_button(ui, settings, SettingsTab::Link, "Link", false);
-                    tab_button(ui, settings, SettingsTab::Ftp, "FTP/FTPS", false);
-                    // The Updates tab carries a small red dot when an update is waiting.
                     let update_waiting = update.badge(settings);
-                    tab_button(ui, settings, SettingsTab::Updates, "Updates", update_waiting);
+                    tab_button(
+                        ui,
+                        settings,
+                        SettingsTab::General,
+                        "General",
+                        TabDot::None,
+                    );
+                    tab_button(
+                        ui,
+                        settings,
+                        SettingsTab::Appearance,
+                        "Appearance",
+                        TabDot::None,
+                    );
+                    tab_button(
+                        ui,
+                        settings,
+                        SettingsTab::AiModel,
+                        "AI Model",
+                        TabDot::None,
+                    );
+                    tab_button(
+                        ui,
+                        settings,
+                        SettingsTab::Link,
+                        "Link",
+                        TabDot::None,
+                    );
+                    tab_button(
+                        ui,
+                        settings,
+                        SettingsTab::Ftp,
+                        "FTP / FTPS",
+                        TabDot::None,
+                    );
+                    tab_button(
+                        ui,
+                        settings,
+                        SettingsTab::Updates,
+                        "Updates",
+                        if update_waiting { TabDot::Alert } else { TabDot::None },
+                    );
                 });
-                ui.add_space(16.0);
+                ui.add_space(SIDEBAR_GAP);
 
                 // --- Content ---
                 ui.vertical(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if ui
-                            .add(egui::Button::image(
-                                egui::Image::new(egui::include_image!("../icons/close.svg"))
-                                    .fit_to_exact_size(egui::vec2(24.0, 24.0))
-                                    .tint(TEXT()),
-                            ).frame(false))
-                            .on_hover_text("Close")
-                            .clicked()
-                        {
-                            want_close = true;
-                        }
-                    });
-                    ui.add_space(2.0);
+                    let (title, subtitle) = match settings.tab {
+                        SettingsTab::General => ("General", "Workspace behaviour, thumbnails, video playback, and file safety."),
+                        SettingsTab::Appearance => ("Appearance", "Layout mode, interface scale, colour themes, and chat readability."),
+                        SettingsTab::AiModel => ("AI Model", "Local chat & vision models, work assistant, and neural voice."),
+                        SettingsTab::Link => ("Link", "Share models, GPU power, and files across PCs on your local network."),
+                        SettingsTab::Ftp => ("FTP / FTPS", "Browse and tag image libraries hosted on a remote FTP server."),
+                        SettingsTab::Updates => ("Updates", "Check for Clarity TagFlow releases and update ComfyUI in place."),
+                    };
+                    if tab_header(ui, title, subtitle) {
+                        want_close = true;
+                    }
 
                     // The body fills the window's fixed height exactly (no
                     // shrinking to content) and scrolls when a tab is taller;
-                    // the sidebar and close button stay pinned.
-                    // Push the scrollbar into the window's margin so it rides
-                    // the edge instead of sitting on the controls.
-                    const SCROLL_GUTTER: f32 = 12.0;
-                    let mut scroll_ui = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
+                    // the sidebar and tab header stay pinned.
+                    // Push the scrollbar out to the window's edge instead of
+                    // sitting on the controls.
+                    let mut scroll_ui = window_edge_scroll_ui(ui);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(&mut scroll_ui, |ui| {
@@ -506,7 +538,7 @@ pub fn show(
             // The sidebar/content divider, full height like the sketch.
             let rect = row.response.rect;
             ui.painter().vline(
-                rect.left() + 144.0,
+                rect.left() + SIDEBAR_DIVIDER_X,
                 rect.y_range(),
                 egui::Stroke::new(1.0_f32, hairline()),
             );
@@ -517,50 +549,44 @@ pub fn show(
     settings.open = !want_close;
 }
 
-/// The General tab: the original viewer / browser / files / about sections.
+/// The General tab: workspace, viewer/browser, video, files/safety, and about.
 fn general_tab(ui: &mut egui::Ui, settings: &mut Settings) {
-    section(ui, "Interface", |ui| {
-        row(
+    section(ui, "Workspace", |ui| {
+        toggle_row(
             ui,
             "Show CPU / RAM stats",
-            Some("Live graphs in the top bar. Off is cleaner and skips the sampling."),
-            |ui| {
-                switch(ui, &mut settings.show_stats);
-            },
+            Some("Live hardware meters in the top bar. Off is cleaner and skips polling."),
+            &mut settings.show_stats,
         );
         row_sep(ui);
-        row(
+        toggle_row(
             ui,
             "Movable popups",
-            Some("Drag popups around; they remember where you leave them."),
-            |ui| {
-                switch(ui, &mut settings.movable_popups);
-            },
+            Some("Drag floating popups around and remember where you leave them."),
+            &mut settings.movable_popups,
         );
     });
 
-    section(ui, "Viewer", |ui| {
+    section(ui, "Viewer & Browser", |ui| {
         row(
             ui,
             "Prefetch radius",
-            Some("Images decoded ahead/behind the current one — smoother paging."),
+            Some("Images decoded ahead and behind the current one for smoother paging."),
             |ui| {
-                ui.spacing_mut().slider_width = 110.0;
+                ui.spacing_mut().slider_width = 128.0;
                 ui.add(
                     PillSlider::new(&mut settings.prefetch_radius, 0..=3)
                         .default_value(DEFAULT_PREFETCH_RADIUS as f64),
                 );
             },
         );
-    });
-
-    section(ui, "Browser", |ui| {
+        row_sep(ui);
         row(
             ui,
             "Thumbnail size",
-            Some("Largest height a tile can take in the list."),
+            Some("Maximum height a thumbnail tile can take in the browser list."),
             |ui| {
-                ui.spacing_mut().slider_width = 90.0;
+                ui.spacing_mut().slider_width = 112.0;
                 ui.add(
                     PillSlider::new(&mut settings.thumbnail_size, 120.0..=400.0)
                         .step_by(10.0)
@@ -570,42 +596,50 @@ fn general_tab(ui: &mut egui::Ui, settings: &mut Settings) {
             },
         );
         row_sep(ui);
-        row(
+        toggle_row(
             ui,
             "HD thumbnails",
-            Some("Crisper tiles; uses more memory and CPU."),
-            |ui| {
-                switch(ui, &mut settings.hd_thumbnails);
-            },
+            Some("Decode crisper thumbnail tiles (uses more memory and CPU)."),
+            &mut settings.hd_thumbnails,
         );
         row_sep(ui);
-        row(
+        toggle_row(
             ui,
             "Unload off-screen thumbnails",
-            Some("Frees memory as you scroll; tiles re-decode when scrolled back."),
-            |ui| {
-                switch(ui, &mut settings.unload_offscreen_thumbs);
-            },
+            Some("Free scrolled-away textures to save memory; tiles re-decode on scroll-back."),
+            &mut settings.unload_offscreen_thumbs,
         );
     });
 
-    section(ui, "Files", |ui| {
-        row(
+    section(ui, "Video playback", |ui| {
+        toggle_row(
+            ui,
+            "Loop videos",
+            Some("Restart playback from the beginning when a clip reaches the end."),
+            &mut settings.loop_video,
+        );
+        row_sep(ui);
+        toggle_row(
+            ui,
+            "Video thumbnail previews",
+            Some("Play muted looping previews on visible video tiles. Uses more CPU."),
+            &mut settings.video_thumbnail_play,
+        );
+    });
+
+    section(ui, "Files & Safety", |ui| {
+        toggle_row(
             ui,
             "Confirm before deleting",
             Some("Ask before deleting an image and its .txt sidecar."),
-            |ui| {
-                switch(ui, &mut settings.confirm_before_delete);
-            },
+            &mut settings.confirm_before_delete,
         );
         row_sep(ui);
-        row(
+        toggle_row(
             ui,
             "Live file updates",
-            Some("New images in the open folder appear as they're saved."),
-            |ui| {
-                switch(ui, &mut settings.live_file_updates);
-            },
+            Some("Watch the open folder so newly saved images appear automatically."),
+            &mut settings.live_file_updates,
         );
 
         // Only shown in builds that actually compiled in a decoder for the
@@ -614,85 +648,54 @@ fn general_tab(ui: &mut egui::Ui, settings: &mut Settings) {
         #[cfg(feature = "avif")]
         {
             row_sep(ui);
-            row(
+            toggle_row(
                 ui,
                 "Extended formats",
-                Some("AVIF / HEIC / camera raw (.dng, .arw, .cr2, .nef). Heavier decoders — slower loads."),
-                |ui| {
-                    switch(ui, &mut settings.enable_extended_formats);
-                },
+                Some("Enable AVIF, HEIC, and camera RAW (.dng, .arw, .cr2, .nef) decoders."),
+                &mut settings.enable_extended_formats,
             );
         }
-    });
-
-    section(ui, "Content", |ui| {
+        row_sep(ui);
         row(
             ui,
             "Adult-content confirmation",
-            Some(
-                "The one-time 18+ notice shown before adult-capable download \
-                 sources (Gelbooru, Danbooru, Wallhaven's NSFW purities). \
-                 Reset it on a shared machine to ask again.",
-            ),
+            Some("One-time 18+ notice for adult-capable downloaders. Reset on shared PCs."),
             |ui| {
                 if crate::age_gate::acknowledged() {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if button(ui, "Reset").clicked() {
                             crate::age_gate::reset();
                         }
-                        ui.label(
-                            egui::RichText::new("Confirmed")
-                                .color(egui::Color32::from_rgb(46, 160, 67))
-                                .size(12.0),
-                        );
+                        status_pill(ui, "Confirmed", egui::Color32::from_rgb(46, 160, 67));
                     });
                 } else {
-                    ui.label(egui::RichText::new("Not confirmed").color(MUTED()).size(12.0));
+                    status_pill(ui, "Not confirmed", MUTED());
                 }
             },
         );
     });
 
-    section(ui, "Video", |ui| {
-        row(
-            ui,
-            "Loop videos",
-            Some("Restart from the beginning when a clip ends."),
-            |ui| {
-                switch(ui, &mut settings.loop_video);
-            },
-        );
-        row_sep(ui);
-        row(
-            ui,
-            "Video thumbnail play",
-            Some("Muted looping previews on visible video tiles. Uses more CPU."),
-            |ui| {
-                switch(ui, &mut settings.video_thumbnail_play);
-            },
-        );
-    });
-
     section(ui, "About", |ui| {
-        row(ui, "Clarity TagFlow", None, |ui| {
-            ui.label(
-                egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION")))
-                    .color(MUTED())
-                    .size(12.0),
-            );
-        });
+        row(
+            ui,
+            "Clarity TagFlow",
+            Some("Native image viewer, tagger, and local AI toolbox (MIT License)."),
+            |ui| {
+                status_pill(ui, concat!("v", env!("CARGO_PKG_VERSION")), MUTED());
+            },
+        );
     });
 }
 
-/// The Appearance tab: pick the app colour theme. Changing it updates
-/// `settings.theme`; `main.rs` applies the new palette live next frame.
+/// The Appearance tab: layout, interface scaling, theme, glass backdrop, and
+/// AI chat colour overrides. Changing a theme updates `settings.theme` live.
 fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
-    section(ui, "Appearance", |ui| {
+    section(ui, "Theme & Layout", |ui| {
         row(
             ui,
             "Layout",
-            Some("Gallery hides the panels and shows the folder as a grid."),
+            Some("Panels shows browser, viewer & tags; Gallery fills the window with a grid."),
             |ui| {
                 layout_dropdown(
                     ui,
@@ -709,7 +712,7 @@ fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
         row(
             ui,
             "Interface size",
-            Some("Makes text, icons and panels bigger. Auto picks a size from your monitor's resolution."),
+            Some("Scale text, icons, and panels. Auto matches your monitor's resolution."),
             |ui| {
                 let pct = |v: f32| format!("{}%", (v * 100.0).round() as i32);
                 // `None` is Auto. A size from before the steps (not one of
@@ -744,10 +747,7 @@ fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
         row(
             ui,
             "Colour theme",
-            Some(
-                "Space and Aurora are animated; Glass is translucent; Liquid Glass frosts and bends what's \
-                 behind it. Applies instantly.",
-            ),
+            Some("Applies instantly. Space & Aurora animate; Glass & Liquid Glass are translucent."),
             |ui| {
                 // Each theme's dot: its surface, or the colour it's known by.
                 let dot = |r, g, b| Some(egui::Color32::from_rgb(r, g, b));
@@ -768,47 +768,8 @@ fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
         );
     });
 
-    // AI chat: optional custom colours for the chat's text, its icons, and the
-    // AI orb — for theme combinations where the defaults are hard to read
-    // (e.g. Aurora's bright pastel glow). Picking a colour activates the
-    // override; Reset returns to the theme's own colour. Applied live —
-    // pushed into the theme each frame from main.rs.
-    section(ui, "AI chat", |ui| {
-        row(
-            ui,
-            "Text colour",
-            Some("Your messages and the AI's replies. Pick a colour to override the theme."),
-            |ui| {
-                // The colour the chat uses without an override (near-black
-                // over Glass's Aurora glow, else the theme's text).
-                let theme_col = crate::theme::chat_aurora_ink().unwrap_or(TEXT());
-                override_pill(ui, &mut settings.ai_chat_text_enabled, &mut settings.ai_chat_text, theme_col);
-            },
-        );
-        row_sep(ui);
-        row(
-            ui,
-            "Icon colour",
-            Some("Conversation icons only — the message box keeps the theme's."),
-            |ui| {
-                let theme_col = crate::theme::chat_aurora_ink().unwrap_or(crate::theme::icon_tint(TEXT()));
-                override_pill(ui, &mut settings.ai_chat_icon_enabled, &mut settings.ai_chat_icon, theme_col);
-            },
-        );
-        row_sep(ui);
-        row(
-            ui,
-            "Orb colour",
-            Some("The glowing AI orb's accent, in the chat and the top bar."),
-            |ui| {
-                override_pill(ui, &mut settings.ai_orb_color_enabled, &mut settings.ai_orb_color, crate::theme::orb_color());
-            },
-        );
-    });
-
-    // Glass-only controls: panel brightness, background colour, backdrop
-    // animation. Hidden for the other themes, which they don't affect.
-    // Liquid Glass has the same, with a backdrop of its own.
+    // Glass-only controls sit immediately under Theme & Layout so selecting
+    // Glass or Liquid Glass reveals its backdrop options right in view.
     let liquid = settings.theme == Theme::LiquidGlass;
     if settings.theme == Theme::Glass || liquid {
         section(ui, if liquid { "Liquid Glass" } else { "Glass" }, |ui| {
@@ -816,9 +777,9 @@ fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
                 ui,
                 "Panels",
                 Some(if liquid {
-                    "Dark glass or light glass. Either way it frosts and bends what's behind it."
+                    "Dark or light frosted glass — both blur and bend what's behind them."
                 } else {
-                    "Dark is the classic glass; Light is frosted white."
+                    "Dark is classic tinted glass; Light is frosted white."
                 }),
                 |ui| {
                     pill_dropdown(
@@ -833,7 +794,7 @@ fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
             row(
                 ui,
                 "Background colour",
-                Some("Shows through the panels and fills the gutters."),
+                Some("Base colour showing through translucent panels and gutters."),
                 |ui| {
                     color_pill(ui, &mut settings.glass_bg);
                 },
@@ -843,9 +804,9 @@ fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
                 ui,
                 "Backdrop",
                 Some(if liquid {
-                    "What the glass shows off: an animation over the background colour."
+                    "Animated scene refracted behind the Liquid Glass surfaces."
                 } else {
-                    "An optional animation over the background colour."
+                    "Optional animated layer over the background colour."
                 }),
                 |ui| {
                     let options = [
@@ -865,173 +826,371 @@ fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
             );
         });
     }
+
+    // AI chat: optional custom colours for the chat's text, its icons, and the
+    // AI orb — for theme combinations where the defaults are hard to read
+    // (e.g. Aurora's bright pastel glow). Picking a colour activates the
+    // override; Reset returns to the theme's own colour. Applied live —
+    // pushed into the theme each frame from main.rs.
+    section(ui, "AI chat colours", |ui| {
+        row(
+            ui,
+            "Text colour",
+            Some("Override message text colour for better contrast on bright themes."),
+            |ui| {
+                let theme_col = crate::theme::chat_aurora_ink().unwrap_or(TEXT());
+                override_pill(ui, &mut settings.ai_chat_text_enabled, &mut settings.ai_chat_text, theme_col);
+            },
+        );
+        row_sep(ui);
+        row(
+            ui,
+            "Icon colour",
+            Some("Conversation action icons only — the composer keeps the theme's tint."),
+            |ui| {
+                let theme_col = crate::theme::chat_aurora_ink().unwrap_or(crate::theme::icon_tint(TEXT()));
+                override_pill(ui, &mut settings.ai_chat_icon_enabled, &mut settings.ai_chat_icon, theme_col);
+            },
+        );
+        row_sep(ui);
+        row(
+            ui,
+            "Orb colour",
+            Some("Accent colour for the glowing AI orb in the chat and top bar."),
+            |ui| {
+                override_pill(
+                    ui,
+                    &mut settings.ai_orb_color_enabled,
+                    &mut settings.ai_orb_color,
+                    crate::theme::orb_color(),
+                );
+            },
+        );
+    });
 }
 
-/// The AI Model tab: one-click setup of the local Gemma 4 vision model
-/// (src/llm.rs) plus the toggle that swaps the main view for the AI Chat
-/// (src/ai_chat.rs). Everything runs inside the app — the setup button just
-/// downloads the model weights.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModelFilter {
+    All,
+    Vision,
+    TextOnly,
+}
+
+/// Clickable disclosure header inside a card: bold title + quiet subtitle on
+/// the left, animated chevron on the right. Toggles `open` on click.
+fn disclosure_header(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    title: &str,
+    sub: &str,
+    badge: Option<(&str, egui::Color32)>,
+    open: &mut bool,
+) {
+    let id = ui.id().with(("disclosure", id_salt));
+    let avail = ui.available_width();
+    let h = 42.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail, h), egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *open = !*open;
+    }
+    let t = ui.ctx().animate_bool_with_time(id.with("t"), *open, 0.16);
+    if ui.is_rect_visible(rect) {
+        let title_w = {
+            let p = ui.painter();
+            if resp.hovered() {
+                let hover_rect = rect.expand2(egui::vec2(6.0, 2.0));
+                p.rect_filled(hover_rect, 10.0, well_fill());
+            }
+            let title_pos = egui::pos2(rect.left(), rect.top() + 3.0);
+            let title_galley = p.layout_no_wrap(title.to_string(), bold(13.5), TEXT());
+            let title_w = title_galley.size().x;
+            p.galley(title_pos, title_galley, TEXT());
+
+            let sub_pos = egui::pos2(rect.left(), rect.top() + 22.0);
+            let sub_w = (avail - 34.0).max(40.0);
+            let sub_galley = p.layout(sub.to_string(), egui::FontId::proportional(12.0), MUTED(), sub_w);
+            p.galley(sub_pos, sub_galley, MUTED());
+
+            let chev_c = egui::pos2(rect.right() - 10.0, rect.center().y);
+            paint_chevron(p, chev_c, t, if resp.hovered() { TEXT() } else { MUTED() });
+            title_w
+        };
+
+        if let Some((b_label, b_color)) = badge {
+            let pill_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + title_w + 8.0, rect.top() + 2.0),
+                egui::vec2(88.0, 20.0),
+            );
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pill_rect));
+            status_pill(&mut child, b_label, b_color);
+        }
+    }
+}
+
+/// One of the two calm starter tiles shown when no local model is installed yet.
+#[allow(clippy::too_many_arguments)]
+fn starter_model_tile(
+    ui: &mut egui::Ui,
+    tier: &str,
+    badge: Option<&str>,
+    model: crate::llm::GemmaModel,
+    blurb: &str,
+    primary: bool,
+    busy: bool,
+    enabled: bool,
+) -> bool {
+    let mut clicked = false;
+    egui::Frame::new()
+        .fill(well_fill())
+        .stroke(egui::Stroke::new(1.0_f32, hairline()))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                ui.label(egui::RichText::new(tier).color(TEXT()).font(bold(13.5)));
+                if let Some(b) = badge {
+                    status_pill(ui, b, crate::theme::ACCENT1());
+                }
+            });
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(format!("{} · {}", model.label(), model.size_label()))
+                    .color(MUTED())
+                    .font(bold(12.0)),
+            );
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(blurb).color(MUTED()).size(12.0));
+            ui.add_space(12.0);
+            ui.add_enabled_ui(enabled && !busy, |ui| {
+                let label = if busy { "Downloading…" } else { "Download" };
+                let resp = if primary { accent_button(ui, label) } else { button(ui, label) };
+                if resp.clicked() {
+                    clicked = true;
+                }
+            });
+        });
+    clicked
+}
+
+/// The AI Model tab: starts with a calm two-choice download when empty,
+/// condenses into a single Active model card once ready, and keeps the full
+/// 7-model library and OmniVoice details tucked behind quiet disclosures.
 fn ai_model_tab(ui: &mut egui::Ui, settings: &mut Settings, llm: &mut crate::llm::LlmState) {
+    use crate::llm::GemmaModel;
+    const GREEN: egui::Color32 = egui::Color32::from_rgb(46, 160, 67);
     llm.poll(ui.ctx());
 
     // Linked to a host that runs the chat (Settings → Link).
     if let Some((_, host)) = crate::link::remote_chat() {
-        section(ui, "Runs on another PC", |ui| {
+        section(ui, "Linked host", |ui| {
             let model = crate::link::remote_chat_model().unwrap_or_else(|| "its model".to_string());
-            ui.label(
-                egui::RichText::new(format!("The AI chat runs on {host}, with {model}"))
-                    .color(egui::Color32::from_rgb(46, 160, 67))
-                    .strong()
-                    .size(12.5),
-            );
-            hint(
+            row(
                 ui,
-                "Through Link (Settings → Link → Use for). Your messages and pictures go \
-                 to that PC encrypted, and nothing of them is kept there. The models \
-                 below are this PC's own, used when Link is off.",
+                &format!("Running on {host}"),
+                Some(&format!(
+                    "Using {model} via Settings → Link. Traffic is encrypted and nothing is stored there."
+                )),
+                |ui| {
+                    status_pill(ui, "Linked", GREEN);
+                },
             );
         });
     }
 
-    section(ui, "Local model", |ui| {
-        hint(
-            ui,
-            "Local models (Google's Gemma, Alibaba's Qwen, DeepSeek), running \
-             fully inside the app. Gemma and Qwen understand both text and \
-             images; DeepSeek reads text only — no server, no account, and \
-             nothing ever leaves this device.",
-        );
-        ui.add_space(6.0);
+    let installed_models: Vec<GemmaModel> = GemmaModel::ALL.into_iter().filter(|m| m.installed()).collect();
+    let downloading_model = llm.download.as_ref().map(|_| llm.download_model.unwrap_or(llm.model));
+    let lib_open_id = ui.id().with("ai_model_library_open");
+    let mut lib_open = ui.data(|d| d.get_temp::<bool>(lib_open_id)).unwrap_or(false);
 
-        // Variant picker: pick the size that fits the hardware; the chat
-        // switches models on its next question (the old one unloads).
-        // Switch rows with radio semantics — turning one on selects it and
-        // turns the rest off; the active model can't be switched off directly.
-        let n = crate::llm::GemmaModel::ALL.len();
-        for (i, m) in crate::llm::GemmaModel::ALL.into_iter().enumerate() {
+    // Active download card right at the top so progress is always calm and clear.
+    if let Some(dl) = &llm.download {
+        let dl_model = llm.download_model.unwrap_or(llm.model);
+        let pct = dl.pct();
+        section(ui, "Downloading model", |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(m.label()).color(TEXT()).size(13.0));
-                if m == crate::llm::GemmaModel::D31B {
-                    ui.label(
-                        egui::RichText::new(" Developer's choice")
-                            .color(crate::theme::ACCENT1())
-                            .size(10.5),
-                    );
-                }
-                if m.installed() {
-                    ui.add_space(2.0);
-                    ui.add(
-                        egui::Image::new(egui::include_image!("../icons/check_circle.svg"))
-                            .fit_to_exact_size(egui::vec2(13.0, 13.0))
-                            // Status green stays green on every theme — icon_tint
-                            // would grey it out on light Glass.
-                            .tint(egui::Color32::from_rgb(46, 160, 67)),
-                    )
-                    .on_hover_text("Installed");
-                }
+                ui.label(egui::RichText::new(dl_model.label()).color(TEXT()).font(bold(14.0)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut on = settings.ai_gemma_model == m;
-                    if switch(ui, &mut on).changed() && on {
-                        settings.ai_gemma_model = m;
-                        llm.set_model(m);
-                    }
+                    ui.label(egui::RichText::new(format!("{pct}%")).color(crate::theme::ACCENT1()).font(bold(13.0)));
                 });
             });
-            hint(ui, m.hint());
-            if i + 1 < n {
-                row_sep(ui);
-            }
-        }
-        if !crate::llm::BUILT_WITH_LLM {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("This build was compiled without the AI feature (`llm`).")
-                    .color(egui::Color32::from_rgb(210, 70, 70))
-                    .size(12.0),
-            );
-            return;
-        }
-
-        ui.add_space(6.0);
-        if let Some(dl) = &llm.download {
+            ui.add_space(8.0);
             ui.add(
-                egui::ProgressBar::new(dl.pct() as f32 / 100.0)
-                    .desired_height(10.0)
-                    .corner_radius(egui::CornerRadius::same(5)),
+                egui::ProgressBar::new(pct as f32 / 100.0)
+                    .desired_height(8.0)
+                    .corner_radius(egui::CornerRadius::same(4)),
             );
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(format!("Downloading the model… {}%", dl.pct()))
-                    .color(MUTED())
-                    .size(12.0),
-            );
+            ui.add_space(6.0);
+            hint(ui, "Saving locally — you can keep using Clarity TagFlow while this finishes.");
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
-        } else if !llm.installed {
-            if accent_button(ui, &format!("Download {}", settings.ai_gemma_model.label())).clicked() {
-                llm.start_setup();
-            }
-            hint(
-                ui,
-                "Downloads the selected model's weights and vision projector \
-                 from HuggingFace into the models folder. You can keep using \
-                 the app while it downloads.",
-            );
-        }
-        if let Some(e) = &llm.download_err {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(e).color(egui::Color32::from_rgb(210, 70, 70)).size(12.0));
-        }
-    });
+        });
+    }
 
-    // Image detail — Gemma 4 only (Gemma 3 has a fixed image size, Qwen
-    // counts image tokens differently).
-    if crate::llm::BUILT_WITH_LLM && settings.ai_gemma_model.has_image_detail() {
-        section(ui, "Image detail", |ui| {
-            row(
-                ui,
-                "Image detail",
-                Some(
-                    "How closely the AI reads each picture. Higher levels catch small \
-                     text, jewelry and eye colour, but replies start slower and need \
-                     more GPU memory — the AI lowers the level itself when the GPU \
-                     can't take it. Changing it reloads the model on the next question.",
-                ),
-                |ui| {
-                    let levels = crate::llm::ImageDetail::ALL;
-                    let notes: Vec<String> = levels.iter().map(|l| format!("{} tokens", l.tokens())).collect();
-                    let options: Vec<_> =
-                        levels.iter().zip(&notes).map(|(&l, note)| (l, l.label(), None, Some(note.as_str()))).collect();
-                    let mut level = settings.ai_image_detail;
-                    if pill_dropdown(ui, "ai_image_detail", &mut level, &options) {
-                        settings.ai_image_detail = level;
-                        llm.set_image_detail(level);
-                    }
-                },
-            );
-            // The level actually running, when the GPU check lowered it.
-            if let Some(reason) = &llm.detail_reason {
-                ui.add_space(4.0);
+    // --- Hero card: simple 2-choice starter when empty, calm Active model card when ready. ---
+    if installed_models.is_empty() {
+        section(ui, "Get started", |ui| {
+            hint(ui, "Runs privately on your PC — no account or cloud. Pick a starter model to download:");
+            ui.add_space(10.0);
+
+            let busy = llm.download.is_some();
+            let can_dl = crate::llm::BUILT_WITH_LLM;
+            let mut pick: Option<GemmaModel> = None;
+
+            ui.columns(2, |cols| {
+                cols[0].set_width(cols[0].available_width());
+                if starter_model_tile(
+                    &mut cols[0],
+                    "Light & Fast",
+                    None,
+                    GemmaModel::E4B,
+                    "Quick answers & sees images. Fits 8 GB+ GPUs.",
+                    true,
+                    busy,
+                    can_dl,
+                ) {
+                    pick = Some(GemmaModel::E4B);
+                }
+                cols[1].set_width(cols[1].available_width());
+                if starter_model_tile(
+                    &mut cols[1],
+                    "Best Quality",
+                    Some("Recommended"),
+                    GemmaModel::D31B,
+                    "Strongest reasoning & vision. Best for 16 GB+ GPUs.",
+                    false,
+                    busy,
+                    can_dl,
+                ) {
+                    pick = Some(GemmaModel::D31B);
+                }
+            });
+
+            if let Some(m) = pick {
+                settings.ai_gemma_model = m;
+                llm.set_model(m);
+                llm.start_download(m);
+            }
+
+            if !crate::llm::BUILT_WITH_LLM {
+                ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new(reason)
-                        .color(egui::Color32::from_rgb(214, 150, 40))
+                    egui::RichText::new("This build was compiled without the AI feature (`llm`).")
+                        .color(egui::Color32::from_rgb(210, 70, 70))
                         .size(12.0),
                 );
             }
+            if let Some(e) = &llm.download_err {
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(e).color(egui::Color32::from_rgb(210, 70, 70)).size(12.0));
+            }
+        });
+    } else {
+        section(ui, "Active model", |ui| {
+            let active = settings.ai_gemma_model;
+            let active_ready = active.installed();
+            let engine = if crate::llm::BUILT_WITH_GPU { "GPU (Vulkan)" } else { "CPU" };
+            let cap = if active.sees_images() { "Text & Vision" } else { "Text only" };
+            let summary = if crate::llm::BUILT_WITH_LLM {
+                format!("{} · {} · {}", active.size_label(), cap, engine)
+            } else {
+                format!("{} · {}", active.size_label(), cap)
+            };
+
+            ui.horizontal(|ui| {
+                let ctrl_w = if installed_models.len() > 1 { ROW_CONTROL_W } else { 126.0 };
+                let text_w = (ui.available_width() - ctrl_w).max(0.0);
+                ui.vertical(|ui| {
+                    ui.set_width(text_w);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 2.0);
+                        ui.label(egui::RichText::new(active.label()).color(TEXT()).font(bold(14.0)));
+                        if active_ready && crate::llm::BUILT_WITH_LLM {
+                            status_pill(ui, "Ready", GREEN);
+                        } else if !active_ready {
+                            status_pill(ui, "Not downloaded", MUTED());
+                        }
+                    });
+                    ui.add_space(3.0);
+                    ui.label(egui::RichText::new(summary).color(MUTED()).size(12.0));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !active_ready && crate::llm::BUILT_WITH_LLM && llm.download.is_none() {
+                        if accent_button(ui, "Download").clicked() {
+                            llm.start_download(active);
+                        }
+                    } else if installed_models.len() > 1 {
+                        let options: Vec<_> = installed_models
+                            .iter()
+                            .map(|&m| (m, m.label(), Some(GREEN), Some(m.size_label())))
+                            .collect();
+                        let mut chosen = if active_ready { active } else { installed_models[0] };
+                        if pill_dropdown(ui, "ai_active_model", &mut chosen, &options) {
+                            settings.ai_gemma_model = chosen;
+                            llm.set_model(chosen);
+                        }
+                    } else if button(ui, if lib_open { "Hide models" } else { "More models" }).clicked() {
+                        lib_open = !lib_open;
+                    }
+                });
+            });
+
+            if !crate::llm::BUILT_WITH_LLM {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("This build was compiled without the AI feature (`llm`).")
+                        .color(egui::Color32::from_rgb(210, 70, 70))
+                        .size(12.0),
+                );
+            } else if !crate::llm::BUILT_WITH_GPU {
+                ui.add_space(6.0);
+                hint(ui, "For GPU acceleration, run the build made by scripts\\build-vulkan.cmd.");
+            }
+
+            if let Some(e) = &llm.download_err {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(e).color(egui::Color32::from_rgb(210, 70, 70)).size(12.0));
+            }
+
+            // Image detail — Gemma 4 only, tucked neatly inside the Active model card.
+            if crate::llm::BUILT_WITH_LLM && active_ready && active.has_image_detail() {
+                row_sep(ui);
+                row(
+                    ui,
+                    "Image detail",
+                    Some("Higher detail reads small text & faces using more VRAM. Auto-lowers if needed."),
+                    |ui| {
+                        let levels = crate::llm::ImageDetail::ALL;
+                        let notes: Vec<String> = levels.iter().map(|l| format!("{} tokens", l.tokens())).collect();
+                        let options: Vec<_> =
+                            levels.iter().zip(&notes).map(|(&l, note)| (l, l.label(), None, Some(note.as_str()))).collect();
+                        let mut level = settings.ai_image_detail;
+                        if pill_dropdown(ui, "ai_image_detail", &mut level, &options) {
+                            settings.ai_image_detail = level;
+                            llm.set_image_detail(level);
+                        }
+                    },
+                );
+                if let Some(reason) = &llm.detail_reason {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(reason)
+                            .color(egui::Color32::from_rgb(214, 150, 40))
+                            .size(12.0),
+                    );
+                }
+            }
         });
     }
 
-    let local = llm.installed && crate::llm::BUILT_WITH_LLM;
+    // --- AI modes: clean switches only ---
     if llm.usable() {
-        section(ui, "AI Chat", |ui| {
-            row(
+        section(ui, "AI modes", |ui| {
+            switch_row(
                 ui,
                 "Activate AI Chat",
-                Some(
-                    "Swaps the main view for a full-window chat with the model — \
-                     attach images with the +, switch conversations with Chats. \
-                     The first question loads the model and can take a minute; \
-                     switching off frees the model from memory.",
-                ),
+                Some("Swap the main view for a full-window chat. Switching off frees memory."),
                 |ui| {
                     if switch(ui, &mut settings.ai_chat).changed() {
                         if settings.ai_chat {
@@ -1042,41 +1201,11 @@ fn ai_model_tab(ui: &mut egui::Ui, settings: &mut Settings, llm: &mut crate::llm
                     }
                 },
             );
-            if !local {
-                return;
-            }
             row_sep(ui);
-            // Which inference engine this exe was built with — makes it
-            // obvious when a CPU-only build is running instead of the Vulkan
-            // one.
-            row(
+            switch_row(
                 ui,
-                "Engine",
-                (!crate::llm::BUILT_WITH_GPU)
-                    .then_some("For GPU acceleration, run the build made by scripts\\build-vulkan.cmd."),
-                |ui| {
-                    if crate::llm::BUILT_WITH_GPU {
-                        ui.label(
-                            egui::RichText::new("GPU (Vulkan)")
-                                .color(egui::Color32::from_rgb(46, 160, 67))
-                                .size(13.0),
-                        );
-                    } else {
-                        ui.label(egui::RichText::new("CPU").color(MUTED()).size(13.0));
-                    }
-                },
-            );
-        });
-
-        section(ui, "Work assistant", |ui| {
-            row(
-                ui,
-                "Activate the work assistant",
-                Some(
-                    "Puts the AI in the top bar while you work. It knows the view you're in and the \
-                     selected image's name, and looks at an image only when you ask. It can open views, \
-                     say what it thinks of a picture, and recreate one in Text to Image.",
-                ),
+                "Work assistant",
+                Some("Add a compact AI companion in the top bar that can inspect views and generate."),
                 |ui| {
                     if switch(ui, &mut settings.ai_assistant).changed() {
                         if settings.ai_assistant {
@@ -1089,193 +1218,276 @@ fn ai_model_tab(ui: &mut egui::Ui, settings: &mut Settings, llm: &mut crate::llm
             );
             if cfg!(not(target_os = "macos")) {
                 row_sep(ui);
-                row(
+                toggle_row(
                     ui,
                     "Take turns on the graphics card",
-                    Some(
-                        "The chat model steps aside when the assistant starts a generation, and the image \
-                         model when you next write to the assistant — each loads again when it's needed. \
-                         Switch off if your card has room for both.",
-                    ),
-                    |ui| {
-                        switch(ui, &mut settings.ai_assistant_swap);
-                    },
+                    Some("Unload the chat model while generating images and vice versa. Off if VRAM fits both."),
+                    &mut settings.ai_assistant_swap,
                 );
             }
         });
+    }
 
-        section(ui, "Natural voice (OmniVoice)", |ui| {
-            if llm.voice.installed {
-                ui.label(
-                    egui::RichText::new("Installed — the chat's Listen buttons use OmniVoice")
-                        .color(egui::Color32::from_rgb(46, 160, 67))
-                        .strong()
-                        .size(12.5),
-                );
-                if let Some(line) = llm.voice.runs_on_line() {
-                    ui.add(egui::Label::new(egui::RichText::new(line).color(MUTED()).size(11.5)).wrap());
-                }
-                // An install from before AMD support (or a new graphics card):
-                // the voice is on the CPU while a GPU could run it.
-                if let Some(gpu) = llm.voice.gpu_upgrade(ui.ctx()) {
-                    ui.add_space(6.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(format!(
-                                "Your {gpu} can run the voice several times faster than the CPU."
-                            ))
-                            .color(TEXT())
-                            .size(12.5),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(4.0);
-                    if accent_button(ui, "Set up for this GPU").clicked() {
-                        llm.voice.start_setup(ui.ctx());
-                    }
-                    hint(
-                        ui,
-                        if gpu.to_ascii_lowercase().contains("nvidia") {
-                            "Installs PyTorch for NVIDIA GPUs (a few GB); the voice \
-                             model isn't downloaded again."
-                        } else {
-                            "Installs AMD's PyTorch for Windows (ROCm 7.2.1, a few GB); \
-                             the voice model isn't downloaded again. Needs AMD \
-                             Software: Adrenalin Edition 26.2.2 or newer — if the GPU \
-                             can't run it, the voice stays on the CPU."
-                        },
-                    );
-                }
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("Voice").color(TEXT()).size(12.5));
-                ui.add_space(2.0);
-                let resp = pill_field(
+    // --- Model library: collapsed by default so the tab stays calm & easy on the eyes ---
+    if crate::llm::BUILT_WITH_LLM {
+        let total = GemmaModel::ALL.len();
+        let lib_sub = if installed_models.is_empty() {
+            format!("Browse all {total} local models (Gemma, Qwen, DeepSeek)")
+        } else {
+            format!("{} of {total} installed — download or switch anytime", installed_models.len())
+        };
+        card(ui, |ui| {
+            disclosure_header(ui, "model_library", "Model library", &lib_sub, None, &mut lib_open);
+            if lib_open {
+                row_sep(ui);
+                let filter_id = ui.id().with("ai_model_filter");
+                let mut filter = ui.data(|d| d.get_temp::<ModelFilter>(filter_id)).unwrap_or(ModelFilter::All);
+                segmented_centered(
                     ui,
-                    f32::INFINITY,
-                    egui::TextEdit::singleline(&mut settings.ai_voice_style).hint_text(crate::voice::DEFAULT_STYLE),
+                    "ai_model_filter",
+                    &mut filter,
+                    &[
+                        (ModelFilter::All, "All"),
+                        (ModelFilter::Vision, "Vision"),
+                        (ModelFilter::TextOnly, "Text only"),
+                    ],
+                    76.0,
                 );
-                if resp.changed() {
-                    llm.voice.style.clone_from(&settings.ai_voice_style);
-                }
-                hint(
-                    ui,
-                    "Comma-separated voice attributes (OmniVoice accepts a fixed \
-                     set): male/female · child/teenager/young adult/middle-aged/\
-                     elderly · very low/low/moderate/high/very high pitch · \
-                     whisper · american/british/australian/canadian/chinese/\
-                     indian/japanese/korean/portuguese/russian accent. E.g. \
-                     \"male, low pitch, british accent\". Takes effect on the \
-                     next Listen; invalid words fall back to the default voice.",
-                );
-
-                // Voice cloning: speak in the voice of a short recording.
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Voice sample (cloning)").color(TEXT()).size(12.5));
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if button(ui, "Choose audio…").clicked()
-                        && let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Audio", &["wav", "flac", "mp3", "ogg", "m4a"])
-                            .pick_file()
-                        {
-                            settings.ai_voice_ref_audio = p.to_string_lossy().to_string();
-                            llm.voice.ref_audio.clone_from(&settings.ai_voice_ref_audio);
-                        }
-                    // The floating always-on-top recorder: capture a voice off
-                    // whatever is playing (YouTube, a game) as the sample.
-                    let mic = egui::include_image!("../icons/mic.svg");
-                    if icon_button(ui, mic, "Record what's playing (floating mic stays on top of other apps)").clicked() {
-                        llm.voice.rec.open = true;
-                    }
-                    if !settings.ai_voice_ref_audio.is_empty() {
-                        let name = std::path::Path::new(&settings.ai_voice_ref_audio)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        ui.add_space(2.0);
-                        // A long name is cut short (whole on hover), so the
-                        // remove button stays on the card.
-                        let name_w = (ui.available_width() - 32.0).max(40.0);
-                        ui.scope(|ui| {
-                            ui.set_max_width(name_w);
-                            ui.add(egui::Label::new(egui::RichText::new(name).color(MUTED()).size(11.5)).truncate());
-                        });
-                        if clear_button(ui, "Remove the sample").clicked() {
-                            settings.ai_voice_ref_audio.clear();
-                            llm.voice.ref_audio.clear();
-                        }
-                    }
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(egui::RichText::new("Hover a model for VRAM info").color(MUTED()).size(11.5));
                 });
-                if !settings.ai_voice_ref_audio.is_empty() {
+                ui.data_mut(|d| d.insert_temp(filter_id, filter));
+                ui.add_space(10.0);
+
+                let visible: Vec<GemmaModel> = GemmaModel::ALL
+                    .into_iter()
+                    .filter(|m| match filter {
+                        ModelFilter::All => true,
+                        ModelFilter::Vision => m.sees_images(),
+                        ModelFilter::TextOnly => !m.sees_images(),
+                    })
+                    .collect();
+
+                let n = visible.len();
+                for (i, m) in visible.into_iter().enumerate() {
+                    let is_installed = m.installed();
+                    let is_active = settings.ai_gemma_model == m && is_installed;
+                    let is_downloading = downloading_model == Some(m);
+                    let cap = if m.sees_images() { "Vision" } else { "Text only" };
+
+                    ui.horizontal(|ui| {
+                        let text_w = (ui.available_width() - 118.0).max(0.0);
+                        let info_resp = ui
+                            .vertical(|ui| {
+                                ui.set_width(text_w);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                                    ui.label(egui::RichText::new(m.label()).color(TEXT()).font(bold(13.5)));
+                                    if m == GemmaModel::D31B {
+                                        status_pill(ui, "Recommended", crate::theme::ACCENT1());
+                                    }
+                                });
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(format!("{} · {} · {}", m.size_label(), cap, m.tagline()))
+                                        .color(MUTED())
+                                        .size(12.0),
+                                );
+                            })
+                            .response;
+                        info_resp.on_hover_text(m.hint());
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if is_downloading {
+                                let pct = llm.download.as_ref().map(|d| d.pct()).unwrap_or(0);
+                                status_pill(ui, &format!("{pct}%"), crate::theme::ACCENT1());
+                            } else if is_active {
+                                status_pill(ui, "Active", GREEN);
+                            } else if is_installed {
+                                if button(ui, "Use").clicked() {
+                                    settings.ai_gemma_model = m;
+                                    llm.set_model(m);
+                                }
+                            } else {
+                                ui.add_enabled_ui(llm.download.is_none(), |ui| {
+                                    if button(ui, "Download").clicked() {
+                                        if installed_models.is_empty() {
+                                            settings.ai_gemma_model = m;
+                                            llm.set_model(m);
+                                        }
+                                        llm.start_download(m);
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    if i + 1 < n {
+                        row_sep(ui);
+                    }
+                }
+            }
+        });
+        ui.add_space(18.0);
+    }
+    ui.data_mut(|d| d.insert_temp(lib_open_id, lib_open));
+
+    // --- Natural voice (OmniVoice): calm 1-row card with collapsible voice options ---
+    if llm.usable() {
+        let voice_open_id = ui.id().with("ai_voice_options_open");
+        let mut voice_open = ui.data(|d| d.get_temp::<bool>(voice_open_id)).unwrap_or(false);
+
+        if llm.voice.installed {
+            let runs_on = llm.voice.runs_on_line();
+            let sub = runs_on.as_deref().unwrap_or("Used by Listen buttons across AI Chat.");
+            card(ui, |ui| {
+                disclosure_header(
+                    ui,
+                    "omnivoice_options",
+                    "Natural voice (OmniVoice)",
+                    sub,
+                    Some(("Installed", GREEN)),
+                    &mut voice_open,
+                );
+
+                // Always surface a GPU upgrade right away so it isn't missed.
+                if let Some(gpu) = llm.voice.gpu_upgrade(ui.ctx()) {
+                    row_sep(ui);
+                    let note = if gpu.to_ascii_lowercase().contains("nvidia") {
+                        format!("{gpu} can run OmniVoice much faster. Installs NVIDIA PyTorch (a few GB).")
+                    } else {
+                        format!("{gpu} can run OmniVoice much faster. Installs AMD ROCm PyTorch (Adrenalin 26.2.2+).")
+                    };
+                    row(ui, "GPU acceleration available", Some(&note), |ui| {
+                        if accent_button(ui, "Set up GPU").clicked() {
+                            llm.voice.start_setup(ui.ctx());
+                        }
+                    });
+                }
+
+                if voice_open {
+                    row_sep(ui);
+                    ui.label(egui::RichText::new("Voice description").color(TEXT()).font(bold(13.0)));
                     ui.add_space(4.0);
                     let resp = pill_field(
                         ui,
                         f32::INFINITY,
-                        egui::TextEdit::singleline(&mut settings.ai_voice_ref_text)
-                            .hint_text("Type exactly what is said in the recording"),
+                        egui::TextEdit::singleline(&mut settings.ai_voice_style).hint_text(crate::voice::DEFAULT_STYLE),
                     );
                     if resp.changed() {
-                        llm.voice.ref_text.clone_from(&settings.ai_voice_ref_text);
-                    }
-                }
-                hint(
-                    ui,
-                    "Clone any voice from a clean 3–10 second recording of one \
-                     speaker (plus its word-for-word transcript). The sample \
-                     wins over the description above; remove it to go back. \
-                     An unusable sample falls back automatically.",
-                );
-
-                ui.add_space(8.0);
-                if button(ui, "Set up again").clicked() {
-                    llm.voice.start_setup(ui.ctx());
-                }
-                hint(
-                    ui,
-                    "Checks the graphics card again and repairs the install — \
-                     after a new GPU or driver, say. Keeps Python and the voice \
-                     model.",
-                );
-            } else {
-                hint(
-                    ui,
-                    "A natural neural voice for the chat's Listen buttons \
-                     (OmniVoice, runs fully on this PC) — great for role play \
-                     or long sessions, instead of the robotic system voice.",
-                );
-                ui.add_space(6.0);
-                if llm.voice.setting_up {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Spinner::new().size(14.0).color(MUTED()));
-                        ui.label(
-                            egui::RichText::new(&llm.voice.setup_status).color(MUTED()).size(11.5),
-                        );
-                    });
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-                } else {
-                    if accent_button(ui, "Set up voice").clicked() {
-                        llm.voice.start_setup(ui.ctx());
+                        llm.voice.style.clone_from(&settings.ai_voice_style);
                     }
                     hint(
                         ui,
-                        "Downloads its own Python, PyTorch for the graphics \
-                         card (NVIDIA, or AMD Radeon RX 7000/9000 and Ryzen AI \
-                         graphics on Windows; otherwise the CPU) and the \
-                         OmniVoice model (several GB — one time). Listen falls \
-                         back to the system voice until this is done.",
+                        "Comma-separated attributes: gender · age · pitch · whisper · accent (e.g. \"male, low pitch, british accent\").",
                     );
-                    if llm.voice.setup_failed {
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(format!("Setup failed: {}", llm.voice.setup_status))
-                                .color(egui::Color32::from_rgb(210, 70, 70))
-                                .size(12.0),
+
+                    // Voice cloning: speak in the voice of a short recording.
+                    row_sep(ui);
+                    ui.label(egui::RichText::new("Voice cloning sample").color(TEXT()).font(bold(13.0)));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if button(ui, "Choose audio…").clicked()
+                            && let Some(p) = rfd::FileDialog::new()
+                                .add_filter("Audio", &["wav", "flac", "mp3", "ogg", "m4a"])
+                                .pick_file()
+                        {
+                            settings.ai_voice_ref_audio = p.to_string_lossy().to_string();
+                            llm.voice.ref_audio.clone_from(&settings.ai_voice_ref_audio);
+                        }
+                        // The floating always-on-top recorder: capture a voice off
+                        // whatever is playing (YouTube, a game) as the sample.
+                        let mic = egui::include_image!("../icons/mic.svg");
+                        if icon_button(ui, mic, "Record what's playing (floating mic stays on top of other apps)")
+                            .clicked()
+                        {
+                            llm.voice.rec.open = true;
+                        }
+                        if !settings.ai_voice_ref_audio.is_empty() {
+                            let name = std::path::Path::new(&settings.ai_voice_ref_audio)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            ui.add_space(2.0);
+                            // A long name is cut short (whole on hover), so the
+                            // remove button stays on the card.
+                            let name_w = (ui.available_width() - 32.0).max(40.0);
+                            ui.scope(|ui| {
+                                ui.set_max_width(name_w);
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(name).color(MUTED()).size(12.0)).truncate(),
+                                );
+                            });
+                            if clear_button(ui, "Remove the sample").clicked() {
+                                settings.ai_voice_ref_audio.clear();
+                                llm.voice.ref_audio.clear();
+                            }
+                        }
+                    });
+                    if !settings.ai_voice_ref_audio.is_empty() {
+                        ui.add_space(6.0);
+                        let resp = pill_field(
+                            ui,
+                            f32::INFINITY,
+                            egui::TextEdit::singleline(&mut settings.ai_voice_ref_text)
+                                .hint_text("Type the exact transcript of the recording"),
                         );
+                        if resp.changed() {
+                            llm.voice.ref_text.clone_from(&settings.ai_voice_ref_text);
+                        }
                     }
+                    hint(
+                        ui,
+                        "Use a clean 3–10 s recording plus its transcript to override the voice description above.",
+                    );
+
+                    row_sep(ui);
+                    row(
+                        ui,
+                        "Repair voice install",
+                        Some("Re-checks your GPU and repairs PyTorch without redownloading the model."),
+                        |ui| {
+                            if button(ui, "Set up again").clicked() {
+                                llm.voice.start_setup(ui.ctx());
+                            }
+                        },
+                    );
                 }
-            }
-        });
+            });
+            ui.add_space(18.0);
+            ui.data_mut(|d| d.insert_temp(voice_open_id, voice_open));
+        } else if llm.voice.setting_up {
+            section(ui, "Natural voice (OmniVoice)", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add(egui::Spinner::new().size(14.0).color(MUTED()));
+                    ui.label(egui::RichText::new(&llm.voice.setup_status).color(MUTED()).size(12.0));
+                });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            });
+        } else {
+            section(ui, "Natural voice (OmniVoice)", |ui| {
+                row(
+                    ui,
+                    "Neural speech for Listen",
+                    Some("Optional one-time local download (several GB). Falls back to system voice until ready."),
+                    |ui| {
+                        if accent_button(ui, "Set up voice").clicked() {
+                            llm.voice.start_setup(ui.ctx());
+                        }
+                    },
+                );
+                if llm.voice.setup_failed {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!("Setup failed: {}", llm.voice.setup_status))
+                            .color(egui::Color32::from_rgb(210, 70, 70))
+                            .size(12.0),
+                    );
+                }
+            });
+        }
     }
 }
 
@@ -1284,16 +1496,11 @@ fn ai_model_tab(ui: &mut egui::Ui, settings: &mut Settings, llm: &mut crate::llm
 /// (`src/ftp.rs`) instead of the local folder picker.
 fn ftp_tab(ui: &mut egui::Ui, settings: &mut Settings, ftp: &mut crate::ftp::FtpState) {
     section(ui, "FTP mode", |ui| {
-        row(
+        toggle_row(
             ui,
             "Browse an FTP server",
-            Some(
-                "Replaces the folder button with a remote browser; images \
-                 download into a local cache for viewing and tagging.",
-            ),
-            |ui| {
-                switch(ui, &mut settings.ftp_enabled);
-            },
+            Some("Replaces the folder button with a remote browser; images cache locally for viewing and tagging."),
+            &mut settings.ftp_enabled,
         );
     });
 
@@ -1301,7 +1508,7 @@ fn ftp_tab(ui: &mut egui::Ui, settings: &mut Settings, ftp: &mut crate::ftp::Ftp
         let field = |ui: &mut egui::Ui, value: &mut String, hint_text: &str, password: bool| {
             pill_field(
                 ui,
-                ROW_CONTROL_W - 10.0,
+                ROW_CONTROL_W - 8.0,
                 egui::TextEdit::singleline(value).password(password).hint_text(hint_text),
             )
         };
@@ -1331,33 +1538,36 @@ fn ftp_tab(ui: &mut egui::Ui, settings: &mut Settings, ftp: &mut crate::ftp::Ftp
             }
         });
         row_sep(ui);
-        row(
+        toggle_row(
             ui,
             "Use FTPS (TLS)",
-            Some("Encrypts the connection before logging in (explicit TLS)."),
-            |ui| {
-                switch(ui, &mut settings.ftp_secure);
-            },
+            Some("Encrypts the connection with explicit TLS before logging in."),
+            &mut settings.ftp_secure,
         );
     });
 
     section(ui, "Connection", |ui| {
         ftp.poll_test();
-        row(ui, "Check the server details work", None, |ui| {
-            let testing = ftp.testing();
-            let label = if testing { "Testing…" } else { "Test connection" };
-            if crate::scan::pill(ui, label, crate::scan::Pill::Accent, None, !testing).clicked() {
-                let params = ftp.params(settings);
-                ftp.start_test(params);
-            }
-            if testing {
-                ui.add_space(8.0);
-                ui.add(egui::Spinner::new().size(16.0).color(MUTED()));
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
-            }
-        });
+        row(
+            ui,
+            "Test server details",
+            Some("Verify the host, credentials, and TLS mode before browsing."),
+            |ui| {
+                let testing = ftp.testing();
+                let label = if testing { "Testing…" } else { "Test connection" };
+                if crate::scan::pill(ui, label, crate::scan::Pill::Accent, None, !testing).clicked() {
+                    let params = ftp.params(settings);
+                    ftp.start_test(params);
+                }
+                if testing {
+                    ui.add_space(8.0);
+                    ui.add(egui::Spinner::new().size(16.0).color(MUTED()));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+                }
+            },
+        );
         if let Some(status) = &ftp.test_status {
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             match status {
                 Ok(msg) => {
                     ui.label(egui::RichText::new(msg).color(egui::Color32::from_rgb(46, 160, 67)).size(12.0));
@@ -1370,65 +1580,214 @@ fn ftp_tab(ui: &mut egui::Ui, settings: &mut Settings, ftp: &mut crate::ftp::Ftp
     });
 }
 
-/// One row of the settings sidebar. The active tab is a full-width
-/// accent-filled pill (white text); the others are quiet until hovered.
-/// When `badge` is set, a small red dot sits at the row's right edge —
-/// the "update waiting" mark.
-fn tab_button(ui: &mut egui::Ui, settings: &mut Settings, tab: SettingsTab, label: &str, badge: bool) {
-    if side_tab(ui, settings.tab == tab, label, badge) {
+/// How far the tab body's scrollbar is pushed into the window's 18-point
+/// margin: all of it but a point, so the bar rides the popup's edge.
+pub(crate) const SCROLL_GUTTER: f32 = 17.0;
+
+/// [`crate::edge_scroll_ui`] for the Settings and AI Settings tab body, with
+/// the bar on the window's edge. A window clips its content a few points past
+/// its inner rect, and a scroll area pulls its bar back inside the clip — so
+/// the clip is widened to the gutter, or the bar stays in by the content.
+pub(crate) fn window_edge_scroll_ui(ui: &mut egui::Ui) -> egui::Ui {
+    let mut child = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
+    let mut clip = child.clip_rect();
+    clip.max.x = clip.max.x.max(child.max_rect().right());
+    child.set_clip_rect(clip);
+    child
+}
+
+/// Shared sidebar geometry for Settings and AI Settings windows.
+pub(crate) const SIDEBAR_W: f32 = 136.0;
+pub(crate) const SIDEBAR_GAP: f32 = 16.0;
+pub(crate) const SIDEBAR_DIVIDER_X: f32 = 144.0;
+
+/// Status dot shown at the right edge of a sidebar tab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabDot {
+    None,
+    /// Red dot indicating an update or item needing attention.
+    Alert,
+    /// Green dot: the tab's feature is switched on.
+    Active,
+}
+
+/// One row of the settings sidebar.
+fn tab_button(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    tab: SettingsTab,
+    label: &str,
+    dot: TabDot,
+) {
+    if side_tab(ui, settings.tab == tab, label, dot) {
         settings.tab = tab;
     }
 }
 
-/// One sidebar tab row of a settings-style window (this window and AI
-/// Settings): accent-filled when selected, flat otherwise, with an optional
-/// red dot. True when clicked.
-pub(crate) fn side_tab(ui: &mut egui::Ui, selected: bool, label: &str, badge: bool) -> bool {
-    // Under Liquid Glass the selected tab is a ring, not an accent fill.
+/// One sidebar tab row of a settings-style window (Settings and AI Settings):
+/// left-aligned bold label inside a full pill, accent-filled
+/// when selected (ringed under Liquid Glass), with a quiet hover wash and an
+/// optional right-edge status dot. True when clicked.
+pub(crate) fn side_tab(
+    ui: &mut egui::Ui,
+    selected: bool,
+    label: &str,
+    dot: TabDot,
+) -> bool {
     let ringed = selected && crate::theme::liquid_markers().is_some();
-    let text_color = if selected && !ringed { egui::Color32::WHITE } else { TEXT() };
     let fresh = fresh();
-    let resp = ui
-        .scope(|ui| {
-            ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
-            let text = egui::RichText::new(label).color(text_color);
-            let text = if fresh { text.font(bold(13.0)) } else { text.strong() };
-            let mut btn = egui::Button::new(text)
-                // Fresh: a full pill, like Find Issues' buttons.
-                .corner_radius(egui::CornerRadius::same(if fresh { 16 } else { 10 }))
-                // Flat rows in every state: light Glass strokes all buttons by
-                // default, which outlined the quiet tabs. Only the selected row
-                // should stand out (accent fill below).
-                .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(ui.available_width() - 10.0, 32.0));
-            if ringed {
-                // A white ring on dark glass (a dark one on light glass, where
-                // white wouldn't show), with a faint sheen inside it.
-                let (ring, sheen) = if crate::theme::is_light() {
-                    (TEXT().gamma_multiply(0.55), egui::Color32::from_white_alpha(70))
-                } else {
-                    (egui::Color32::from_white_alpha(210), egui::Color32::from_white_alpha(14))
-                };
-                btn = btn.fill(sheen).stroke(egui::Stroke::new(1.5_f32, ring));
-            } else if selected {
-                btn = btn.fill(if fresh { crate::theme::selection_outline() } else { crate::theme::ACCENT1() });
+    let w = (ui.available_width() - 10.0).max(40.0);
+    let h = 34.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, selected, label));
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let radius = egui::CornerRadius::same(if fresh { 17 } else { 10 });
+        let hot = resp.hovered() || resp.has_focus();
+
+        if ringed {
+            let (ring, sheen) = if crate::theme::is_light() {
+                (TEXT().gamma_multiply(0.55), egui::Color32::from_white_alpha(70))
             } else {
-                // Quiet row: no fill until the theme's hover styling kicks in.
-                btn = btn.fill(egui::Color32::TRANSPARENT);
+                (egui::Color32::from_white_alpha(210), egui::Color32::from_white_alpha(14))
+            };
+            p.rect_filled(rect, radius, sheen);
+            p.rect_stroke(rect, radius, egui::Stroke::new(1.5_f32, ring), egui::StrokeKind::Inside);
+        } else if selected {
+            let fill = if fresh { crate::theme::selection_outline() } else { crate::theme::ACCENT1() };
+            p.rect_filled(rect, radius, fill);
+        } else if hot {
+            p.rect_filled(rect, radius, TEXT().gamma_multiply(0.06));
+        }
+
+        let ink = if selected && !ringed {
+            egui::Color32::WHITE
+        } else if selected || hot {
+            TEXT()
+        } else {
+            TEXT().gamma_multiply(0.86)
+        };
+
+        let text_x = rect.left() + 12.0;
+
+        let font = if fresh { bold(13.0) } else { egui::FontId::proportional(13.0) };
+        let dot_room = if dot == TabDot::None { 10.0 } else { 22.0 };
+        let mut job = egui::text::LayoutJob::simple_singleline(label.to_string(), font, ink);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - dot_room - text_x).max(0.0));
+        let galley = p.layout_job(job);
+        p.galley(egui::pos2(text_x, rect.center().y - galley.size().y / 2.0), galley, ink);
+
+        let dot_color = match dot {
+            TabDot::None => None,
+            TabDot::Alert => Some(egui::Color32::from_rgb(230, 70, 70)),
+            TabDot::Active => Some(egui::Color32::from_rgb(46, 160, 67)),
+        };
+        if let Some(col) = dot_color {
+            let center = egui::pos2(rect.right() - 12.0, rect.center().y);
+            if selected && !ringed {
+                // Thin light ring so the red dot stays crisp on accent pills.
+                p.circle_filled(center, 4.8, egui::Color32::from_white_alpha(210));
             }
-            ui.add(btn)
-        })
-        .inner;
-    if badge {
-        // Paint the dot inside the row's right edge, on the label's vertical
-        // midline. Matches the red of the top-bar gear's update badge.
-        ui.painter().circle_filled(
-            egui::pos2(resp.rect.right() - 12.0, resp.rect.center().y),
-            3.5,
-            egui::Color32::from_rgb(230, 70, 70),
-        );
+            p.circle_filled(center, 3.5, col);
+        }
     }
     resp.clicked()
+}
+
+/// Pinned header at the top of the right content pane in Settings and AI
+/// Settings: bold tab title + concise 1-line subtitle on the left, subtle
+/// circular close button on the right, and a hairline separator below.
+/// Returns true when the close button is clicked.
+pub(crate) fn tab_header(ui: &mut egui::Ui, title: &str, subtitle: &str) -> bool {
+    let mut want_close = false;
+    ui.horizontal_top(|ui| {
+        let text_w = (ui.available_width() - 36.0).max(40.0);
+        ui.vertical(|ui| {
+            ui.set_width(text_w);
+            ui.label(egui::RichText::new(title).color(TEXT()).font(bold(17.5)));
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(subtitle).color(MUTED()).size(12.0));
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            if close_button(ui, "Close (Esc)") {
+                want_close = true;
+            }
+        });
+    });
+    ui.add_space(10.0);
+    let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(line.x_range(), line.center().y, egui::Stroke::new(1.0_f32, hairline()));
+    ui.add_space(10.0);
+    want_close
+}
+
+/// A window's close button (Settings, AI Settings, Find Issues): the app's ×,
+/// in a quiet circle under the pointer. True when clicked.
+pub(crate) fn close_button(ui: &mut egui::Ui, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close"));
+    let resp = resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let hot = resp.hovered() || resp.has_focus();
+        if hot {
+            ui.painter().circle_filled(rect.center(), 14.0, TEXT().gamma_multiply(0.08));
+        }
+        let tint = crate::theme::icon_tint(if hot { TEXT() } else { MUTED() });
+        let at = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+        egui::Image::new(egui::include_image!("../icons/close.svg")).tint(tint).paint_at(ui, at);
+    }
+    resp.clicked()
+}
+
+/// A compact status pill badge (e.g. "Installed", "Recommended", "Linked",
+/// "Confirmed", "GPU (Vulkan)").
+pub(crate) fn status_pill(ui: &mut egui::Ui, label: &str, color: egui::Color32) {
+    let neutral = color == MUTED();
+    let ink = if neutral {
+        MUTED()
+    } else if crate::theme::is_light() {
+        color.lerp_to_gamma(egui::Color32::BLACK, 0.2)
+    } else {
+        color.lerp_to_gamma(egui::Color32::WHITE, 0.35)
+    };
+    let fill = if neutral { TEXT().gamma_multiply(0.07) } else { color.gamma_multiply(0.16) };
+    let rim = if neutral { hairline() } else { color.gamma_multiply(0.38) };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), bold(10.5), ink);
+    let size = galley.size() + egui::vec2(14.0, 6.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        let r = rect.height() / 2.0;
+        p.rect_filled(rect, r, fill);
+        p.rect_stroke(rect, r, egui::Stroke::new(1.0_f32, rim), egui::StrokeKind::Inside);
+        p.galley(rect.center() - galley.size() / 2.0, galley, ink);
+    }
+}
+
+/// A destructive red pill button matching [`button`]'s height and pill shape,
+/// for confirmed delete/clear actions.
+pub(crate) fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    const RED: egui::Color32 = egui::Color32::from_rgb(192, 52, 52);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), bold(12.5), egui::Color32::WHITE);
+    let size = egui::vec2(galley.size().x + 30.0, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let fill = if resp.is_pointer_button_down_on() {
+            RED.lerp_to_gamma(egui::Color32::BLACK, 0.14)
+        } else if resp.hovered() || resp.has_focus() {
+            RED.lerp_to_gamma(egui::Color32::WHITE, 0.10)
+        } else {
+            RED
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, rect.height() / 2.0, fill);
+        p.galley(rect.center() - galley.size() / 2.0, galley, egui::Color32::WHITE);
+    }
+    resp
 }
 
 /// A settings group, macOS System Settings style: an uppercase muted header
@@ -1437,11 +1796,15 @@ pub(crate) fn side_tab(ui: &mut egui::Ui, selected: bool, label: &str, badge: bo
 pub(crate) fn section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(4.0);
     if fresh() {
-        // Small, bold and spaced out, as over Find Issues' cards.
-        ui.label(
-            egui::RichText::new(title.to_uppercase()).color(MUTED()).font(bold(9.5)).extra_letter_spacing(1.1),
-        );
-        ui.add_space(8.0);
+        // Small, bold and spaced out, indented slightly to align with the
+        // rounded card corners below.
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(title.to_uppercase()).color(MUTED()).font(bold(10.0)).extra_letter_spacing(1.1),
+            );
+        });
+        ui.add_space(7.0);
     } else {
         ui.label(egui::RichText::new(title.to_uppercase()).color(MUTED()).strong().size(11.0));
         ui.add_space(5.0);
@@ -1471,12 +1834,41 @@ pub(crate) fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(14.0);
 }
 
-/// Width reserved for a row's right-aligned control (switch, slider, combo…).
-const ROW_CONTROL_W: f32 = 180.0;
+/// Width reserved for a row's right-aligned control (dropdown, slider, text field…).
+const ROW_CONTROL_W: f32 = 184.0;
+/// Width reserved for a row whose right-aligned control is just a toggle switch
+/// (40px wide + 20px breathing room), so descriptions stay wide and scannable.
+const SWITCH_CONTROL_W: f32 = 60.0;
 
 /// One settings row: the label (with an optional muted description wrapping
 /// beneath it) on the left, `control` right-aligned — macOS style.
 pub(crate) fn row(ui: &mut egui::Ui, label: &str, sub: Option<&str>, control: impl FnOnce(&mut egui::Ui)) {
+    row_with(ui, label, sub, ROW_CONTROL_W, control);
+}
+
+/// Like [`row`], reserving only enough space on the right for a [`switch`] so
+/// the label and description get the rest of the card width.
+pub(crate) fn switch_row(ui: &mut egui::Ui, label: &str, sub: Option<&str>, control: impl FnOnce(&mut egui::Ui)) {
+    row_with(ui, label, sub, SWITCH_CONTROL_W, control);
+}
+
+/// Convenience [`switch_row`] for a plain boolean preference.
+pub(crate) fn toggle_row(ui: &mut egui::Ui, label: &str, sub: Option<&str>, on: &mut bool) -> egui::Response {
+    let mut out = None;
+    switch_row(ui, label, sub, |ui| {
+        out = Some(switch(ui, on));
+    });
+    out.expect("switch_row always runs its control closure")
+}
+
+/// One settings row with an explicit `control_w` reservation on the right.
+pub(crate) fn row_with(
+    ui: &mut egui::Ui,
+    label: &str,
+    sub: Option<&str>,
+    control_w: f32,
+    control: impl FnOnce(&mut egui::Ui),
+) {
     // A lone label centres on a control that stands taller than it (a
     // slider). The control's height is only known once it's laid out, so the
     // label's top padding is last frame's, kept under the row's own id (the
@@ -1486,7 +1878,7 @@ pub(crate) fn row(ui: &mut egui::Ui, label: &str, sub: Option<&str>, control: im
     ui.horizontal(|ui| {
         // Never negative: a window's first frame (still sizing itself) can
         // have no room at all, and egui panics on a negative width.
-        let text_w = (ui.available_width() - ROW_CONTROL_W).max(0.0);
+        let text_w = (ui.available_width() - control_w).max(0.0);
         let text = ui.vertical(|ui| {
             ui.set_width(text_w);
             ui.add_space(pad);
@@ -1590,20 +1982,20 @@ pub(crate) fn row_sep(ui: &mut egui::Ui) {
 }
 
 /// A macOS-style sliding toggle switch. Clicking flips `on`; the knob and
-/// track colour animate between states. Liquid Glass has its own: a glass
-/// knob on a glowing gradient track (src/settings/glass_switch.rs).
+/// track colour animate between states. Liquid Glass has its own Apple-style
+/// interactive switch: elongated white pill at rest that morphs into a clear,
+/// magnifying Liquid Glass droplet with spring bounce and drag support
+/// (`src/settings/glass_switch.rs`).
 pub(crate) fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    if crate::theme::liquid_markers().is_some() {
+        return glass_switch::show(ui, on);
+    }
     let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(40.0, 22.0), egui::Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool(resp.id, *on);
-    if crate::theme::liquid_markers().is_some() {
-        let hover = ui.ctx().animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
-        glass_switch::paint(ui.painter(), rect, t, hover);
-        return resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    }
     let off = if crate::theme::is_light() {
         egui::Color32::from_gray(200)
     } else {
@@ -1861,6 +2253,23 @@ pub(crate) fn segmented<T: Copy + PartialEq>(
         p.text(seg(i as f32).center(), egui::Align2::CENTER_CENTER, *label, bold(12.5), mix(rest, lit_ink, lit));
     }
     changed
+}
+
+/// [`segmented`], centred in the width its card has left.
+pub(crate) fn segmented_centered<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    current: &mut T,
+    options: &[(T, &str)],
+    seg_w: f32,
+) -> bool {
+    let w = seg_w * options.len() as f32 + 6.0;
+    let lead = ((ui.available_width() - w) / 2.0).max(0.0);
+    ui.horizontal(|ui| {
+        ui.add_space(lead);
+        segmented(ui, id_salt, current, options, seg_w)
+    })
+    .inner
 }
 
 /// The glass of [`segmented`]'s chosen choice under Liquid Glass: a frosted
@@ -2318,18 +2727,12 @@ pub(crate) fn dropdown_option(
     item
 }
 
-/// An option's background: an accent-tinted card with a fine accent edge
-/// when it's the chosen one, a faint one under the pointer.
+/// An option's background: nothing but a white border when it's the chosen
+/// one, a faint card under the pointer.
 fn paint_option_card(p: &egui::Painter, rect: egui::Rect, radius: u8, selected: bool, hovered: bool) {
     let r = egui::CornerRadius::same(radius);
     if selected {
-        p.rect_filled(rect, r, drop_accent().gamma_multiply(0.18));
-        p.rect_stroke(
-            rect,
-            r,
-            egui::Stroke::new(1.0_f32, drop_accent_ink().gamma_multiply(0.38)),
-            egui::StrokeKind::Inside,
-        );
+        p.rect_stroke(rect, r, egui::Stroke::new(1.2_f32, drop_accent().gamma_multiply(0.9)), egui::StrokeKind::Inside);
     } else if hovered {
         p.rect_filled(rect, r, TEXT().gamma_multiply(0.05));
     }
@@ -2424,15 +2827,15 @@ fn paint_checkmark(p: &egui::Painter, c: egui::Pos2, colour: egui::Color32) {
     p.line_segment([b, d], stroke);
 }
 
-/// The dropdowns' accent: the theme's (its blue, Aurora's pink).
+/// The dropdowns' mark for "chosen" and "open": white, not the theme's
+/// accent (the text colour in light themes, where white wouldn't show).
 fn drop_accent() -> egui::Color32 {
-    crate::theme::selection_outline()
+    if crate::theme::is_light() { TEXT() } else { egui::Color32::WHITE }
 }
 
-/// The accent for ticks, icons and edges: a lighter tint of it on dark
-/// surfaces, the accent itself on light ones.
+/// The same, for ticks, icons and edges.
 fn drop_accent_ink() -> egui::Color32 {
-    if crate::theme::is_light() { drop_accent() } else { drop_accent().lerp_to_gamma(egui::Color32::WHITE, 0.25) }
+    drop_accent()
 }
 
 /// The open list's panel: a little below the window in dark themes, the
@@ -2453,7 +2856,7 @@ mod tests {
     use eframe::egui;
 
     /// The Settings window (plus its 36-point frame) always fits the screen;
-    /// on a normal one it keeps its usual 530 × 540.
+    /// on a normal one it keeps its 530 × 540 size.
     #[test]
     fn settings_window_fits_the_screen() {
         let screen = |w: f32, h: f32| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
@@ -2461,6 +2864,41 @@ mod tests {
         // 1366 × 768 at 250%: 546 × 307 points.
         let (w, h) = settings_window_size(screen(546.4, 307.2));
         assert!(w + 36.0 <= 546.4 && h + 36.0 <= 307.2, "{w} × {h}");
+    }
+
+    /// `toggle_row` keeps descriptions much wider than `row` (only reserving
+    /// room for the switch) and clicking its switch flips the value.
+    #[test]
+    fn toggle_row_gives_descriptions_room_and_toggles() {
+        use crate::slider::rig::Rig;
+
+        struct State {
+            on: bool,
+            switch_rect: egui::Rect,
+            desc_rect: egui::Rect,
+        }
+        const DESC: &str = "Watch the open folder so newly saved images appear automatically.";
+        fn scene(ui: &mut egui::Ui, s: &mut State) {
+            ui.set_width(460.0);
+            s.switch_rect = super::toggle_row(ui, "Live file updates", Some(DESC), &mut s.on).rect;
+        }
+        let mut rig = Rig::new(
+            State { on: false, switch_rect: egui::Rect::NOTHING, desc_rect: egui::Rect::NOTHING },
+            scene,
+        );
+        rig.idle();
+        let desc = rig.texts(DESC);
+        assert_eq!(desc.len(), 1, "description stays on a single line at 460px card width");
+        rig.state.desc_rect = desc[0];
+        assert!(
+            rig.state.desc_rect.right() < rig.state.switch_rect.left(),
+            "{:?} overlaps {:?}",
+            rig.state.desc_rect,
+            rig.state.switch_rect
+        );
+        rig.click(rig.state.switch_rect.center());
+        rig.idle();
+        assert!(rig.state.on);
     }
 
     /// Liquid Glass is saved as Glass plus a flag: a build that doesn't

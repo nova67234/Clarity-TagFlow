@@ -1,17 +1,18 @@
-//! The memory map: the AI's long-term memories (src/memory.rs) drawn as a
-//! cloudy 3D brain, from the "Creating 3D visualizations in chat" design.
-//! Each bright point is one memory; points of one colour share a topic and
-//! gather in one region of the brain, linked to their nearest neighbours.
-//! The brain sways gently while idle; drag to turn it, scroll to zoom,
-//! double-click to reset, and click a point to read the memory in the panel
-//! on the right, where it can be edited, forgotten, or asked about in chat.
+//! The memory map & memory explorer: the AI's long-term memories
+//! (`src/memory.rs`) as both an interactive 3D brain and a clean searchable
+//! list.
 //!
-//! Everything is drawn with egui's painter: a fixed, seeded cloud of points
-//! inside a brain-shaped volume (two hemispheres split by the central fissure,
-//! temporal lobes, cerebellum and brainstem), rotated and projected with a
-//! simple perspective every frame, far points dimmer and smaller than near
-//! ones. Opened from AI Settings → Memory (src/ai_settings.rs), or → Role
-//! play for role play's own memories (the same map, a separate store).
+//! Each bright point in the 3D brain is one memory; points of one colour share
+//! a topic and gather in one region of the brain, linked to their nearest
+//! neighbours. Users can browse, search (by title, details, or topic), sort
+//! (Newest / Oldest / A–Z), and solo-filter by topic directly from the list in
+//! either **Brain** mode (3D brain + live list/reader side-by-side, with smooth
+//! auto-focus rotation) or **List** mode (full-width 2-pane library).
+//!
+//! Opened from AI Settings → Memory (`src/ai_settings.rs`), or → Role play for
+//! role play's own memories (the same explorer, a separate store).
+
+use std::f32::consts::{PI, TAU};
 
 use eframe::egui;
 use egui::{Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
@@ -44,10 +45,10 @@ const HAZE: Color32 = Color32::from_rgb(127, 119, 221);
 /// The brain volume as ellipsoids (centre, radii) in brain space: x runs
 /// left → right, y down → up, z back → front.
 const PARTS: [([f32; 3], [f32; 3]); 6] = [
-    ([-0.30, 0.10, 0.00], [0.40, 0.52, 0.92]), // left hemisphere
-    ([0.30, 0.10, 0.00], [0.40, 0.52, 0.92]),  // right hemisphere
+    ([-0.30, 0.10, 0.00], [0.40, 0.52, 0.92]),  // left hemisphere
+    ([0.30, 0.10, 0.00], [0.40, 0.52, 0.92]),   // right hemisphere
     ([-0.40, -0.22, 0.18], [0.22, 0.24, 0.48]), // left temporal lobe
-    ([0.40, -0.22, 0.18], [0.22, 0.24, 0.48]), // right temporal lobe
+    ([0.40, -0.22, 0.18], [0.22, 0.24, 0.48]),  // right temporal lobe
     ([0.00, -0.36, -0.66], [0.46, 0.22, 0.30]), // cerebellum
     ([0.00, -0.62, -0.30], [0.11, 0.30, 0.12]), // brainstem
 ];
@@ -286,6 +287,24 @@ impl View {
     }
 }
 
+/// Yaw and pitch angles that rotate a 3D brain point `p` straight toward the
+/// front of the camera so the user doesn't have to hunt for it.
+fn focus_angles(p: [f32; 3]) -> (f32, f32) {
+    let yaw = p[0].atan2(p[2]);
+    let r_xz = (p[0] * p[0] + p[2] * p[2]).sqrt();
+    let pitch = p[1].atan2(r_xz.max(0.25)).clamp(-0.65, 0.65);
+    (yaw, pitch)
+}
+
+/// Shortest signed angular difference from `a` to `b`, wrapped to `(-PI, PI]`.
+fn angle_diff(a: f32, b: f32) -> f32 {
+    let mut d = (b - a + PI).rem_euclid(TAU) - PI;
+    if d <= -PI {
+        d += TAU;
+    }
+    d
+}
+
 /// A radial glow: `col` at the centre, half strength at 45% of the radius,
 /// fully clear at the rim, so there are no hard ring edges.
 fn soft_glow(painter: &egui::Painter, c: Pos2, r: f32, col: Color32) {
@@ -294,7 +313,7 @@ fn soft_glow(painter: &egui::Painter, c: Pos2, r: f32, col: Color32) {
     mesh.colored_vertex(c, col);
     let mid = col.gamma_multiply(0.5);
     for i in 0..n {
-        let a = i as f32 / n as f32 * std::f32::consts::TAU;
+        let a = i as f32 / n as f32 * TAU;
         let d = egui::vec2(a.cos(), a.sin());
         mesh.colored_vertex(c + d * (r * 0.45), mid);
         mesh.colored_vertex(c + d * r, Color32::TRANSPARENT);
@@ -309,10 +328,29 @@ fn soft_glow(painter: &egui::Painter, c: Pos2, r: f32, col: Color32) {
     painter.add(mesh);
 }
 
-/// What the right-hand panel shows.
+/// How the explorer lays out the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    /// Clean 2-pane library: searchable memory list on the left, reader on the right.
+    List,
+    /// Interactive 3D brain on the left, live list / reader on the right.
+    #[default]
+    Brain,
+}
+
+/// Order of memories in the browsable list.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum SortOrder {
+    #[default]
+    Newest,
+    Oldest,
+    Alpha,
+}
+
+/// What the detail pane shows.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Panel {
-    /// Nothing selected: how to read the map, and the topic list.
+    /// Nothing selected: browsable list in Brain mode, calm prompt in List mode.
     #[default]
     Overview,
     /// The selected memory.
@@ -323,11 +361,27 @@ enum Panel {
     New,
 }
 
+/// One matching memory entry for list rendering and prev/next navigation.
+#[derive(Clone, Copy)]
+struct Entry {
+    topic_idx: usize,
+    mem_idx: usize,
+    id: u64,
+    stamp: i64,
+}
+
 /// The memory map window's state, owned by `LlmState`.
 pub struct MapState {
     pub open: bool,
+    /// The back button was clicked: the window closes and AI Settings (where
+    /// the map is opened from) comes back.
+    back: bool,
     /// Which store the map shows: the main memory or role play's.
     kind: MemoryKind,
+    /// List library vs 3D brain view.
+    mode: ViewMode,
+    /// Sort order for the browsable memory list.
+    sort: SortOrder,
     /// Role play: the character's name, for the title ("Mira's memories").
     ai_name: String,
     /// A memory just forgotten, for the window to finish off (role play
@@ -337,15 +391,20 @@ pub struct MapState {
     base_yaw: f32,
     pitch: f32,
     zoom: f32,
+    /// Smooth camera focus target `(yaw, pitch)` when a memory is picked from
+    /// the list so its dot swings cleanly to the front.
+    focus_target: Option<(f32, f32)>,
     /// Idle-sway clock (seconds); frozen while the pointer is over the brain
-    /// so points hold still to be clicked.
+    /// or while focused on a memory so points hold still to be clicked.
     sway: f64,
     last_time: Option<f64>,
     search: String,
-    /// Topic names switched off with the pills.
-    hidden: Vec<String>,
+    /// Solo topic filter (`None` = All topics).
+    active_topic: Option<String>,
     /// The selected memory's id (ids are unique across topics).
     selected: Option<u64>,
+    /// Memory currently hovered in the list (highlighted live in the 3D brain).
+    list_hovered: Option<u64>,
     panel: Panel,
     draft_topic: String,
     draft_new_topic: String,
@@ -353,23 +412,31 @@ pub struct MapState {
     draft_text: String,
     cloud: Option<Cloud>,
     layout: Option<Layout>,
+    /// The album pictures the memories are about, by name (`Memory::image`),
+    /// once decoded: shown in the list's rows and in the reader.
+    thumbs: std::collections::HashMap<String, egui::TextureHandle>,
 }
 
 impl Default for MapState {
     fn default() -> Self {
         Self {
             open: false,
+            back: false,
             kind: MemoryKind::Main,
+            mode: ViewMode::Brain,
+            sort: SortOrder::Newest,
             ai_name: String::new(),
             forgotten: None,
             base_yaw: START_YAW,
             pitch: START_PITCH,
             zoom: 1.0,
+            focus_target: None,
             sway: 0.0,
             last_time: None,
             search: String::new(),
-            hidden: Vec::new(),
+            active_topic: None,
             selected: None,
+            list_hovered: None,
             panel: Panel::Overview,
             draft_topic: String::new(),
             draft_new_topic: String::new(),
@@ -377,6 +444,7 @@ impl Default for MapState {
             draft_text: String::new(),
             cloud: None,
             layout: None,
+            thumbs: std::collections::HashMap::new(),
         }
     }
 }
@@ -399,14 +467,34 @@ pub fn window(ctx: &egui::Context, llm: &mut crate::llm::LlmState, top: f32) {
     }
     let mut map = std::mem::take(&mut llm.memory_map);
     map.ai_name = llm.roleplay.ai_display().to_string();
+    // The pictures memories are about, for the list and the reader. They
+    // decode off the UI thread, so one shows up a moment after its row.
+    let wanted: Vec<String> = {
+        let store = match map.kind {
+            MemoryKind::Main => &llm.memory,
+            MemoryKind::Roleplay => &llm.rp_memory,
+        };
+        store
+            .topics
+            .iter()
+            .flat_map(|t| &t.memories)
+            .filter_map(|m| m.image.clone())
+            .filter(|name| !map.thumbs.contains_key(name))
+            .collect()
+    };
+    for name in wanted {
+        if let Some(tex) = crate::album::load(map.kind, &name).and_then(|p| llm.media_thumb(ctx, &p)) {
+            map.thumbs.insert(name, tex);
+        }
+    }
     let mut ask: Option<String> = None;
     let screen = ctx.content_rect();
     let room = map_room(screen, top, llm.input_rect.map(|(card, _)| card));
     // The frame's 18-point margins and 1-point edge, both sides.
     const FRAME: f32 = 2.0 * (18.0 + 1.0);
     let size = egui::vec2(
-        (screen.width() - 120.0).clamp(640.0, 980.0).min(room.width() - FRAME).max(0.0),
-        (room.height() - FRAME).clamp(0.0, 640.0),
+        (screen.width() - 100.0).clamp(680.0, 1020.0).min(room.width() - FRAME).max(0.0),
+        (room.height() - FRAME).clamp(0.0, 660.0),
     );
     egui::Window::new("Memory map")
         .id(egui::Id::new("memory_map_window"))
@@ -417,11 +505,13 @@ pub fn window(ctx: &egui::Context, llm: &mut crate::llm::LlmState, top: f32) {
         .frame(crate::settings::fresh_window_frame())
         .fixed_size(size)
         .show(ctx, |ui| {
+            crate::settings::begin_main_look();
             let store = match map.kind {
                 MemoryKind::Main => &mut llm.memory,
                 MemoryKind::Roleplay => &mut llm.rp_memory,
             };
             map.ui(ui, store, &mut ask);
+            crate::settings::end_main_look();
         });
     // Forgetting a memory about a kept picture deletes the picture (from
     // that memory's own album).
@@ -433,6 +523,10 @@ pub fn window(ctx: &egui::Context, llm: &mut crate::llm::LlmState, top: f32) {
     if let Some(q) = ask {
         add_question(&mut llm.draft, &q);
         map.open = false;
+    }
+    if std::mem::take(&mut map.back) {
+        map.open = false;
+        llm.gen_settings_open = true;
     }
     llm.memory_map = map;
 }
@@ -466,10 +560,23 @@ fn add_question(draft: &mut String, question: &str) {
 
 impl MapState {
     /// Open the map on `kind`'s memories (switching stores starts afresh:
-    /// no selection, search or hidden topics carried over).
+    /// no selection, search or topic filter carried over). Role play opens
+    /// directly in the friendly **List** view by default so memories are
+    /// immediately readable and searchable, with the 3D **Brain** one click away.
     pub fn show(&mut self, kind: MemoryKind) {
+        let default_mode = match kind {
+            MemoryKind::Roleplay => ViewMode::List,
+            MemoryKind::Main => ViewMode::Brain,
+        };
+        self.show_in(kind, default_mode);
+    }
+
+    /// Open `kind`'s memories in a specific [`ViewMode`] (`List` or `Brain`).
+    pub fn show_in(&mut self, kind: MemoryKind, mode: ViewMode) {
         if self.kind != kind {
-            *self = MapState { kind, ..Default::default() };
+            *self = MapState { kind, mode, ..Default::default() };
+        } else {
+            self.mode = mode;
         }
         self.open = true;
     }
@@ -482,6 +589,47 @@ impl MapState {
                 "Role play memories".to_string()
             }
             MemoryKind::Roleplay => format!("{}'s memories", self.ai_name),
+        }
+    }
+
+    /// Collect all memories matching the current topic filter & search query,
+    /// sorted by `self.sort`.
+    fn matching_entries(&self, store: &MemoryStore) -> Vec<Entry> {
+        let mut out = Vec::new();
+        for (ti, topic) in store.topics.iter().enumerate() {
+            if let Some(active) = &self.active_topic
+                && &topic.name != active
+            {
+                continue;
+            }
+            for (mi, m) in topic.memories.iter().enumerate() {
+                if self.matches(&topic.name, &m.title, &m.text) {
+                    out.push(Entry { topic_idx: ti, mem_idx: mi, id: m.id, stamp: m.updated.max(m.created) });
+                }
+            }
+        }
+        match self.sort {
+            SortOrder::Newest => out.sort_by(|a, b| b.stamp.cmp(&a.stamp).then_with(|| b.id.cmp(&a.id))),
+            SortOrder::Oldest => out.sort_by(|a, b| a.stamp.cmp(&b.stamp).then_with(|| a.id.cmp(&b.id))),
+            SortOrder::Alpha => out.sort_by(|a, b| {
+                let ta = store.topics[a.topic_idx].memories[a.mem_idx].title.to_lowercase();
+                let tb = store.topics[b.topic_idx].memories[b.mem_idx].title.to_lowercase();
+                ta.cmp(&tb).then_with(|| b.stamp.cmp(&a.stamp))
+            }),
+        }
+        out
+    }
+
+    /// Select memory `id`, open its reader, and smoothly rotate the 3D brain
+    /// so its dot comes straight to the front.
+    fn select_memory(&mut self, id: u64) {
+        self.selected = Some(id);
+        self.panel = Panel::View;
+        if let Some(pos) = self.layout.as_ref().and_then(|l| l.nodes.iter().find(|n| n.id == id).map(|n| n.pos)) {
+            // Reset idle sway offset into base_yaw so focusing starts seamlessly.
+            self.base_yaw += 0.5 * (self.sway * 0.35).sin() as f32;
+            self.sway = 0.0;
+            self.focus_target = Some(focus_angles(pos));
         }
     }
 
@@ -507,83 +655,163 @@ impl MapState {
                 }
             }
         }
+        // Drop a stale solo topic filter if that topic was emptied/deleted.
+        if let Some(active) = &self.active_topic
+            && !store.topics.iter().any(|t| &t.name == active)
+        {
+            self.active_topic = None;
+        }
 
-        // Esc backs out of an edit first, then closes the map.
+        let entries = self.matching_entries(store);
+
+        // Keyboard shortcuts when not typing in a text field:
+        // - Esc backs out of edit/delete/new first, then closes the window.
+        // - Up/Down step cleanly through matching memories.
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             match self.panel {
                 Panel::Edit | Panel::ConfirmDelete => self.panel = Panel::View,
                 Panel::New => self.panel = Panel::Overview,
                 _ => self.open = false,
             }
+        } else if !typing && matches!(self.panel, Panel::Overview | Panel::View) && !entries.is_empty() {
+            let step = if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                1
+            } else if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                -1
+            } else {
+                0
+            };
+            if step != 0 {
+                let cur = self.selected.and_then(|id| entries.iter().position(|e| e.id == id));
+                let next_idx = match cur {
+                    Some(i) => (i as i32 + step).rem_euclid(entries.len() as i32) as usize,
+                    None if step > 0 => 0,
+                    None => entries.len() - 1,
+                };
+                self.select_memory(entries[next_idx].id);
+            }
+        }
+
+        // In List mode with memories available and nothing open yet, auto-select
+        // the newest matching memory so the right-hand reader is immediately useful.
+        if self.mode == ViewMode::List && self.panel == Panel::Overview && self.selected.is_none()
+            && let Some(first) = entries.first()
+        {
+            self.selected = Some(first.id);
+            self.panel = Panel::View;
         }
 
         self.header(ui, store);
         ui.add_space(10.0);
-        self.filters(ui, store);
-        ui.add_space(8.0);
+        self.filters(ui, store, entries.len());
+        ui.add_space(10.0);
 
         let avail = ui.available_size().max(Vec2::ZERO);
-        // 280 points, less in a narrow window so the brain keeps most of it.
-        let detail_w = 280.0_f32.min(avail.x * 0.42);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.0;
-            self.canvas(ui, egui::vec2((avail.x - detail_w - 16.0).max(0.0), avail.y), store);
-            ui.vertical(|ui| {
-                ui.set_width(detail_w);
-                ui.set_max_width(detail_w);
-                ui.set_height(avail.y);
-                // The scrollbar rides in the window's margin, not over the
-                // panel's text.
-                const SCROLL_GUTTER: f32 = 12.0;
-                let mut scroll_ui = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
-                egui::ScrollArea::vertical()
-                    .id_salt("memory_detail")
-                    .auto_shrink([false, false])
-                    .show(&mut scroll_ui, |ui| {
-                        // Both: the width alone is only a minimum, and a
-                        // long line would widen the whole window.
+        match self.mode {
+            ViewMode::Brain => {
+                // 320 points (clamped on narrow windows) gives the live list and
+                // reader comfortable breathing room beside the 3D brain.
+                let detail_w = 320.0_f32.min(avail.x * 0.45);
+                let prev_hover = self.list_hovered;
+                self.list_hovered = None;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    self.canvas(ui, egui::vec2((avail.x - detail_w - 16.0).max(0.0), avail.y), store, prev_hover);
+                    ui.vertical(|ui| {
                         ui.set_width(detail_w);
                         ui.set_max_width(detail_w);
-                        self.detail(ui, store, ask);
+                        ui.set_height(avail.y);
+                        const SCROLL_GUTTER: f32 = 12.0;
+                        let mut scroll_ui = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
+                        egui::ScrollArea::vertical()
+                            .id_salt("memory_detail_brain")
+                            .auto_shrink([false, false])
+                            .show(&mut scroll_ui, |ui| {
+                                ui.set_width(detail_w);
+                                ui.set_max_width(detail_w);
+                                self.detail(ui, store, &entries, ask);
+                            });
+                        crate::edge_scroll_done(ui, &scroll_ui, SCROLL_GUTTER);
                     });
-                crate::edge_scroll_done(ui, &scroll_ui, SCROLL_GUTTER);
-            });
-        });
+                });
+                if self.list_hovered != prev_hover {
+                    ui.ctx().request_repaint();
+                }
+            }
+            ViewMode::List => {
+                let list_w = (avail.x * 0.44).clamp(240.0, 410.0);
+                let detail_w = (avail.x - list_w - 16.0).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    // Left column: always-visible searchable & sortable list.
+                    ui.vertical(|ui| {
+                        ui.set_width(list_w);
+                        ui.set_max_width(list_w);
+                        ui.set_height(avail.y);
+                        egui::Frame::new()
+                            .fill(crate::settings::well_fill())
+                            .stroke(Stroke::new(1.0_f32, crate::settings::hairline()))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width((list_w - 22.0).max(0.0));
+                                ui.set_height((avail.y - 22.0).max(0.0));
+                                self.list_header(ui, store, entries.len());
+                                ui.add_space(6.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("memory_list_pane")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        self.memory_list(ui, store, &entries, true);
+                                    });
+                            });
+                    });
+                    // Right column: spacious reader / editor.
+                    ui.vertical(|ui| {
+                        ui.set_width(detail_w);
+                        ui.set_max_width(detail_w);
+                        ui.set_height(avail.y);
+                        const SCROLL_GUTTER: f32 = 12.0;
+                        let mut scroll_ui = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
+                        egui::ScrollArea::vertical()
+                            .id_salt("memory_detail_list")
+                            .auto_shrink([false, false])
+                            .show(&mut scroll_ui, |ui| {
+                                ui.set_width(detail_w);
+                                ui.set_max_width(detail_w);
+                                self.detail(ui, store, &entries, ask);
+                            });
+                        crate::edge_scroll_done(ui, &scroll_ui, SCROLL_GUTTER);
+                    });
+                });
+            }
+        }
     }
 
-    /// Icon + title + counts on the left; "New memory" and close on the right.
-    /// The buttons are placed first, so a long title (a character's name) is
-    /// cut short before it reaches them.
+    /// Icon + title + counts on the left; `List | Brain` switch, "New memory",
+    /// and close on the right.
     fn header(&mut self, ui: &mut egui::Ui, store: &MemoryStore) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::image(
-                            egui::Image::new(egui::include_image!("../icons/close.svg"))
-                                .fit_to_exact_size(egui::vec2(24.0, 24.0))
-                                .tint(TEXT()),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_text("Close")
-                    .clicked()
-                {
+                if crate::settings::close_button(ui, "Close (Esc)") {
                     self.open = false;
                 }
-                if !store.load_failed {
-                    let new = egui::Button::image_and_text(
-                        egui::Image::new(egui::include_image!("../icons/add.svg"))
-                            .fit_to_exact_size(egui::vec2(14.0, 14.0))
-                            .tint(TEXT()),
-                        egui::RichText::new("New memory").size(12.5),
-                    );
-                    if ui.add(new).on_hover_text("Write a memory yourself").clicked() {
-                        self.start_new(store);
-                    }
+                if !store.load_failed && crate::settings::button(ui, "+ New memory").on_hover_text("Write a memory yourself").clicked() {
+                    self.start_new(store);
                 }
+                crate::settings::segmented(
+                    ui,
+                    "memory_view_mode",
+                    &mut self.mode,
+                    &[(ViewMode::List, "List"), (ViewMode::Brain, "3D Brain")],
+                    74.0,
+                );
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if back_button(ui) {
+                        self.back = true;
+                    }
                     ui.add(
                         egui::Image::new(egui::include_image!("../icons/ai-brain.svg"))
                             .fit_to_exact_size(egui::vec2(22.0, 22.0))
@@ -615,57 +843,243 @@ impl MapState {
 
     fn start_new(&mut self, store: &MemoryStore) {
         self.panel = Panel::New;
-        self.draft_topic = match store.topics.first() {
-            Some(t) => t.name.clone(),
-            None if self.kind == MemoryKind::Roleplay => "Story".to_string(),
-            None => String::new(),
+        self.draft_topic = match (&self.active_topic, store.topics.first()) {
+            (Some(active), _) => active.clone(),
+            (None, Some(t)) => t.name.clone(),
+            (None, None) if self.kind == MemoryKind::Roleplay => "Story".to_string(),
+            (None, None) => String::new(),
         };
         self.draft_new_topic.clear();
         self.draft_title.clear();
         self.draft_text.clear();
     }
 
-    /// The search box and one pill per topic (click to show / hide it).
-    fn filters(&mut self, ui: &mut egui::Ui, store: &MemoryStore) {
+    /// Search box (with instant clear button) + intuitive solo topic pills
+    /// (`All` + one pill per topic).
+    fn filters(&mut self, ui: &mut egui::Ui, store: &MemoryStore, matched: usize) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-            crate::settings::pill_field(ui, 220.0, egui::TextEdit::singleline(&mut self.search).hint_text("Search memories"));
-            ui.add_space(6.0);
-            for (ti, topic) in store.topics.iter().enumerate() {
-                let on = !self.hidden.contains(&topic.name);
-                if pill(ui, topic_color(ti), &topic.name, topic.memories.len(), on).clicked() {
-                    if on {
-                        self.hidden.push(topic.name.clone());
+            crate::settings::pill_field(
+                ui,
+                236.0,
+                egui::TextEdit::singleline(&mut self.search).hint_text("Search titles, details, or topics…"),
+            );
+            if !self.search.is_empty() && crate::settings::clear_button(ui, "Clear search").clicked() {
+                self.search.clear();
+            }
+            if !self.search.trim().is_empty() || self.active_topic.is_some() {
+                let badge = if matched == 1 { "1 match".to_string() } else { format!("{matched} matches") };
+                let col = if matched == 0 { Color32::from_rgb(214, 140, 40) } else { ACCENT1() };
+                crate::settings::status_pill(ui, &badge, col);
+            }
+            if !store.topics.is_empty() {
+                ui.add_space(4.0);
+                let all_on = self.active_topic.is_none();
+                if pill(ui, ACCENT1(), "All", store.count(), all_on, "Show all topics").clicked() {
+                    self.active_topic = None;
+                }
+                for (ti, topic) in store.topics.iter().enumerate() {
+                    let on = self.active_topic.as_deref() == Some(topic.name.as_str());
+                    let tip = if on {
+                        "Click again to show all topics".to_string()
                     } else {
-                        self.hidden.retain(|h| h != &topic.name);
+                        format!("Show only {}", topic.name)
+                    };
+                    if pill(ui, topic_color(ti), &topic.name, topic.memories.len(), on, &tip).clicked() {
+                        self.active_topic = if on { None } else { Some(topic.name.clone()) };
                     }
                 }
             }
         });
     }
 
-    fn matches(&self, title: &str, text: &str) -> bool {
+    fn matches(&self, topic: &str, title: &str, text: &str) -> bool {
         let q = self.search.trim().to_lowercase();
-        q.is_empty() || title.to_lowercase().contains(&q) || text.to_lowercase().contains(&q)
+        q.is_empty()
+            || topic.to_lowercase().contains(&q)
+            || title.to_lowercase().contains(&q)
+            || text.to_lowercase().contains(&q)
     }
 
-    /// The brain itself.
-    fn canvas(&mut self, ui: &mut egui::Ui, size: Vec2, store: &MemoryStore) {
+    fn topic_visible(&self, topic_name: &str) -> bool {
+        self.active_topic.as_deref().is_none_or(|a| a == topic_name)
+    }
+
+    /// Sort bar at the top of the browsable memory list.
+    fn list_header(&mut self, ui: &mut egui::Ui, store: &MemoryStore, matched: usize) {
+        ui.horizontal(|ui| {
+            let label = match &self.active_topic {
+                Some(t) => format!("{} ({matched})", t.to_uppercase()),
+                None if !self.search.trim().is_empty() => format!("MATCHES ({matched})"),
+                None => format!("ALL MEMORIES ({})", store.count()),
+            };
+            caption(ui, &label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                for (order, text) in [(SortOrder::Alpha, "A–Z"), (SortOrder::Oldest, "Oldest"), (SortOrder::Newest, "Newest")] {
+                    let active = self.sort == order;
+                    let col = if active { ACCENT1() } else { MUTED() };
+                    let resp = ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(text).color(col).size(11.5))
+                                .frame(false),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        self.sort = order;
+                    }
+                }
+            });
+        });
+    }
+
+    /// Scrollable clickable list of matching memories (used in both List mode
+    /// and the Brain mode's right-hand overview).
+    fn memory_list(&mut self, ui: &mut egui::Ui, store: &MemoryStore, entries: &[Entry], show_topic_chip: bool) {
+        if store.count() == 0 {
+            ui.add_space(16.0);
+            ui.label(egui::RichText::new("No memories yet").color(TEXT()).font(crate::settings::bold(14.0)));
+            ui.add_space(4.0);
+            let how = match self.kind {
+                MemoryKind::Main => {
+                    "Turn on Remember across chats in AI Settings, or add one yourself with + New memory."
+                }
+                MemoryKind::Roleplay => {
+                    "Memories are written automatically as your role play unfolds, or you can add one with + New memory."
+                }
+            };
+            ui.label(egui::RichText::new(how).color(MUTED()).size(12.5));
+            return;
+        }
+        if entries.is_empty() {
+            ui.add_space(16.0);
+            ui.label(egui::RichText::new("No matching memories").color(TEXT()).font(crate::settings::bold(13.5)));
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Try a different search word or clear the active topic filter.")
+                    .color(MUTED())
+                    .size(12.0),
+            );
+            ui.add_space(8.0);
+            if crate::settings::button(ui, "Clear filters").clicked() {
+                self.search.clear();
+                self.active_topic = None;
+            }
+            return;
+        }
+
+        ui.spacing_mut().item_spacing.y = 6.0;
+        for &e in entries {
+            let topic = &store.topics[e.topic_idx];
+            let m = &topic.memories[e.mem_idx];
+            let col = topic_color(e.topic_idx);
+            let is_sel = self.selected == Some(e.id);
+            let has_snippet = !m.text.trim().is_empty();
+            // A memory about a kept picture shows it (an empty tile while it
+            // decodes).
+            let picture = m.image.as_ref().map(|name| self.thumbs.get(name).cloned());
+            let row_h = if has_snippet || picture.is_some() { 56.0 } else { 38.0 };
+            let avail_w = ui.available_width().max(40.0);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail_w, row_h), egui::Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            if resp.hovered() {
+                self.list_hovered = Some(e.id);
+            }
+            if resp.clicked() {
+                self.select_memory(e.id);
+            }
+            if !ui.is_rect_visible(rect) {
+                continue;
+            }
+
+            let date_str = format_date(e.stamp);
+            let date_galley = ui.painter().layout_no_wrap(date_str, egui::FontId::proportional(11.0), MUTED());
+            let date_w = date_galley.size().x;
+
+            let title_x = rect.left() + if picture.is_some() { 74.0 } else { 26.0 };
+            let mut right_used = date_w + 16.0;
+            let topic_chip = if show_topic_chip && self.active_topic.is_none() {
+                let topic_g = elided(ui, &topic.name, egui::FontId::proportional(10.5), col, 86.0);
+                let tw = topic_g.size().x;
+                let tx = rect.right() - right_used - tw - 8.0;
+                if tx > rect.left() + 100.0 {
+                    right_used += tw + 14.0;
+                    Some((tx, topic_g))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let title_w = (rect.right() - right_used - title_x).max(24.0);
+            let title_g = elided(ui, &m.title, crate::settings::bold(13.0), TEXT(), title_w);
+            let snip_g = if has_snippet {
+                let one_line: String = m.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let snip_w = (rect.right() - 12.0 - title_x).max(24.0);
+                Some(elided(ui, &one_line, egui::FontId::proportional(11.5), MUTED(), snip_w))
+            } else {
+                None
+            };
+
+            let p = ui.painter();
+            let fill = if is_sel {
+                col.gamma_multiply(0.16)
+            } else if resp.hovered() {
+                if is_light() { Color32::from_black_alpha(12) } else { Color32::from_white_alpha(14) }
+            } else {
+                Color32::TRANSPARENT
+            };
+            let stroke = if is_sel {
+                Stroke::new(1.0_f32, col.gamma_multiply(0.65))
+            } else if resp.hovered() {
+                Stroke::new(1.0_f32, crate::settings::hairline())
+            } else {
+                Stroke::NONE
+            };
+            p.rect(rect, CornerRadius::same(11), fill, stroke, egui::StrokeKind::Inside);
+
+            // Coloured topic dot on the left.
+            let dot_c = egui::pos2(rect.left() + 14.0, rect.top() + 17.0);
+            p.circle_filled(dot_c, 4.0, col);
+
+            if let Some(tex) = &picture {
+                let tile = Rect::from_min_size(egui::pos2(rect.left() + 26.0, rect.center().y - 20.0), egui::vec2(40.0, 40.0));
+                picture_tile(ui, tile, tex.as_ref(), CornerRadius::same(8));
+            }
+
+            // Date right-aligned on line 1.
+            p.galley(egui::pos2(rect.right() - 10.0 - date_w, rect.top() + 11.0), date_galley, MUTED());
+
+            if let Some((tx, topic_g)) = topic_chip {
+                p.galley(egui::pos2(tx, rect.top() + 11.5), topic_g, col);
+            }
+
+            // Bold title on line 1.
+            p.galley(egui::pos2(title_x, rect.top() + 9.0), title_g, TEXT());
+
+            // Single-line preview snippet on line 2.
+            if let Some(snip_g) = snip_g {
+                p.galley(egui::pos2(title_x, rect.top() + 31.0), snip_g, MUTED());
+            }
+        }
+    }
+
+    /// The 3D brain canvas.
+    fn canvas(&mut self, ui: &mut egui::Ui, size: Vec2, store: &MemoryStore, list_hovered: Option<u64>) {
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let light = is_light();
         let bg = if light { Color32::from_rgb(247, 247, 251) } else { Color32::from_rgb(16, 16, 20) };
         painter.rect_filled(rect, CornerRadius::same(14), bg);
 
-        // --- Motion: idle sway, drag to turn, scroll / pinch to zoom. ---
+        // --- Motion: smooth auto-focus, idle sway, drag to turn, scroll to zoom. ---
         let now = ui.input(|i| i.time);
         let dt = self.last_time.map_or(0.0, |t| (now - t).clamp(0.0, 0.1));
         self.last_time = Some(now);
-        let hovering = resp.hovered() || resp.dragged();
-        if !hovering {
-            self.sway += dt;
-        }
+        let hovering = resp.hovered() || resp.dragged() || list_hovered.is_some();
+
         if resp.dragged() {
+            self.focus_target = None;
             let d = resp.drag_delta();
             self.base_yaw += d.x * 0.008;
             self.pitch = (self.pitch + d.y * 0.006).clamp(-0.9, 0.9);
@@ -675,10 +1089,30 @@ impl MapState {
             self.zoom = (self.zoom * (1.0 + scroll * 0.0015) * pinch).clamp(0.6, 2.6);
         }
         if resp.double_clicked() {
+            self.focus_target = None;
             self.base_yaw = START_YAW;
             self.pitch = START_PITCH;
             self.zoom = 1.0;
         }
+
+        let mut focusing = false;
+        if let Some((ty, tp)) = self.focus_target {
+            let dy = angle_diff(self.base_yaw, ty);
+            let dp = tp - self.pitch;
+            if dy.abs() < 0.006 && dp.abs() < 0.006 {
+                self.base_yaw = ty;
+                self.pitch = tp;
+                self.focus_target = None;
+            } else {
+                let k = 1.0 - (-9.0 * dt as f32).exp();
+                self.base_yaw += dy * k;
+                self.pitch += dp * k;
+                focusing = true;
+            }
+        } else if !hovering && self.selected.is_none() {
+            self.sway += dt;
+        }
+
         let yaw = self.base_yaw + 0.5 * (self.sway * 0.35).sin() as f32;
         let view = View::new(yaw, self.pitch, rect, self.zoom);
         let size_k = self.zoom.sqrt();
@@ -718,12 +1152,18 @@ impl MapState {
             hit: bool,
         }
         let mut shown: Vec<Shown> = Vec::with_capacity(layout.nodes.len());
+        let mut any_hit = false;
         for (i, n) in layout.nodes.iter().enumerate() {
             let (pos, s, d) = view.project(n.pos);
             let topic = &store.topics[n.topic];
-            let visible = !self.hidden.contains(&topic.name);
+            let visible = self.topic_visible(&topic.name);
             let hit = visible
-                && topic.memories.iter().find(|m| m.id == n.id).is_some_and(|m| self.matches(&m.title, &m.text));
+                && topic
+                    .memories
+                    .iter()
+                    .find(|m| m.id == n.id)
+                    .is_some_and(|m| self.matches(&topic.name, &m.title, &m.text));
+            any_hit |= hit;
             shown.push(Shown { node: i, pos, s, d, visible, hit });
         }
 
@@ -733,30 +1173,35 @@ impl MapState {
                 .iter()
                 .filter(|sh| sh.visible && sh.hit)
                 .map(|sh| (sh.pos.distance(p), sh))
-                .filter(|(dist, sh)| *dist < 9.0 + 3.0 * sh.s)
+                // Slightly wider hit radius makes dots much easier to click.
+                .filter(|(dist, sh)| *dist < 12.0 + 3.5 * sh.s)
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, sh)| sh.node)
         });
+        let list_hovered_idx = list_hovered.and_then(|id| layout.nodes.iter().position(|n| n.id == id));
+
         if hovered.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         } else if resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
-        if resp.clicked() {
+        let clicked_pick: Option<Option<u64>> = if resp.clicked() {
             match hovered {
-                Some(i) => {
-                    self.selected = Some(layout.nodes[i].id);
-                    self.panel = Panel::View;
-                }
-                // A click on empty space clears the selection, but never
-                // throws away an edit in progress.
-                None if self.panel == Panel::View => {
-                    self.selected = None;
-                    self.panel = Panel::Overview;
-                }
-                None => {}
+                Some(i) => Some(Some(layout.nodes[i].id)),
+                // A click on empty space clears the selection, returning to
+                // the live browsable list (never throws away an edit).
+                None if self.panel == Panel::View => Some(None),
+                None => None,
             }
-        }
+        } else {
+            None
+        };
+        let preview_selected = match clicked_pick {
+            Some(Some(id)) => Some(id),
+            Some(None) => None,
+            None => self.selected,
+        };
+        let selected_idx = preview_selected.and_then(|id| layout.nodes.iter().position(|n| n.id == id));
 
         for &(a, b) in &layout.links {
             let (sa, sb) = (&shown[a], &shown[b]);
@@ -773,34 +1218,38 @@ impl MapState {
             let n = &layout.nodes[sh.node];
             let col = topic_color(n.topic);
             let near = 0.45 + 0.55 * sh.d;
-            let is_sel = self.selected == Some(n.id);
-            let is_hov = hovered == Some(sh.node);
+            let is_sel = preview_selected == Some(n.id);
+            let is_hov = hovered == Some(sh.node) || list_hovered_idx == Some(sh.node);
             if !sh.hit {
-                painter.circle_filled(sh.pos, 2.6 * sh.s * size_k, col.gamma_multiply(0.18));
+                painter.circle_filled(sh.pos, 2.5 * sh.s * size_k, col.gamma_multiply(0.16));
                 continue;
             }
-            soft_glow(&painter, sh.pos, 13.0 * sh.s * size_k, col.gamma_multiply(0.42 * near));
-            let r = if is_sel || is_hov { 5.6 } else { 3.8 } * sh.s * size_k;
-            painter.circle_filled(sh.pos, r, col.gamma_multiply(0.55 + 0.45 * near));
-            if is_sel {
+            let glow_r = if is_sel || is_hov { 19.0 } else { 13.0 } * sh.s * size_k;
+            let glow_a = if is_sel || is_hov { 0.65 } else { 0.42 * near };
+            soft_glow(&painter, sh.pos, glow_r, col.gamma_multiply(glow_a));
+            let r = if is_sel || is_hov { 6.0 } else { 4.1 } * sh.s * size_k;
+            painter.circle_filled(sh.pos, r, col.gamma_multiply(0.58 + 0.42 * near));
+            if is_sel || is_hov {
                 let ring = if light { Color32::from_gray(30) } else { Color32::WHITE };
-                painter.circle_stroke(sh.pos, r + 2.5, Stroke::new(1.5_f32, ring));
+                painter.circle_stroke(sh.pos, r + 2.6, Stroke::new(1.6_f32, ring));
             }
         }
 
-        // The hovered memory's title, in a chip beside it.
-        if let Some(i) = hovered {
+        // Floating title chip beside the hovered dot (from canvas OR list),
+        // falling back to the selected dot so you always see where it sits.
+        let label_idx = hovered.or(list_hovered_idx).or(selected_idx);
+        if let Some(i) = label_idx
+            && shown[i].visible
+        {
             let n = &layout.nodes[i];
             if let Some(m) = store.topics[n.topic].memories.iter().find(|m| m.id == n.id) {
                 let pad = egui::vec2(8.0, 4.0);
-                // Cut short to fit the canvas (with its 6-point inset).
-                let max_w = (rect.width() - 12.0 - pad.x * 2.0).clamp(24.0, 300.0);
+                let max_w = (rect.width() - 12.0 - pad.x * 2.0).clamp(24.0, 280.0);
                 let galley = elided(ui, &m.title, egui::FontId::proportional(12.5), TEXT(), max_w);
                 let mut chip = Rect::from_min_size(shown[i].pos + egui::vec2(12.0, -28.0), galley.size() + pad * 2.0);
                 if chip.right() > rect.right() - 6.0 {
                     chip = chip.translate(egui::vec2(-(chip.width() + 24.0), 0.0));
                 }
-                // Flipped left past the canvas's left edge: as far left as it goes.
                 if chip.left() < rect.left() + 6.0 {
                     chip = chip.translate(egui::vec2(rect.left() + 6.0 - chip.left(), 0.0));
                 }
@@ -813,37 +1262,37 @@ impl MapState {
             }
         }
 
-        // Nothing remembered yet: say how memories get here.
+        match clicked_pick {
+            Some(Some(id)) => self.select_memory(id),
+            Some(None) => {
+                self.selected = None;
+                self.focus_target = None;
+                self.panel = Panel::Overview;
+            }
+            None => {}
+        }
+
+        // Empty or no-match overlay.
         if store.count() == 0 {
-            let msg = painter.layout(
-                "No memories yet".to_string(),
-                egui::FontId::proportional(15.0),
-                TEXT(),
-                rect.width() * 0.7,
-            );
+            let msg = painter.layout("No memories yet".to_string(), egui::FontId::proportional(15.0), TEXT(), rect.width() * 0.7);
             let how = match self.kind {
                 MemoryKind::Main => {
                     "Turn on Remember across chats in AI Settings, and the AI will file what it learns \
-                     here after each chat. You can also add one yourself with New memory."
+                     here after each chat. You can also add one yourself with + New memory."
                 }
                 MemoryKind::Roleplay => {
                     "The AI writes memories here as the story unfolds. You can also add one yourself \
-                     with New memory."
+                     with + New memory."
                 }
             };
-            let sub = painter.layout(
-                how.to_string(),
-                egui::FontId::proportional(12.0),
-                MUTED(),
-                rect.width() * 0.7,
-            );
+            let sub = painter.layout(how.to_string(), egui::FontId::proportional(12.0), MUTED(), rect.width() * 0.7);
             let y = rect.bottom() - 24.0 - sub.size().y - msg.size().y - 6.0;
             painter.galley(egui::pos2(rect.center().x - msg.size().x / 2.0, y), msg.clone(), TEXT());
-            painter.galley(
-                egui::pos2(rect.center().x - sub.size().x / 2.0, y + msg.size().y + 6.0),
-                sub,
-                MUTED(),
-            );
+            painter.galley(egui::pos2(rect.center().x - sub.size().x / 2.0, y + msg.size().y + 6.0), sub, MUTED());
+        } else if !any_hit && !self.search.trim().is_empty() {
+            let text = format!("No memories match \"{}\"", self.search.trim());
+            let msg = painter.layout(text, egui::FontId::proportional(13.5), TEXT(), rect.width() * 0.75);
+            painter.galley(egui::pos2(rect.center().x - msg.size().x / 2.0, rect.bottom() - 48.0), msg, TEXT());
         }
 
         // Hint in the corner.
@@ -855,15 +1304,17 @@ impl MapState {
             MUTED().gamma_multiply(0.8),
         );
 
-        // Keep the idle sway moving (~30 fps); while the pointer is over the
-        // brain it holds still and redraws only on input.
-        if !hovering {
+        // Animate smoothly while focusing or idling (~30 fps when idle, 60 fps when focusing).
+        if focusing {
+            ui.ctx().request_repaint();
+        } else if !hovering && self.selected.is_none() {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 
-    /// The right-hand panel: overview, the selected memory, or a form.
-    fn detail(&mut self, ui: &mut egui::Ui, store: &mut MemoryStore, ask: &mut Option<String>) {
+    /// The right-hand panel: live browsable list (Brain mode overview), the
+    /// selected memory, or a form.
+    fn detail(&mut self, ui: &mut egui::Ui, store: &mut MemoryStore, entries: &[Entry], ask: &mut Option<String>) {
         ui.spacing_mut().item_spacing.y = 6.0;
         if store.load_failed {
             ui.label(egui::RichText::new("Memories couldn't be read").color(TEXT()).strong().size(14.0));
@@ -884,58 +1335,81 @@ impl MapState {
             return;
         }
         match self.panel {
-            Panel::Overview => self.overview(ui, store),
-            Panel::View => self.view(ui, store, ask),
+            Panel::Overview => self.overview(ui, store, entries),
+            Panel::View => self.view(ui, store, entries, ask),
             Panel::Edit => self.edit(ui, store),
             Panel::ConfirmDelete => self.confirm_delete(ui, store),
             Panel::New => self.new_form(ui, store),
         }
     }
 
-    fn overview(&mut self, ui: &mut egui::Ui, store: &MemoryStore) {
-        caption(ui, "HOW TO READ IT");
-        ui.label(
-            egui::RichText::new(
-                "Each point is one memory. Points of the same colour share a topic and sit together \
-                 in one part of the brain, linked to their closest neighbours.",
-            )
-            .color(TEXT())
-            .size(12.5),
-        );
-        ui.label(egui::RichText::new("Click a point to read it.").color(MUTED()).size(12.0));
-        ui.add_space(8.0);
-        if !store.topics.is_empty() {
-            caption(ui, "TOPICS");
-            for (ti, t) in store.topics.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, topic_color(ti));
-                    // The count first, from the right, so a long name is cut
-                    // short before it.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(t.memories.len().to_string()).color(MUTED()).size(12.0));
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(&t.name).color(TEXT()).size(12.5)).truncate());
-                        });
-                    });
-                });
-            }
-            ui.add_space(8.0);
+    fn overview(&mut self, ui: &mut egui::Ui, store: &MemoryStore, entries: &[Entry]) {
+        if self.mode == ViewMode::List {
+            ui.add_space(24.0);
+            ui.label(
+                egui::RichText::new("Pick a memory on the left to read, edit, or ask about it.")
+                    .color(MUTED())
+                    .size(13.0),
+            );
+            return;
         }
-        if let Some(t) = store.last_updated() {
-            ui.label(egui::RichText::new(format!("Last updated {}", format_date(t))).color(MUTED()).size(11.5));
-        }
+        self.list_header(ui, store, entries.len());
+        ui.add_space(4.0);
+        self.memory_list(ui, store, entries, false);
     }
 
-    fn view(&mut self, ui: &mut egui::Ui, store: &MemoryStore, ask: &mut Option<String>) {
+    fn view(&mut self, ui: &mut egui::Ui, store: &MemoryStore, entries: &[Entry], ask: &mut Option<String>) {
         let Some((ti, mi)) = self.selected.and_then(|id| find(store, id)) else {
             self.panel = Panel::Overview;
             return;
         };
+
+        // Top navigation bar: Back to list (in Brain mode) + Prev / Next stepping.
+        let pos_in_list = entries.iter().position(|e| Some(e.id) == self.selected);
+        ui.horizontal(|ui| {
+            if self.mode == ViewMode::Brain
+                && ui
+                    .add(egui::Button::new(egui::RichText::new("← All memories").color(ACCENT1()).size(12.0)).frame(false))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+            {
+                self.selected = None;
+                self.focus_target = None;
+                self.panel = Panel::Overview;
+            }
+            if let Some(pos) = pos_in_list
+                && entries.len() > 1
+            {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("▶").color(MUTED()).size(11.5)).frame(false))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Next memory (Down arrow)")
+                        .clicked()
+                    {
+                        self.select_memory(entries[(pos + 1) % entries.len()].id);
+                    }
+                    ui.label(egui::RichText::new(format!("{} / {}", pos + 1, entries.len())).color(MUTED()).size(11.5));
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new("◀").color(MUTED()).size(11.5)).frame(false))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Previous memory (Up arrow)")
+                        .clicked()
+                    {
+                        let prev = (pos + entries.len() - 1) % entries.len();
+                        self.select_memory(entries[prev].id);
+                    }
+                });
+            }
+        });
+        crate::settings::row_sep(ui);
+
+        let Some((ti, mi)) = self.selected.and_then(|id| find(store, id)).or(Some((ti, mi))) else {
+            return;
+        };
         let topic = &store.topics[ti];
         let m = &topic.memories[mi];
-        // When it doesn't all fit on one line (a long topic, a character's
-        // long name), the date wraps under the chip.
         ui.horizontal_wrapped(|ui| {
             chip(ui, topic_color(ti), &topic.name);
             let when = if m.updated > m.created {
@@ -950,12 +1424,20 @@ impl MapState {
             };
             ui.add(egui::Label::new(egui::RichText::new(format!("{when} · {who}")).color(MUTED()).size(11.5)).wrap());
         });
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(&m.title).color(TEXT()).strong().size(15.0));
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(&m.title).color(TEXT()).font(crate::settings::bold(16.0)));
         if !m.text.is_empty() {
-            ui.label(egui::RichText::new(&m.text).color(MUTED()).size(12.5));
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(egui::RichText::new(&m.text).color(TEXT().gamma_multiply(0.88)).size(13.0)).wrap());
         }
-        if m.image.is_some() {
+        if let Some(name) = &m.image {
+            ui.add_space(6.0);
+            if let Some(tex) = self.thumbs.get(name) {
+                let size = tex.size_vec2();
+                let scale = (ui.available_width() / size.x.max(1.0)).min(260.0 / size.y.max(1.0)).min(1.0);
+                ui.add(egui::Image::new(tex).fit_to_exact_size(size * scale).corner_radius(CornerRadius::same(12)));
+                ui.add_space(2.0);
+            }
             ui.horizontal(|ui| {
                 ui.add(
                     egui::Image::new(egui::include_image!("../icons/image.svg"))
@@ -972,10 +1454,10 @@ impl MapState {
                 );
             });
         }
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui
-                .button(egui::RichText::new("Ask about this").size(12.5))
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+            if crate::settings::accent_button(ui, "Ask about this")
                 .on_hover_text("Put a question about this memory in the chat box")
                 .clicked()
             {
@@ -985,12 +1467,12 @@ impl MapState {
                     MemoryKind::Roleplay => format!("Do you remember this: \"{}\"?", m.title),
                 });
             }
-            if ui.button(egui::RichText::new("Edit").size(12.5)).clicked() {
+            if crate::settings::button(ui, "Edit").clicked() {
                 self.draft_title.clone_from(&m.title);
                 self.draft_text.clone_from(&m.text);
                 self.panel = Panel::Edit;
             }
-            if ui.button(egui::RichText::new("Forget").size(12.5)).clicked() {
+            if crate::settings::button(ui, "Forget").clicked() {
                 self.panel = Panel::ConfirmDelete;
             }
         });
@@ -1005,17 +1487,18 @@ impl MapState {
         field_label(ui, "Title");
         crate::settings::pill_field(ui, f32::INFINITY, egui::TextEdit::singleline(&mut self.draft_title));
         field_label(ui, "Details");
-        crate::settings::well_box(ui, egui::TextEdit::multiline(&mut self.draft_text).desired_rows(5));
-        ui.add_space(6.0);
+        crate::settings::well_box(ui, egui::TextEdit::multiline(&mut self.draft_text).desired_rows(6));
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let ok = !self.draft_title.trim().is_empty();
-            if ui.add_enabled(ok, egui::Button::new(egui::RichText::new("Save").size(12.5))).clicked() {
+            if crate::scan::pill(ui, "Save", crate::scan::Pill::Accent, None, ok).clicked() {
                 if let Some(id) = self.selected {
                     store.update(ti, id, &self.draft_title, &self.draft_text);
                 }
                 self.panel = Panel::View;
             }
-            if ui.button(egui::RichText::new("Cancel").size(12.5)).clicked() {
+            if crate::settings::button(ui, "Cancel").clicked() {
                 self.panel = Panel::View;
             }
         });
@@ -1028,23 +1511,23 @@ impl MapState {
         };
         let title = store.topics[ti].memories[mi].title.clone();
         caption(ui, "FORGET THIS MEMORY?");
-        ui.label(egui::RichText::new(&title).color(TEXT()).strong().size(14.0));
+        ui.label(egui::RichText::new(&title).color(TEXT()).font(crate::settings::bold(14.5)));
         ui.label(
             egui::RichText::new("The AI won't remember it in future chats. This can't be undone.")
                 .color(MUTED())
                 .size(12.0),
         );
-        ui.add_space(6.0);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
-            let forget = egui::Button::new(egui::RichText::new("Forget").color(Color32::WHITE).size(12.5))
-                .fill(Color32::from_rgb(180, 40, 40));
-            if ui.add(forget).clicked() {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if crate::settings::danger_button(ui, "Forget").clicked() {
                 if let Some(id) = self.selected.take() {
                     self.forgotten = store.delete(ti, id);
                 }
+                self.focus_target = None;
                 self.panel = Panel::Overview;
             }
-            if ui.button(egui::RichText::new("Cancel").size(12.5)).clicked() {
+            if crate::settings::button(ui, "Cancel").clicked() {
                 self.panel = Panel::View;
             }
         });
@@ -1094,23 +1577,66 @@ impl MapState {
         field_label(ui, "Details");
         crate::settings::well_box(
             ui,
-            egui::TextEdit::multiline(&mut self.draft_text).hint_text("What should the AI remember?").desired_rows(4),
+            egui::TextEdit::multiline(&mut self.draft_text).hint_text("What should the AI remember?").desired_rows(5),
         );
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         let topic = if new_topic { self.draft_new_topic.trim().to_string() } else { self.draft_topic.clone() };
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             let ok = !topic.is_empty() && !self.draft_title.trim().is_empty();
-            if ui.add_enabled(ok, egui::Button::new(egui::RichText::new("Save").size(12.5))).clicked()
+            if crate::scan::pill(ui, "Save", crate::scan::Pill::Accent, None, ok).clicked()
                 && let Some((_, id)) = store.add(&topic, &self.draft_title, &self.draft_text)
             {
-                self.selected = Some(id);
-                self.panel = Panel::View;
+                self.layout = Some(build_layout(store));
+                self.select_memory(id);
             }
-            if ui.button(egui::RichText::new("Cancel").size(12.5)).clicked() {
+            if crate::settings::button(ui, "Cancel").clicked() {
                 self.panel = Panel::Overview;
             }
         });
     }
+}
+
+/// A kept picture as a square tile: the middle of it, filling `rect` (not
+/// fitted), or a quiet blank while it decodes.
+fn picture_tile(ui: &egui::Ui, rect: Rect, tex: Option<&egui::TextureHandle>, radius: CornerRadius) {
+    match tex {
+        Some(tex) => {
+            let size = tex.size_vec2();
+            let short = size.x.min(size.y);
+            let uv = Rect::from_center_size(
+                egui::pos2(0.5, 0.5),
+                egui::vec2(short / size.x.max(1.0), short / size.y.max(1.0)),
+            );
+            egui::Image::new(tex).uv(uv).corner_radius(radius).paint_at(ui, rect);
+        }
+        None => {
+            ui.painter().rect_filled(rect, radius, TEXT().gamma_multiply(0.06));
+        }
+    }
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0_f32, TEXT().gamma_multiply(0.08)), egui::StrokeKind::Inside);
+}
+
+/// The back button in the window's top-left corner: the close button's quiet
+/// circle, holding a left arrow (the app's right arrow, mirrored). True when
+/// clicked.
+fn back_button(ui: &mut egui::Ui) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Back"));
+    let resp = resp.on_hover_text("Back to AI Settings").on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let hot = resp.hovered() || resp.has_focus();
+        if hot {
+            ui.painter().circle_filled(rect.center(), 14.0, TEXT().gamma_multiply(0.08));
+        }
+        let tint = crate::theme::icon_tint(if hot { TEXT() } else { MUTED() });
+        let at = Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+        egui::Image::new(egui::include_image!("../icons/arrow_right_alt.svg"))
+            .uv(Rect::from_min_max(egui::pos2(1.0, 0.0), egui::pos2(0.0, 1.0)))
+            .tint(tint)
+            .paint_at(ui, at);
+    }
+    resp.clicked()
 }
 
 /// A small uppercase caption, like the Settings section headers.
@@ -1137,39 +1663,37 @@ fn chip(ui: &mut egui::Ui, color: Color32, label: &str) {
     ui.painter().galley(rect.min + egui::vec2(8.0, 3.0), galley, color);
 }
 
-/// A topic filter pill: colour dot + name + count; dimmed when switched off.
+/// A topic filter pill: colour dot + name + count; highlighted when active.
 /// A long name is cut short (whole in the tooltip).
-fn pill(ui: &mut egui::Ui, color: Color32, name: &str, count: usize, on: bool) -> egui::Response {
+fn pill(ui: &mut egui::Ui, color: Color32, name: &str, count: usize, on: bool, tip: &str) -> egui::Response {
     let text_col = if on { TEXT() } else { MUTED() };
     let font = egui::FontId::proportional(12.0);
-    let name = elided(ui, name, font.clone(), text_col, 200.0);
+    let name = elided(ui, name, font.clone(), text_col, 180.0);
     let count = ui.painter().layout_no_wrap(count.to_string(), font, text_col);
-    // The name and count are two spaces apart, as one label had them.
     let gap = 7.0;
     let size = egui::vec2(name.size().x + gap + count.size().x + 30.0, 24.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let painter = ui.painter();
     if on {
-        painter.rect_filled(rect, CornerRadius::same(12), color.gamma_multiply(0.14));
+        painter.rect_filled(rect, CornerRadius::same(12), color.gamma_multiply(0.16));
     }
-    let edge = if on { color.gamma_multiply(0.55) } else { EDGE() };
+    let edge = if on { color.gamma_multiply(0.60) } else { EDGE() };
     painter.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
-    painter.circle_filled(egui::pos2(rect.left() + 13.0, rect.center().y), 4.0, if on { color } else { color.gamma_multiply(0.35) });
-    let tip = match (on, name.elided) {
-        (true, false) => "Hide this topic".to_string(),
-        (false, false) => "Show this topic".to_string(),
-        (true, true) => format!("{} — hide this topic", name.text()),
-        (false, true) => format!("{} — show this topic", name.text()),
-    };
+    painter.circle_filled(
+        egui::pos2(rect.left() + 13.0, rect.center().y),
+        4.0,
+        if on { color } else { color.gamma_multiply(0.50) },
+    );
+    let full_tip = if name.elided { format!("{} — {tip}", name.text()) } else { tip.to_string() };
     let x = rect.left() + 22.0;
     let count_x = x + name.size().x + gap;
     painter.galley(egui::pos2(x, rect.center().y - name.size().y / 2.0), name, text_col);
     painter.galley(egui::pos2(count_x, rect.center().y - count.size().y / 2.0), count, text_col);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip)
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(full_tip)
 }
 
 /// `text` on one line, cut short with "…" past `max_w`.
-fn elided(ui: &egui::Ui, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
+fn elided(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_w);
     ui.fonts_mut(|f| f.layout_job(job))
@@ -1185,6 +1709,35 @@ mod tests {
         for a in ANCHORS {
             assert!(depth_in_brain(a).is_some(), "anchor {a:?} is outside the brain");
         }
+    }
+
+    /// Focusing on any brain anchor swings it to the front side of the view.
+    #[test]
+    fn focus_angles_bring_node_to_front() {
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 500.0));
+        for a in ANCHORS {
+            let (yaw, pitch) = focus_angles(a);
+            let view = View::new(yaw, pitch, rect, 1.0);
+            let (pos, _, nearness) = view.project(a);
+            assert!(nearness > 0.5, "anchor {a:?} should face front, got nearness={nearness}");
+            assert!((pos.x - view.center.x).abs() < 2.0, "anchor {a:?} should centre horizontally: {pos:?}");
+        }
+    }
+
+    /// Role play opens in List view by default while Main opens in 3D Brain,
+    /// and search matches across topic names, titles, and details.
+    #[test]
+    fn roleplay_opens_in_list_and_searches_topics() {
+        let mut map = MapState::default();
+        map.show(MemoryKind::Roleplay);
+        assert_eq!(map.mode, ViewMode::List);
+        map.search = "promises".into();
+        assert!(map.matches("Promises", "Harbour vow", "Keep the lantern lit."));
+        assert!(map.matches("Story", "Promises kept", ""));
+        assert!(!map.matches("Story", "Harbour", "Foggy morning"));
+
+        map.show(MemoryKind::Main);
+        assert_eq!(map.mode, ViewMode::Brain);
     }
 
     /// "Ask about this" never clobbers a typed draft.

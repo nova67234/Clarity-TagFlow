@@ -887,7 +887,7 @@ fn ago(secs: u64) -> String {
 
 fn mode_picker(ui: &mut egui::Ui, mode: &mut LinkMode) -> bool {
     let modes = [(LinkMode::Off, "Off"), (LinkMode::Host, "Host"), (LinkMode::Receiver, "Receiver")];
-    crate::settings::segmented(ui, "link_mode", mode, &modes, 84.0)
+    crate::settings::segmented_centered(ui, "link_mode", mode, &modes, 84.0)
 }
 
 /// The Link tab of the Settings window.
@@ -958,13 +958,13 @@ pub fn settings_tab(ui: &mut egui::Ui, settings: &mut crate::settings::Settings,
 }
 
 fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &mut LinkState) {
-    use crate::settings::{hint, row, row_sep, section, switch};
+    use crate::settings::{bold, hint, row, row_sep, section, status_pill, switch, switch_row, toggle_row};
     let Some(h) = link.host.as_ref() else { return };
     let shared = h.shared.clone();
     section(ui, "This PC", |ui| {
         row(ui, "Name", None, |ui| {
             let fp = link.identity.as_ref().map(|i| crypto::fingerprint(&i.public)).unwrap_or_default();
-            ui.label(egui::RichText::new(addr::device_name()).color(TEXT()).strong().size(13.0))
+            ui.label(egui::RichText::new(addr::device_name()).color(TEXT()).font(bold(13.0)))
                 .on_hover_text(format!("Identity {fp}"));
         });
         row_sep(ui);
@@ -977,14 +977,14 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
         row(
             ui,
             "Address",
-            Some("Type this on the other PC (Link → Receiver), or find it there with Find hosts."),
+            Some("Enter on the other PC (Link → Receiver), or discover it with Find hosts."),
             |ui| {
                 if shown.is_empty() {
-                    ui.label(egui::RichText::new("Not on a network").color(AMBER).size(13.0));
+                    status_pill(ui, "Offline", AMBER);
                 } else {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
                         for a in &shown {
-                            ui.label(egui::RichText::new(a).color(TEXT()).strong().size(13.0));
+                            ui.label(egui::RichText::new(a).color(TEXT()).font(bold(13.0)));
                         }
                     });
                 }
@@ -993,15 +993,13 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
         row_sep(ui);
         let listening = shared.listening.lock().unwrap_or_else(|e| e.into_inner()).clone();
         row(ui, "Status", None, |ui| match listening {
-            host::Listening::On => status_line(ui, GREEN, "Ready for your devices"),
-            host::Listening::Starting => status_line(ui, MUTED(), "Starting…"),
-            host::Listening::WaitingForPort => {
-                status_line(ui, AMBER, "Waiting for the background host to finish…")
-            }
+            host::Listening::On => status_pill(ui, "Ready", GREEN),
+            host::Listening::Starting => status_pill(ui, "Starting…", MUTED()),
+            host::Listening::WaitingForPort => status_pill(ui, "Waiting for port…", AMBER),
             host::Listening::Failed(ref e) => status_line(ui, RED, e),
         });
         row_sep(ui);
-        row(ui, "Port", Some("Change it only if another program uses this one (the same on both PCs)."), |ui| {
+        row(ui, "Port", Some("Only change if another app uses this port (must match both PCs)."), |ui| {
             port_field(ui, &mut settings.link.port);
         });
     });
@@ -1018,12 +1016,12 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
             Some((code, left)) => {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(crypto::show_code(&code)).color(TEXT()).strong().size(30.0).monospace());
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(format!("Expires in {}:{:02}", left.as_secs() / 60, left.as_secs() % 60))
                                 .color(MUTED())
-                                .size(11.5),
+                                .size(12.0),
                         );
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
@@ -1039,59 +1037,64 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
                 });
                 hint(
                     ui,
-                    "On the other PC: Settings → Link → Receiver, enter this PC's address, then this \
-                     code when it asks. The code works once, for one device.",
+                    "On the other PC: Settings → Link → Receiver, enter this PC's address, then enter this one-time code.",
                 );
             }
             None => {
-                if pill(ui, "Add a device", true) {
-                    shared.open_pairing();
-                }
-                hint(ui, "Shows a code to type on the other PC. Paired devices are remembered.");
+                row(
+                    ui,
+                    "Pair a new PC",
+                    Some("Generates a one-time 6-digit code. Paired devices are remembered automatically."),
+                    |ui| {
+                        if pill(ui, "Add a device", true) {
+                            shared.open_pairing();
+                        }
+                    },
+                );
             }
         }
     });
 
     section(ui, "Share", |ui| {
         let chat_sub = match crate::llm::host_model_label() {
-            Some(m) => format!("Runs {m} for them."),
-            None => "Set up a model in AI Model first.".to_string(),
+            Some(m) => format!("Runs {m} for paired devices."),
+            None => "Set up a model in Settings → AI Model first.".to_string(),
         };
-        row(ui, "AI chat", Some(&chat_sub), |ui| {
-            switch(ui, &mut settings.link.share_chat);
-        });
+        toggle_row(ui, "AI chat", Some(&chat_sub), &mut settings.link.share_chat);
         row_sep(ui);
         if GEN_AVAILABLE {
-            row(ui, "Image generation", Some("Flux, Z-Image, SDXL, Anima and Krea 2, with the models set up here."), |ui| {
-                switch(ui, &mut settings.link.share_images);
-            });
+            toggle_row(
+                ui,
+                "Image generation",
+                Some("Flux, Z-Image, SDXL, Anima, and Krea 2 using models installed here."),
+                &mut settings.link.share_images,
+            );
             row_sep(ui);
-            row(ui, "Video generation", Some("LTX, Wan and MiniMax H3."), |ui| {
-                switch(ui, &mut settings.link.share_video);
-            });
+            toggle_row(ui, "Video generation", Some("LTX, Wan, and MiniMax H3."), &mut settings.link.share_video);
         } else {
             row(ui, "Image and video generation", Some("Not available on macOS."), |_| {});
         }
         row_sep(ui);
-        row(ui, "Send and receive files", Some("Images and videos, with their tags."), |ui| {
-            switch(ui, &mut settings.link.share_files);
-        });
+        toggle_row(
+            ui,
+            "Send and receive files",
+            Some("Transfer images and videos along with their .txt tags."),
+            &mut settings.link.share_files,
+        );
         row_sep(ui);
-        row(
+        toggle_row(
             ui,
             "Accept files without asking",
-            Some("From paired devices. Needed to receive files while hosting in the background."),
-            |ui| {
-                switch(ui, &mut settings.link.accept_files_unasked);
-            },
+            Some("Auto-accept from paired devices. Required to receive files in the background."),
+            &mut settings.link.accept_files_unasked,
         );
     });
 
     section(ui, "When the app is closed", |ui| {
-        row(
+        switch_row(
             ui,
             "Keep hosting in the background",
-            Some("Closing the window leaves a small background copy serving your paired devices. Opening the app takes over."),
+            Some("Closing the window leaves a lightweight background host serving paired devices."),
             |ui| {
                 if switch(ui, &mut settings.link.background).changed() && !settings.link.background {
                     settings.link.autostart = false;
@@ -1099,10 +1102,10 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
             },
         );
         row_sep(ui);
-        row(
+        switch_row(
             ui,
             "Start with the computer",
-            Some("Starts the background host when you log in, so the app never has to be opened here."),
+            Some("Launches the background host on login (also enables background hosting above)."),
             |ui| {
                 if switch(ui, &mut settings.link.autostart).changed() && settings.link.autostart {
                     settings.link.background = true;
@@ -1112,18 +1115,14 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
         if let Some(e) = &link.autostart_err {
             status_line(ui, RED, &format!("Couldn't set that up: {e}"));
         }
-        hint(
-            ui,
-            "New devices can only pair while the app is open here (the code shows in this tab). \
-             Turning Link off stops the background host too.",
-        );
+        hint(ui, "New devices can only pair while this window is open. Turning Link off stops the background host.");
     });
 
     let sessions = link.host_sessions();
     let devices = link.trust.devices.clone();
     section(ui, "Paired devices", |ui| {
         if devices.is_empty() {
-            ui.label(egui::RichText::new("None yet").color(MUTED()).size(12.0));
+            ui.label(egui::RichText::new("No paired devices yet.").color(MUTED()).size(12.0));
             return;
         }
         let n = devices.len();
@@ -1137,14 +1136,17 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
             };
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_max_width(ui.available_width() - buttons_w(ui, &["Forget"]));
-                    ui.label(egui::RichText::new(&d.name).color(TEXT()).size(13.0)).on_hover_text(format!("Identity {fp}"));
-                    ui.label(
-                        egui::RichText::new(&sub).color(if live.is_some() { GREEN } else { MUTED() }).size(10.5),
-                    );
+                    ui.set_max_width((ui.available_width() - buttons_w(ui, &["Forget"])).max(40.0));
+                    ui.label(egui::RichText::new(&d.name).color(TEXT()).font(bold(13.5)))
+                        .on_hover_text(format!("Identity {fp}"));
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(&sub).color(if live.is_some() { GREEN } else { MUTED() }).size(12.0));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::settings::button(ui, "Forget").on_hover_text("It has to pair again to use this PC").clicked() {
+                    if crate::settings::button(ui, "Forget")
+                        .on_hover_text("It has to pair again to use this PC")
+                        .clicked()
+                    {
                         let _ = trust::Trust::update(&link_dir(), |t| t.devices.retain(|x| x.key != d.key));
                         if let Some(k) = crypto::from_hex(&d.key) {
                             shared.drop_device(&k);
@@ -1161,35 +1163,36 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
 }
 
 fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &mut LinkState) {
-    use crate::settings::{hint, row, row_sep, section, switch};
+    use crate::settings::{bold, hint, row, row_sep, row_with, section, status_pill, toggle_row};
     let status = link.client.as_ref().map(|c| c.shared.status());
     let info = link.client.as_ref().and_then(|c| c.shared.info());
     section(ui, "Host", |ui| {
-        row(ui, "Address", Some("Shown on the host: Settings → Link → Host."), |ui| {
-            let busy = matches!(status, Some(client::Status::Connecting | client::Status::Retrying { .. } | client::Status::Connected));
-            // The address, with Connect / Disconnect under it on the right.
-            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                crate::settings::pill_field(
-                    ui,
-                    130.0,
-                    egui::TextEdit::singleline(&mut settings.link.host_addr).hint_text("192.168.1.23"),
-                );
-                if busy {
-                    if crate::settings::button(ui, "Disconnect").clicked() {
-                        link.disconnect();
-                    }
-                } else if pill(ui, "Connect", true) {
-                    let target = addr::with_port(&settings.link.host_addr, settings.link.port);
-                    // A remembered host at that address reconnects without a code.
-                    let t = trust::Trust::load(&link_dir());
-                    match t.hosts.iter().find(|h| addr_matches(&h.addr, &target)) {
-                        Some(h) => link.connect_known(h.key.clone(), target),
-                        None => link.connect_to(&target, None),
-                    }
+        row_with(ui, "Address", Some("Shown on the host under Settings → Link → Host."), 272.0, |ui| {
+            let busy = matches!(
+                status,
+                Some(client::Status::Connecting | client::Status::Retrying { .. } | client::Status::Connected)
+            );
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if busy {
+                if crate::settings::button(ui, "Disconnect").clicked() {
+                    link.disconnect();
                 }
-            });
+            } else if pill(ui, "Connect", true) {
+                let target = addr::with_port(&settings.link.host_addr, settings.link.port);
+                // A remembered host at that address reconnects without a code.
+                let t = trust::Trust::load(&link_dir());
+                match t.hosts.iter().find(|h| addr_matches(&h.addr, &target)) {
+                    Some(h) => link.connect_known(h.key.clone(), target),
+                    None => link.connect_to(&target, None),
+                }
+            }
+            crate::settings::pill_field(
+                ui,
+                148.0,
+                egui::TextEdit::singleline(&mut settings.link.host_addr).hint_text("192.168.1.23"),
+            );
         });
+        row_sep(ui);
         // On this network.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -1209,13 +1212,14 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
                 ui.add(egui::Spinner::new().size(14.0).color(MUTED()));
             } else if link.found_once && link.found.is_empty() {
                 ui.label(
-                    egui::RichText::new("No hosts answered — check Link is set to Host there")
+                    egui::RichText::new("No hosts answered — check Link is set to Host on that PC.")
                         .color(MUTED())
-                        .size(11.0),
+                        .size(12.0),
                 );
             }
         });
         for f in link.found.clone() {
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 // The name is cut short where it would push the address and
@@ -1223,19 +1227,19 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
                 // Settings window); the address keeps clear of the button.
                 let use_w = crate::scan::pill_width(ui, "Use", crate::scan::Pill::Outline) + ui.spacing().item_spacing.x;
                 let ip_w = ui
-                    .fonts_mut(|fonts| fonts.layout_no_wrap(f.ip.clone(), egui::FontId::proportional(11.0), MUTED()))
+                    .fonts_mut(|fonts| fonts.layout_no_wrap(f.ip.clone(), egui::FontId::proportional(12.0), MUTED()))
                     .size()
                     .x
                     + ui.spacing().item_spacing.x;
                 ui.scope(|ui| {
                     ui.set_max_width((ui.available_width() - ip_w - use_w).max(0.0));
-                    ui.add(egui::Label::new(egui::RichText::new(&f.name).color(TEXT()).size(12.5)).truncate())
+                    ui.add(egui::Label::new(egui::RichText::new(&f.name).color(TEXT()).font(bold(13.0))).truncate())
                 })
                 .inner
                 .on_hover_text(format!("Identity {}", f.fp));
                 ui.scope(|ui| {
                     ui.set_max_width((ui.available_width() - use_w).max(0.0));
-                    ui.add(egui::Label::new(egui::RichText::new(&f.ip).color(MUTED()).size(11.0)).truncate());
+                    ui.add(egui::Label::new(egui::RichText::new(&f.ip).color(MUTED()).size(12.0)).truncate());
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if crate::settings::button(ui, "Use").clicked() {
@@ -1253,13 +1257,21 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
             });
         }
         row_sep(ui);
-        row(ui, "Port", Some("The host's — change it only if it was changed there."), |ui| {
+        row(ui, "Port", Some("Must match the host's port (default unless changed there)."), |ui| {
             port_field(ui, &mut settings.link.port);
         });
         row_sep(ui);
         match &status {
-            None => status_line(ui, MUTED(), "Not connected"),
-            Some(client::Status::Connecting) => status_line(ui, MUTED(), "Connecting…"),
+            None => {
+                row(ui, "Status", None, |ui| {
+                    status_pill(ui, "Not connected", MUTED());
+                });
+            }
+            Some(client::Status::Connecting) => {
+                row(ui, "Status", None, |ui| {
+                    status_pill(ui, "Connecting…", MUTED());
+                });
+            }
             Some(client::Status::Connected) => {
                 let i = info.clone().unwrap_or_default();
                 let mut shares = Vec::new();
@@ -1276,18 +1288,20 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
                     shares.push("files");
                 }
                 let what = if shares.is_empty() { "nothing right now".to_string() } else { shares.join(", ") };
-                status_line(ui, GREEN, &format!("Connected to {} — it shares {what}", i.name));
+                row(ui, &format!("Connected to {}", i.name), Some(&format!("Shares: {what}.")), |ui| {
+                    status_pill(ui, "Connected", GREEN);
+                });
             }
             Some(client::Status::Retrying { why }) => status_line(ui, AMBER, why),
             Some(client::Status::Failed(why)) => status_line(ui, RED, why),
             Some(client::Status::NeedCode { host }) => {
                 status_line(ui, TEXT(), &format!("{host} doesn't know this PC yet — enter the code it shows"));
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let resp = crate::settings::pill_field(
                         ui,
-                        110.0,
+                        120.0,
                         egui::TextEdit::singleline(&mut link.code_input).hint_text("123 456"),
                     );
                     let code = crypto::normalize_code(&link.code_input);
@@ -1310,31 +1324,27 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
         let i = info.clone().unwrap_or_default();
         let chat_sub = match (&i.chat_model, i.services.chat) {
             _ if info.is_none() => "When the host shares it.".to_string(),
-            (Some(m), true) => format!("The AI chat runs {m} there."),
+            (Some(m), true) => format!("Runs {m} on the host."),
             (None, true) => "The host has no chat model set up.".to_string(),
             _ => "Not shared by the host.".to_string(),
         };
-        row(ui, "AI chat", Some(&chat_sub), |ui| {
-            switch(ui, &mut settings.link.use_chat);
-        });
+        toggle_row(ui, "AI chat", Some(&chat_sub), &mut settings.link.use_chat);
         row_sep(ui);
         let gen_sub = if info.is_none() {
             "When the host shares it.".to_string()
         } else if i.services.images || i.services.video {
-            "The Generate panels run there, with its models.".to_string()
+            "Generate panels run on the host using its models.".to_string()
         } else {
             "Not shared by the host.".to_string()
         };
-        row(ui, "Image and video generation", Some(&gen_sub), |ui| {
-            switch(ui, &mut settings.link.use_gen);
-        });
-        hint(ui, "Off runs it on this PC instead (with its own models). Your messages, pictures and prompts go to the host encrypted, and nothing of them is kept there.");
+        toggle_row(ui, "Image and video generation", Some(&gen_sub), &mut settings.link.use_gen);
+        hint(ui, "Off runs locally on this PC. Traffic to the host is end-to-end encrypted and never stored there.");
     });
 
     let hosts = link.trust.hosts.clone();
     section(ui, "Remembered hosts", |ui| {
         if hosts.is_empty() {
-            ui.label(egui::RichText::new("None yet").color(MUTED()).size(12.0));
+            ui.label(egui::RichText::new("No remembered hosts yet.").color(MUTED()).size(12.0));
             return;
         }
         let current = link.client.as_ref().and_then(|c| c.shared.peer()).map(|p| crypto::to_hex(&p.key));
@@ -1345,14 +1355,23 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     let buttons: &[&str] = if on { &["Forget"] } else { &["Forget", "Connect"] };
-                    ui.set_max_width(ui.available_width() - buttons_w(ui, buttons));
-                    ui.label(egui::RichText::new(&h.name).color(TEXT()).size(13.0)).on_hover_text(format!("Identity {fp}"));
-                    let sub = if on { format!("{} · connected", h.addr) } else { format!("{} · last used {}", h.addr, ago(h.last_seen)) };
-                    ui.label(egui::RichText::new(sub).color(if on { GREEN } else { MUTED() }).size(10.5));
+                    ui.set_max_width((ui.available_width() - buttons_w(ui, buttons)).max(40.0));
+                    ui.label(egui::RichText::new(&h.name).color(TEXT()).font(bold(13.5)))
+                        .on_hover_text(format!("Identity {fp}"));
+                    ui.add_space(2.0);
+                    let sub = if on {
+                        format!("{} · connected", h.addr)
+                    } else {
+                        format!("{} · last used {}", h.addr, ago(h.last_seen))
+                    };
+                    ui.label(egui::RichText::new(sub).color(if on { GREEN } else { MUTED() }).size(12.0));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if crate::settings::button(ui, "Forget").on_hover_text("Pairing again will need a new code").clicked() {
+                    if crate::settings::button(ui, "Forget")
+                        .on_hover_text("Pairing again will need a new code")
+                        .clicked()
+                    {
                         let _ = trust::Trust::update(&link_dir(), |t| t.hosts.retain(|x| x.key != h.key));
                         if on {
                             link.disconnect();
@@ -1396,51 +1415,60 @@ pub fn offer_prompt(ctx: &egui::Context, link: &mut LinkState) {
     let id = egui::Id::new(("link_offer", offer.id));
     let mut always = ctx.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     let mut answer: Option<files::Answer> = None;
-    egui::Window::new("link_offer_window")
-        .id(id)
-        .title_bar(false)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .frame(crate::settings::window_frame())
-        .show(ctx, |ui| {
-            ui.set_width(360.0);
-            // The images and videos; their .txt tags come along.
-            let is_txt = |n: &String| n.to_lowercase().ends_with(".txt");
-            let media: Vec<&String> = offer.names.iter().filter(|n| !is_txt(n)).collect();
-            let tags = offer.names.len() - media.len();
-            let n = media.len();
-            ui.label(
-                egui::RichText::new(format!("{} wants to send you {n} file{}", offer.from, if n == 1 { "" } else { "s" }))
-                    .color(TEXT())
-                    .strong()
-                    .size(15.0),
-            );
-            ui.add_space(4.0);
-            let size = human_size(offer.total);
-            let sub = if tags > 0 { format!("{size} · with their tags") } else { size };
-            ui.label(egui::RichText::new(sub).color(MUTED()).size(11.5));
-            ui.add_space(6.0);
-            for name in media.iter().take(6) {
-                ui.label(egui::RichText::new(name.as_str()).color(TEXT()).size(12.0));
-            }
-            if n > 6 {
-                ui.label(egui::RichText::new(format!("and {} more", n - 6)).color(MUTED()).size(12.0));
-            }
-            ui.add_space(8.0);
-            ui.checkbox(&mut always, format!("Always accept files from {}", offer.from));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if crate::settings::button(ui, "Decline").clicked() {
-                    answer = Some(files::Answer::Decline);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill(ui, "Accept", true) {
-                        answer = Some(files::Answer::Accept { always });
+    crate::settings::fresh_look(|| {
+        egui::Window::new("link_offer_window")
+            .id(id)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(crate::settings::fresh_window_frame())
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.set_max_width(380.0);
+                // The images and videos; their .txt tags come along.
+                let is_txt = |n: &String| n.to_lowercase().ends_with(".txt");
+                let media: Vec<&String> = offer.names.iter().filter(|n| !is_txt(n)).collect();
+                let tags = offer.names.len() - media.len();
+                let n = media.len();
+                ui.label(
+                    egui::RichText::new(format!("{} wants to send you {n} file{}", offer.from, if n == 1 { "" } else { "s" }))
+                        .color(TEXT())
+                        .font(crate::settings::bold(15.5)),
+                );
+                ui.add_space(4.0);
+                let size = human_size(offer.total);
+                let sub = if tags > 0 { format!("{size} · with their tags") } else { size };
+                ui.label(egui::RichText::new(sub).color(MUTED()).size(12.0));
+                ui.add_space(10.0);
+                crate::settings::card(ui, |ui| {
+                    for name in media.iter().take(6) {
+                        ui.label(egui::RichText::new(name.as_str()).color(TEXT()).size(12.5));
                     }
+                    if n > 6 {
+                        ui.add_space(2.0);
+                        ui.label(egui::RichText::new(format!("and {} more", n - 6)).color(MUTED()).size(12.0));
+                    }
+                    crate::settings::row_sep(ui);
+                    crate::settings::toggle_row(
+                        ui,
+                        &format!("Always accept from {}", offer.from),
+                        None,
+                        &mut always,
+                    );
+                });
+                ui.horizontal(|ui| {
+                    if crate::settings::button(ui, "Decline").clicked() {
+                        answer = Some(files::Answer::Decline);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill(ui, "Accept", true) {
+                            answer = Some(files::Answer::Accept { always });
+                        }
+                    });
                 });
             });
-        });
+    });
     ctx.data_mut(|d| d.insert_temp(id, always));
     if let Some(a) = answer {
         link.answer_offer(offer.id, a);

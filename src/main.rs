@@ -1072,6 +1072,11 @@ impl ViewerApp {
                 };
                 let mut scene = self.assistant_scene(true);
                 let pick = self.choose_model(&mut scene, &text);
+                // Attach the selected image immediately on turn 1 when the
+                // user clearly asks to see, describe, judge, recreate, or
+                // visually tag it — saving a slow LOOK round-trip.
+                let can_see = link::remote_chat().is_some() || self.llm.model.sees_images();
+                let auto_show = !shown && attached.is_none() && can_see && assistant::wants_vision(&text);
                 // The chat model is about to load, and an idle image model
                 // may have the graphics card: it steps aside first.
                 #[cfg(not(target_os = "macos"))]
@@ -1083,7 +1088,7 @@ impl ViewerApp {
                 llm::image_model_steps_aside(turns);
                 let sent = if let Some(image) = attached {
                     self.llm.assistant_send_with(&text, image, scene, ctx)
-                } else if shown {
+                } else if shown || auto_show {
                     self.llm.assistant_send_shown(&text, scene, ctx)
                 } else {
                     self.llm.assistant_send(&text, scene, ctx)
@@ -1135,17 +1140,29 @@ impl ViewerApp {
     }
 
     /// Where the user is, for the assistant: the layout, the right panel's
-    /// view and the selected file — measured (`measure`) when a message is
-    /// about to go with it.
-    fn assistant_scene(&self, measure: bool) -> assistant::Scene {
+    /// live state, folder/filter position, favorite state, and the selected
+    /// file — measured (`measure`) when a message is about to go with it.
+    fn assistant_scene(&mut self, measure: bool) -> assistant::Scene {
         let selected = self.selected.and_then(|i| self.images.get(i)).cloned();
         let size = selected.as_deref().filter(|p| measure && !is_video(p)).and_then(image_cache::oriented_dimensions);
+        let gallery = self.settings.layout == settings::Layout::Gallery;
+        let selected_index = self.selected.and_then(|s| self.filtered.iter().position(|&i| i == s)).map(|p| p + 1);
+        let is_favorite = if measure {
+            selected.as_deref().is_some_and(|p| self.favorites.is_favorite(p))
+        } else {
+            false
+        };
+        let tab_context = if measure && !gallery {
+            self.right_state.assistant_tab_context(&self.tag_manager)
+        } else {
+            String::new()
+        };
         #[cfg(not(target_os = "macos"))]
         let generating = self.right_state.generating();
         #[cfg(target_os = "macos")]
         let generating = false;
         assistant::Scene {
-            gallery: self.settings.layout == settings::Layout::Gallery,
+            gallery,
             view: self.right_state.view_label(),
             selected,
             size,
@@ -1153,6 +1170,12 @@ impl ViewerApp {
             can_generate: cfg!(not(target_os = "macos")),
             model: None,
             models: Vec::new(),
+            folder_count: self.images.len(),
+            filtered_count: self.filtered.len(),
+            selected_index,
+            search: self.search.clone(),
+            is_favorite,
+            tab_context,
         }
     }
 
@@ -1165,6 +1188,22 @@ impl ViewerApp {
                     self.llm.assistant_did(assistant::did_open(place));
                 } else {
                     self.llm.assistant_could_not(&format!("{} isn't in this build of the app.", place.label()));
+                }
+            }
+            assistant::Action::OpenModel(key) => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if let Some(title) = self.right_state.open_gen_model(key) {
+                        self.settings.layout = settings::Layout::Panels;
+                        self.llm.assistant_did(assistant::did_open_model(title));
+                    } else {
+                        self.llm.assistant_could_not(&format!("unknown model `{key}`."));
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = key;
+                    self.llm.assistant_could_not("Generation views aren't in the macOS build.");
                 }
             }
             assistant::Action::Generate(prompt) => {
@@ -1194,6 +1233,64 @@ impl ViewerApp {
                     let _ = (prompt, ctx);
                     self.llm.assistant_could_not("Text to Image isn't in the macOS build.");
                 }
+            }
+            assistant::Action::GenerateVideo(prompt) => {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    self.settings.layout = settings::Layout::Panels;
+                    let current = self.selected.and_then(|i| self.images.get(i)).cloned();
+                    let view = self.right_state.open_text_to_video_mut();
+                    let model = view.family_title();
+                    if self.settings.ai_assistant_swap && link::remote_chat().is_none() {
+                        self.llm.step_aside();
+                    }
+                    match view.assistant_generate(&prompt, ctx, current.as_deref()) {
+                        Ok(()) => self.llm.assistant_did(assistant::did_generate(model)),
+                        Err(why) => self.llm.assistant_could_not(&why),
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = (prompt, ctx);
+                    self.llm.assistant_could_not("Text to Video isn't in the macOS build.");
+                }
+            }
+            assistant::Action::AutoTag => {
+                self.settings.layout = settings::Layout::Panels;
+                self.right_state.view = right_details::RightView::TagManager;
+                let current = self.selected.and_then(|i| self.images.get(i)).cloned();
+                match tag_manager::assistant_auto_tag(&mut self.tag_manager, current.as_deref()) {
+                    Ok(model) => self.llm.assistant_did(assistant::did_auto_tag(&model)),
+                    Err(why) => self.llm.assistant_could_not(&why),
+                }
+            }
+            assistant::Action::Search(query) => {
+                self.search = query.clone();
+                self.update_filtered();
+                self.llm.assistant_did(assistant::did_search(&query));
+            }
+            assistant::Action::Step(delta) => {
+                if self.filtered.is_empty() {
+                    self.llm.assistant_could_not("there are no images to step through.");
+                } else {
+                    self.step_selection(delta);
+                    self.llm.assistant_did(assistant::did_step(delta));
+                }
+            }
+            assistant::Action::Favorite { image, on } => {
+                if self.favorites.is_favorite(&image) != on {
+                    self.favorites.toggle(&image);
+                    if self.settings.media_filter.favorites {
+                        self.update_filtered();
+                    }
+                }
+                self.llm.assistant_did(assistant::did_favorite(on));
+            }
+            assistant::Action::DownloadQuery(query) => {
+                self.settings.layout = settings::Layout::Panels;
+                self.right_state.view = right_details::RightView::Downloader;
+                let source = self.right_state.downloader.set_assistant_query(&query);
+                self.llm.assistant_did(assistant::did_download_query(source, &query));
             }
             assistant::Action::Verdict { image, like } => {
                 self.favorites.set_ai_opinion(&image, like);
@@ -1537,12 +1634,13 @@ impl ViewerApp {
                                 egui::RichText::new("Open").color(Color32::WHITE).strong(),
                             )
                             .fill(ACCENT1())
+                            .corner_radius(PILL)
                             .min_size(egui::vec2(84.0, 30.0));
                             if ui.add(open_btn).clicked() {
                                 submit = true;
                             }
                             if ui
-                                .add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 30.0)))
+                                .add(egui::Button::new("Cancel").corner_radius(PILL).min_size(egui::vec2(84.0, 30.0)))
                                 .clicked()
                             {
                                 cancel = true;
@@ -2986,7 +3084,8 @@ pub(crate) fn video_notice(ui: &mut egui::Ui, path: &std::path::Path, support: v
                 let install = egui::Button::new(
                     egui::RichText::new("Install VLC").color(Color32::WHITE).strong(),
                 )
-                .fill(ACCENT1());
+                .fill(ACCENT1())
+                .corner_radius(PILL);
                 if ui.add(install).clicked() {
                     ui.ctx().open_url(egui::OpenUrl::new_tab(video::VLC_DOWNLOAD_URL));
                 }
@@ -3203,6 +3302,10 @@ fn install_fallback_fonts(ctx: &egui::Context) {
 pub(crate) fn float_card_frame(radius: u8) -> egui::Frame {
     card_frame(radius).fill(FLOAT())
 }
+
+/// A button's corners rounded all the way: a pill (a circle, on a square
+/// one). More than half of any button's height; what paints it stops there.
+pub(crate) const PILL: CornerRadius = CornerRadius::same(255);
 
 /// A rounded panel with the PANEL() fill, faint edge, and a soft drop shadow.
 pub(crate) fn card_frame(radius: u8) -> egui::Frame {

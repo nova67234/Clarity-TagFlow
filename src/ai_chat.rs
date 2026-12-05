@@ -74,7 +74,8 @@ pub fn show(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut crate::setting
                 "This build was compiled without the AI feature.".to_string()
             } else if let Some(dl) = &llm.download {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
-                format!("Downloading {}… {}%", llm.model.label(), dl.pct())
+                let name = llm.download_model.unwrap_or(llm.model).label();
+                format!("Downloading {name}… {}%", dl.pct())
             } else {
                 format!(
                     "{} isn't downloaded yet — download it in Settings → AI Model, \
@@ -84,11 +85,11 @@ pub fn show(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut crate::setting
             };
             ui.label(egui::RichText::new(msg).color(MUTED()).size(14.0));
             ui.add_space(10.0);
-            if crate::llm::BUILT_WITH_LLM && ui.button("Open AI Model settings").clicked() {
+            if crate::llm::BUILT_WITH_LLM && ui.add(egui::Button::new("Open AI Model settings").corner_radius(crate::PILL)).clicked() {
                 settings.open = true;
                 settings.tab = crate::settings::SettingsTab::AiModel;
             }
-            if ui.button("Turn off AI Chat").on_hover_text("Back to the browser").clicked() {
+            if ui.add(egui::Button::new("Turn off AI Chat").corner_radius(crate::PILL)).on_hover_text("Back to the browser").clicked() {
                 settings.ai_chat = false;
                 llm.chat_off(settings.ai_assistant);
             }
@@ -1338,10 +1339,22 @@ fn quiet_note(ui: &mut egui::Ui, icon: egui::ImageSource<'_>, tint: egui::Color3
 /// tags it added (violet, like the Tag Manager's AI tint) and removed, and an
 /// Undo button (main.rs carries the undo out).
 fn tag_change_note(ui: &mut egui::Ui, llm: &mut LlmState, index: usize, change: &crate::ai_tagging::TagChange) {
+    let chat_id = llm.chats[llm.active_chat].id;
+    tag_change_note_for(ui, llm, chat_id, index, change);
+}
+
+/// Shared tag-change diff card with a working Undo button (used by both AI
+/// Chat's Tag images mode and the Work Assistant card).
+pub(crate) fn tag_change_note_for(
+    ui: &mut egui::Ui,
+    llm: &mut LlmState,
+    chat_id: u64,
+    index: usize,
+    change: &crate::ai_tagging::TagChange,
+) {
     let violet = crate::tag_manager::AI_NEW_VIOLET;
     // A deeper violet for text on the light themes' pale card.
     let violet_ink = if crate::theme::is_light() { egui::Color32::from_rgb(104, 72, 200) } else { violet };
-    let chat_id = llm.chats[llm.active_chat].id;
     let file = crate::ai_tagging::file_name(&change.image);
     let (added, removed) = change.diff();
     // A new order or spelling is a change too, with nothing to list.
@@ -1380,7 +1393,7 @@ fn tag_change_note(ui: &mut egui::Ui, llm: &mut LlmState, index: usize, change: 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let can_undo = !llm.running;
                         let undo = ui
-                            .add_enabled(can_undo, egui::Button::new(egui::RichText::new("Undo").size(12.0)))
+                            .add_enabled(can_undo, egui::Button::new(egui::RichText::new("Undo").size(12.0)).corner_radius(crate::PILL))
                             .on_hover_text("Put this image's tags back the way they were");
                         if undo.clicked() {
                             llm.tag_requests.push(crate::ai_tagging::TagRequest::Undo { chat_id, index });

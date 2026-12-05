@@ -306,6 +306,48 @@ impl CivitaiState {
             self.status = "Loading Civitai data…".into();
         }
     }
+
+    /// Concise summary of resolved Civitai resources for the Work Assistant's scene note.
+    pub fn assistant_summary(&self) -> String {
+        let Some(res) = &self.result else {
+            return if self.rx.is_some() {
+                "Civitai lookup is still loading.".to_string()
+            } else {
+                "Civitai tab has no resolved resources for this image yet.".to_string()
+            };
+        };
+        if res.is_empty() {
+            return "Civitai found no resources in this image's metadata.".to_string();
+        }
+        let mut parts = Vec::new();
+        for sec in &res.sections {
+            if sec.items.is_empty() {
+                continue;
+            }
+            let names: Vec<String> = sec
+                .items
+                .iter()
+                .take(4)
+                .map(|item| {
+                    let name = crate::research::neutralize(&item.name);
+                    if item.triggers.is_empty() {
+                        name
+                    } else {
+                        let trigs = crate::research::neutralize(&item.triggers.iter().take(3).cloned().collect::<Vec<_>>().join(", "));
+                        format!("{name} (triggers: {trigs})")
+                    }
+                })
+                .collect();
+            parts.push(format!("{}: {}", sec.title, names.join("; ")));
+        }
+        if parts.is_empty() {
+            "Civitai found a source link for this image.".to_string()
+        } else {
+            let joined = parts.join(" | ");
+            let capped: String = joined.chars().take(500).collect();
+            format!("Civitai resources: {capped}.")
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -757,7 +799,7 @@ fn resource_card(
         egui::Popup::context_menu(&resp)
             .frame(egui::Frame::menu(&resp.ctx.global_style()).corner_radius(egui::CornerRadius::same(12)))
             .show(|ui| {
-                if ui.button("Try again").clicked() {
+                if ui.add(egui::Button::new("Try again").corner_radius(crate::PILL)).clicked() {
                     *download_req = Some(data.download());
                     ui.close();
                 }
@@ -961,7 +1003,7 @@ fn api_key_popup(ctx: &egui::Context, state: &mut CivitaiState) {
             // The one remaining action: forget the stored key.
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_sized(egui::vec2(80.0, 30.0), egui::Button::new("Clear key")).clicked() {
+                    if ui.add_sized(egui::vec2(80.0, 30.0), egui::Button::new("Clear key").corner_radius(crate::PILL)).clicked() {
                         state.api_key.clear();
                         save_civitai_key("");
                     }
@@ -1069,7 +1111,8 @@ fn folders_popup(ctx: &egui::Context, state: &mut CivitaiState) {
                 let done = egui::Button::new(
                     egui::RichText::new("Done").color(egui::Color32::WHITE).strong(),
                 )
-                .fill(crate::theme::ACCENT1());
+                .fill(crate::theme::ACCENT1())
+                .corner_radius(crate::PILL);
                 if ui.add_sized(egui::vec2(90.0, 32.0), done).clicked() {
                     state.show_folders = false;
                 }

@@ -92,10 +92,21 @@ pub(super) fn pill(ui: &mut egui::Ui, rect: egui::Rect, prompt: egui::Rect, stat
         egui::Stroke::new(1.0_f32, hairline()),
     );
 
+    // Krea 2 has no embeddings: its right half is Enhance.
+    let krea = state.family == GenFamily::Krea2;
+    if krea {
+        if state.extras_open == Some(Extra::Embeddings) {
+            state.extras_open = None;
+        }
+        super::enhance::half(ui, right, state);
+    }
     let family = state.family.title();
     let open = state.extras_open;
     let mut anchor = None;
     for (kind, half) in [(Extra::Loras, left), (Extra::Embeddings, right)] {
+        if krea && kind == Extra::Embeddings {
+            continue;
+        }
         let id = egui::Id::new(("t2i_extras", kind.kind(), family));
         let resp = picker(ui, half, id, kind.title(), &value(state, kind), None, open == Some(kind));
         if resp.clicked() {

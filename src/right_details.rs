@@ -186,7 +186,72 @@ impl RightPanelState {
     #[cfg(not(target_os = "macos"))]
     pub fn open_text_to_video(&mut self) {
         if !matches!(self.view, RightView::Ltx | RightView::Wan | RightView::MiniMax) {
-            self.view = RightView::Ltx;
+            self.view = self.last_video_view;
+        }
+    }
+
+    /// Open Text to Video (keeping LTX/Wan/MiniMax if already showing, else LTX)
+    /// and return its mutable generation state for the Work Assistant.
+    #[cfg(not(target_os = "macos"))]
+    pub fn open_text_to_video_mut(&mut self) -> &mut crate::generate::GenerateState {
+        self.open_text_to_video();
+        match self.view {
+            RightView::Wan => &mut self.wan,
+            RightView::MiniMax => &mut self.minimax,
+            _ => &mut self.ltx,
+        }
+    }
+
+    /// Open a specific Text to Image or Text to Video model view by key
+    /// ("sdxl", "anima", "krea2", "flux", "zimage", "ltx", "wan", "minimax").
+    #[cfg(not(target_os = "macos"))]
+    pub fn open_gen_model(&mut self, key: &str) -> Option<&'static str> {
+        let view = match key {
+            "sdxl" => RightView::Sdxl,
+            "anima" => RightView::Anima,
+            "krea2" => RightView::Krea2,
+            "flux" => RightView::Generate,
+            "zimage" => RightView::ZImage,
+            "ltx" => RightView::Ltx,
+            "wan" => RightView::Wan,
+            "minimax" => RightView::MiniMax,
+            _ => return None,
+        };
+        self.view = view;
+        self.generation(view).map(|s| s.family_title())
+    }
+
+    /// Concise live summary of the active right-panel tab for the Work Assistant.
+    pub fn assistant_tab_context(&self, tag_manager: &crate::tag_manager::TagManagerState) -> String {
+        match self.view {
+            RightView::TagManager => crate::tag_manager::assistant_summary(tag_manager),
+            RightView::Downloader => self.downloader.assistant_summary(),
+            RightView::Civitai => self.civitai.assistant_summary(),
+            RightView::Details => {
+                if self.showing_meta {
+                    "Image details is showing embedded generation metadata.".to_string()
+                } else if self.is_editing {
+                    "Image details is in Edit Text mode (unsaved manual tag edits open).".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            RightView::Pixal3D => "Pixal3D image-to-3D tab is open.".to_string(),
+            #[cfg(not(target_os = "macos"))]
+            view => {
+                let Some(state) = self.generation(view) else {
+                    return String::new();
+                };
+                let prompt = state.current_prompt();
+                if prompt.is_empty() {
+                    format!("{} prompt box is empty.", state.family_title())
+                } else {
+                    let safe = crate::research::neutralize(prompt);
+                    let capped: String = safe.chars().take(320).collect();
+                    format!("{} prompt box currently has: \"{capped}\".", state.family_title())
+                }
+            }
         }
     }
 }
@@ -348,6 +413,13 @@ pub struct RightPanelState {
     /// already moved on, so fast navigation can't pile up redundant decodes
     /// that starve the centre viewer and make it flicker.
     meta_gen: Arc<AtomicU64>,
+    /// The Text to Image model view last shown (SDXL until one is): the menu's
+    /// Text to Image entry comes back to it, not to SDXL every time.
+    #[cfg(not(target_os = "macos"))]
+    last_image_view: RightView,
+    /// The same for Text to Video (LTX until one is shown).
+    #[cfg(not(target_os = "macos"))]
+    last_video_view: RightView,
 }
 
 impl Default for RightPanelState {
@@ -385,6 +457,10 @@ impl Default for RightPanelState {
             krea2: crate::generate::GenerateState::new(crate::generate::GenFamily::Krea2),
             is_editing: false,
             view: RightView::default(),
+            #[cfg(not(target_os = "macos"))]
+            last_image_view: RightView::Sdxl,
+            #[cfg(not(target_os = "macos"))]
+            last_video_view: RightView::Ltx,
             show_delete_confirm: false,
             skip_delete_confirm: false,
             last_path: None,
@@ -656,6 +732,16 @@ pub fn show(
             state.meta_rx = None; // Finished!
         }
 
+    // Remember which generator is showing, for its menu entry to come back to.
+    #[cfg(not(target_os = "macos"))]
+    match state.view {
+        RightView::Sdxl | RightView::Anima | RightView::Krea2 | RightView::Generate | RightView::ZImage => {
+            state.last_image_view = state.view;
+        }
+        RightView::Ltx | RightView::Wan | RightView::MiniMax => state.last_video_view = state.view,
+        _ => {}
+    }
+
     // 1. Sync the text box state when the selected image changes.
     sync_selection(state, current_image, ui.ctx());
     // An edit is saved when the menu switches away from Details (as the Tag
@@ -747,9 +833,10 @@ pub fn show(
                                 ui.close();
                             }
                             // One "Text to Image" entry for the four image models
-                            // (SDXL / Anima / Flux / Z-Image). It opens SDXL first;
-                            // the view's header dropdown switches between them. Stays
-                            // highlighted while any of those models is showing.
+                            // (SDXL / Anima / Krea 2 / Flux / Z-Image). It opens the
+                            // one last shown (SDXL the first time); the view's header
+                            // dropdown switches between them. Stays highlighted while
+                            // any of those models is showing.
                             #[cfg(not(target_os = "macos"))]
                             {
                                 let t2i_active = matches!(
@@ -762,20 +849,21 @@ pub fn show(
                                 );
                                 if crate::settings::dropdown_option(ui, "Text to Image", None, None, t2i_active).clicked() {
                                     if !t2i_active {
-                                        state.view = RightView::Sdxl;
+                                        state.view = state.last_image_view;
                                     }
                                     ui.close();
                                 }
                             }
                             // One "Text to Video" entry for the video Directors
-                            // (LTX / Wan / MiniMax). It opens LTX first; the view's header
-                            // dropdown switches between them.
+                            // (LTX / Wan / MiniMax). It opens the one last shown (LTX
+                            // the first time); the view's header dropdown switches
+                            // between them.
                             #[cfg(not(target_os = "macos"))]
                             {
                                 let t2v_active = matches!(state.view, RightView::Ltx | RightView::Wan | RightView::MiniMax);
                                 if crate::settings::dropdown_option(ui, "Text to Video", None, None, t2v_active).clicked() {
                                     if !t2v_active {
-                                        state.view = RightView::Ltx;
+                                        state.view = state.last_video_view;
                                     }
                                     ui.close();
                                 }

@@ -34,8 +34,8 @@ const CORRUPTED_FOLDER: &str = "corrupted_files";
 const DUPLICATES_FOLDER: &str = "duplicates";
 
 /// The window's width and inner margin. Its height follows what it shows.
-const WIN_W: f32 = 524.0;
-const MARGIN: i8 = 28;
+const WIN_W: f32 = 452.0;
+const MARGIN: i8 = 24;
 /// Corner radius of the cards; the list well inside the results card.
 const CARD_R: u8 = 18;
 const WELL_R: u8 = 12;
@@ -408,7 +408,9 @@ pub fn show(ctx: &egui::Context, state: &mut ScanState) {
             crate::popup_drag_strip(ui, 30.0);
             ui.set_width(content_w);
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-            header(ui);
+            if header(ui) {
+                state.open = false;
+            }
             ui.add_space(18.0);
             section_label(ui, "SCAN");
             ui.add_space(8.0);
@@ -444,11 +446,13 @@ pub fn show(ctx: &egui::Context, state: &mut ScanState) {
 }
 
 /// The title, bold, with its icon hanging to the left of it and the subtitle
-/// under the title's text. No close button — clicking anywhere outside hides
-/// the window (a running scan keeps going in the background).
-fn header(ui: &mut egui::Ui) {
+/// under the title's text, and the close button in the corner as Settings has
+/// it. True when that was clicked. (Clicking anywhere outside hides the
+/// window too; a running scan keeps going in the background.)
+fn header(ui: &mut egui::Ui) -> bool {
     let icon = 17.0;
     let gap = 15.0;
+    let mut close = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         ui.add(
@@ -457,12 +461,16 @@ fn header(ui: &mut egui::Ui) {
                 .tint(crate::theme::icon_tint(MUTED())),
         );
         ui.label(RichText::new("Find Issues").color(TEXT()).font(bold(19.0)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            close = crate::settings::close_button(ui, "Close");
+        });
     });
     ui.add_space(5.0);
     ui.horizontal(|ui| {
         ui.add_space(icon + gap);
         ui.label(RichText::new("Find corrupt images and exact duplicates.").color(MUTED()).size(12.5));
     });
+    close
 }
 
 /// A small spaced-out uppercase label over a card.

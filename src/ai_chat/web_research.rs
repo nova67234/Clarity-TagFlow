@@ -258,7 +258,7 @@ fn notes_button(ui: &mut egui::Ui, llm: &mut LlmState, report: &Report, streamin
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &report.notes {
         Some(Ok(path)) => {
             let resp = ui
-                .add(egui::Button::new(egui::RichText::new("Notes").size(11.5)).corner_radius(egui::CornerRadius::same(9)))
+                .add(egui::Button::new(egui::RichText::new("Notes").size(11.5)).corner_radius(crate::PILL))
                 .on_hover_text(format!(
                     "Review this lookup: the searches, the answer, and the exact text the AI was \
                      given from each page.\nSaved as {}",
@@ -340,14 +340,14 @@ pub(super) fn notes_window(ctx: &egui::Context, llm: &mut LlmState) {
                     }
                     let exists = view.path.is_file();
                     if ui
-                        .add_enabled(exists, egui::Button::new(egui::RichText::new("Show in folder").size(12.5)))
+                        .add_enabled(exists, egui::Button::new(egui::RichText::new("Show in folder").size(12.5)).corner_radius(crate::PILL))
                         .clicked()
                         && let Some(dir) = view.path.parent()
                     {
                         crate::scan::open_in_default(dir);
                     }
                     if ui
-                        .add_enabled(exists, egui::Button::new(egui::RichText::new("Open in another app").size(12.5)))
+                        .add_enabled(exists, egui::Button::new(egui::RichText::new("Open in another app").size(12.5)).corner_radius(crate::PILL))
                         .on_hover_text("Open the Markdown file with the app your computer uses for it")
                         .clicked()
                     {

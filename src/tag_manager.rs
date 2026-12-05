@@ -804,23 +804,26 @@ fn header(ui: &mut egui::Ui, state: &mut TagManagerState) {
     });
     // Settings: its popup drops down under the button; the popup's Models
     // tab renders (and starts downloads on) the model manager.
-    let gear = view_header(ui, &mut state.orb, "Tag Manager", &state.status_msg, color, "Settings", state.settings.open);
+    let gear = view_header(ui, &mut state.orb, None, "Tag Manager", &state.status_msg, color, "Settings", state.settings.open);
     if gear.clicked() {
         state.settings.open = !state.settings.open;
     }
     crate::tag_manager_settings::show(&gear, &mut state.settings, &mut state.models);
 }
 
-/// A right-panel view's header, [`HEADER_H`] tall: `orb`, `title` with
+/// A right-panel view's header, [`HEADER_H`] tall: `orb` (in `orb_color`,
+/// where it isn't the theme's), `title` with
 /// `status` (in `color`) under it, and a round button at the end, which
 /// is returned: `gear_tip` says what it opens, and it stays lit while that
 /// is `gear_open`. The status has one line of the room between the orb and
 /// the button, so no message makes the header wider or taller: one a little
 /// too long for the line is set a little smaller, and a longer one is cut
 /// short with "…" (the whole message shows on hover).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn view_header(
     ui: &mut egui::Ui,
     orb: &mut crate::ai_orb::AiOrb,
+    orb_color: Option<Color32>,
     title: &str,
     status: &str,
     color: Color32,
@@ -862,7 +865,7 @@ pub(crate) fn view_header(
     at(ui, egui::Rect::from_min_size(status_at, status.size())).add(egui::Label::new(status));
 
     let orb_at = egui::pos2(rect.left() - ORB_INSET + ORB / 2.0, rect.center().y);
-    orb.show(&mut at(ui, egui::Rect::from_center_size(orb_at, egui::Vec2::splat(ORB))), ORB, None);
+    orb.show(&mut at(ui, egui::Rect::from_center_size(orb_at, egui::Vec2::splat(ORB))), ORB, orb_color);
 
     let gear_rect = egui::Rect::from_center_size(
         egui::pos2(rect.right() - GEAR / 2.0, rect.center().y),
@@ -1442,6 +1445,35 @@ fn start_tag_job(state: &mut TagManagerState, current_image: Option<&Path>) {
     state.tag_job = Some(TagJob { rx });
     state.status_msg = "thinking...".to_string();
     state.status_is_error = false;
+}
+
+/// What the Tag Manager has going, for the work assistant's note of where
+/// the user is.
+pub(crate) fn assistant_summary(state: &TagManagerState) -> String {
+    let model = if crate::ai_models::find(&state.ai_model).is_some() {
+        format!("its AI tagger model is {}", crate::research::neutralize(&state.ai_model))
+    } else {
+        "no AI tagger model is chosen in it".to_string()
+    };
+    let running = if state.tag_job.is_some() { " The AI tagger is running." } else { "" };
+    format!("Tag Manager is open; {model}.{running}")
+}
+
+/// Run the AI tagger on `current` for the work assistant (its `AUTO_TAG`),
+/// as the Tag button does: the model it runs with, or why it didn't start.
+pub(crate) fn assistant_auto_tag(state: &mut TagManagerState, current: Option<&Path>) -> Result<String, String> {
+    if state.tag_job.is_some() {
+        return Err("the AI tagger is already running.".to_string());
+    }
+    start_tag_job(state, current);
+    if state.tag_job.is_some() {
+        return Ok(state.ai_model.clone());
+    }
+    // What the Tag Manager's status says of it ("Select an AI model first").
+    // (Lower case to begin with, as the assistant's other reasons are.)
+    let mut why = state.status_msg.chars();
+    let first = why.next().map(|c| c.to_lowercase().to_string()).unwrap_or_default();
+    Err(format!("{first}{}.", why.as_str()))
 }
 
 // ---------------------------------------------------------------------------

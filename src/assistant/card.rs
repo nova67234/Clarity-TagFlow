@@ -97,9 +97,19 @@ fn doing(llm: &LlmState) -> Option<Doing> {
         Some(secs) => format!("{what} {secs} s"),
         None => what.to_string(),
     };
-    let dressing = |c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_');
-    Some(if said.lines().any(|line| line.trim_start_matches(dressing).starts_with(crate::assistant::GENERATE_TAG)) {
+    let dressing = |c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_' | '-' | '•' | '>');
+    Some(if said.lines().any(|line| {
+        let t = line.trim_start_matches(dressing);
+        t.starts_with(crate::assistant::GENERATE_TAG) || t.starts_with(crate::assistant::GENERATE_VIDEO_TAG)
+    }) {
         Doing { what: timed("Writing the prompt…"), thought: None }
+    } else if said.lines().any(|line| {
+        let t = line.trim_start_matches(dressing);
+        t.starts_with(crate::ai_tagging::ADD_MARKER)
+            || t.starts_with(crate::ai_tagging::REMOVE_MARKER)
+            || t.starts_with(crate::ai_tagging::SET_MARKER)
+    }) {
+        Doing { what: timed("Updating tags…"), thought: None }
     } else if !said.trim().is_empty() {
         Doing { what: "Writing…".to_string(), thought: None }
     } else if !thought.trim().is_empty() {
@@ -136,8 +146,12 @@ pub fn pill(ui: &mut egui::Ui, state: &mut AssistantUi, llm: &LlmState) {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Work assistant"));
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
-    let fill = if resp.hovered() || state.open { FIELD2() } else { FIELD() };
-    let edge = if state.open { ACCENT1() } else { EDGE() };
+    // As Text to Image's prompt box (and the card's send box): its sunk well
+    // and hairline edge — a touch lifted under the pointer, the accent's
+    // edge while the card is open.
+    let well = crate::tag_manager::well();
+    let fill = if resp.hovered() || state.open { well.lerp_to_gamma(TEXT(), 0.06) } else { well };
+    let edge = if state.open { ACCENT1() } else { crate::settings::hairline() };
     p.rect(rect, PILL.y / 2.0, fill, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
 
     let inner = rect.shrink2(egui::vec2(8.0, 0.0));
@@ -147,7 +161,8 @@ pub fn pill(ui: &mut egui::Ui, state: &mut AssistantUi, llm: &LlmState) {
     let room = (inner.right() - row.cursor().left() - if state.unread { 16.0 } else { 4.0 }).max(0.0);
     row.allocate_ui_with_layout(egui::vec2(room, PILL.y), Layout::left_to_right(Align::Center), |ui| {
         let ink = if busy { MUTED() } else { TEXT() };
-        ui.add(egui::Label::new(egui::RichText::new(pill_text(llm)).color(ink).size(13.5)).truncate().selectable(false));
+        let text = egui::RichText::new(pill_text(llm)).color(ink).font(crate::tag_manager::medium(15.0));
+        ui.add(egui::Label::new(text).truncate().selectable(false));
     });
     if state.unread {
         ui.painter().circle_filled(egui::pos2(rect.right() - 14.0, rect.center().y), 4.0, ACCENT1());
@@ -163,10 +178,14 @@ pub fn pill(ui: &mut egui::Ui, state: &mut AssistantUi, llm: &LlmState) {
 
 /// One message as the card shows it.
 struct Shown {
+    chat_id: u64,
+    index: usize,
     user: bool,
     text: String,
     image: Option<std::path::PathBuf>,
     did: Vec<String>,
+    /// Tag Manager / sidecar edit made by this reply (shown with an Undo button).
+    tag_change: Option<crate::ai_tagging::TagChange>,
     /// Role play: the goals the character set or met with this reply, and
     /// how it grew (traits, its persona) — noted under it, as in AI Chat.
     goals: Vec<crate::roleplay::GoalEvent>,
@@ -177,6 +196,7 @@ struct Shown {
 /// a reply still coming without its thought and its control lines.
 fn conversation(llm: &LlmState) -> Vec<Shown> {
     let Some(chat) = llm.assistant_chat() else { return Vec::new() };
+    let chat_id = chat.id;
     let streaming = llm.assistant_busy();
     let last = chat.msgs.len().saturating_sub(1);
     chat.msgs
@@ -194,7 +214,17 @@ fn conversation(llm: &LlmState) -> Vec<Shown> {
             } else {
                 m.text.clone()
             };
-            Shown { user, text, image: m.image.clone(), did: m.did.clone(), goals: m.goals.clone(), growth: m.growth.clone() }
+            Shown {
+                chat_id,
+                index: i,
+                user,
+                text,
+                image: m.image.clone(),
+                did: m.did.clone(),
+                tag_change: m.tag_change.clone(),
+                goals: m.goals.clone(),
+                growth: m.growth.clone(),
+            }
         })
         .collect()
 }
@@ -218,7 +248,9 @@ pub fn show(
         && state.seen != (chat.id, chat.msgs.len())
     {
         state.seen = (chat.id, chat.msgs.len());
-        let reply = chat.msgs.last().filter(|m| m.role == ChatRole::Model && (!m.text.trim().is_empty() || !m.did.is_empty()));
+        let reply = chat.msgs.last().filter(|m| {
+            m.role == ChatRole::Model && (!m.text.trim().is_empty() || !m.did.is_empty() || m.tag_change.is_some())
+        });
         if reply.is_some() {
             state.banner = Some((chat.msgs.len() - 1, ctx.input(|i| i.time)));
             state.unread = true;
@@ -362,7 +394,7 @@ fn card(
                 egui::ScrollArea::vertical().max_height(most).auto_shrink([false, true]).stick_to_bottom(true).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     if msgs.is_empty() {
-                        ask = first_asks(ui, can_generate).or(ask.take());
+                        ask = first_asks(ui, here, can_generate).or(ask.take());
                     }
                     let last = msgs.len().saturating_sub(1);
                     let coming = doing(llm);
@@ -370,7 +402,7 @@ fn card(
                         if m.user {
                             user_message(ui, llm, m);
                         } else {
-                            reply(ui, &mut state.markdown, m, coming.as_ref().filter(|_| i == last));
+                            reply(ui, llm, &mut state.markdown, m, coming.as_ref().filter(|_| i == last));
                         }
                     }
                     // "Which model should I use?": the ones to pick from,
@@ -398,15 +430,15 @@ fn card(
     ask
 }
 
-/// An empty conversation: what the assistant is for, and a few things to ask
-/// with a click.
-fn first_asks(ui: &mut egui::Ui, can_generate: bool) -> Option<Ask> {
+/// An empty conversation: what the assistant is for, and a few tab-aware
+/// things to ask with a click.
+fn first_asks(ui: &mut egui::Ui, here: &str, can_generate: bool) -> Option<Ask> {
     let mut ask = None;
     ui.add(
         egui::Label::new(
             egui::RichText::new(
-                "I can see which view you're in and which image is selected — by name. I only look at an image \
-                 when you ask me to.",
+                "I know which tab you're in, the selected image's tags and prompt, and I can edit tags, search, \
+                 navigate, or generate across tabs.",
             )
             .color(MUTED())
             .size(12.5),
@@ -414,13 +446,34 @@ fn first_asks(ui: &mut egui::Ui, can_generate: bool) -> Option<Ask> {
         .wrap(),
     );
     ui.add_space(2.0);
+    let asks: Vec<(&str, bool)> = if here.contains("Tag Manager") {
+        vec![("Tag this image", true), ("Clean up these tags", false), ("Run AI tagger", false)]
+    } else if here.contains("Downloader") {
+        vec![("Suggest search tags for this image", true), (LOOK_FIRST, true)]
+    } else if here.contains("Civitai") {
+        let mut v = vec![("Explain these Civitai resources", false)];
+        if can_generate {
+            v.push((RECREATE_FIRST, true));
+        }
+        v.push((LOOK_FIRST, true));
+        v
+    } else if here.contains("Text to Image") || here.contains("Text to Video") {
+        let mut v = vec![("Improve my current prompt", false)];
+        if can_generate {
+            v.push((RECREATE_FIRST, true));
+        }
+        v.push((LOOK_FIRST, true));
+        v
+    } else if can_generate {
+        vec![(LOOK_FIRST, true), (RECREATE_FIRST, true), ("Tag this image", true), (OPEN_FIRST, false)]
+    } else {
+        vec![(LOOK_FIRST, true), ("Tag this image", true)]
+    };
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
-        let asks: &[&str] = if can_generate { &[LOOK_FIRST, RECREATE_FIRST, OPEN_FIRST] } else { &[LOOK_FIRST] };
-        for text in asks {
+        for (text, show_image) in asks {
             if crate::scan::pill(ui, text, crate::scan::Pill::Outline, None, true).clicked() {
-                // (The two about the image ask it to look.)
-                ask = Some(if *text == OPEN_FIRST { Ask::Send(text.to_string()) } else { Ask::Show(text.to_string()) });
+                ask = Some(if show_image { Ask::Show(text.to_string()) } else { Ask::Send(text.to_string()) });
             }
         }
     });
@@ -467,10 +520,17 @@ fn user_message(ui: &mut egui::Ui, llm: &mut LlmState, m: &Shown) {
     });
 }
 
-/// The assistant's reply: its words, then what it did. While it's coming
-/// and has said nothing yet, what it's busy with.
-fn reply(ui: &mut egui::Ui, cache: &mut egui_commonmark::CommonMarkCache, m: &Shown, coming: Option<&Doing>) {
-    if m.text.trim().is_empty() && m.did.is_empty() && m.goals.is_empty() && m.growth.is_empty() {
+/// The assistant's reply: its words, then what it did (including tag-edit
+/// diffs with 1-click Undo). While it's coming and has said nothing yet, what
+/// it's busy with.
+fn reply(
+    ui: &mut egui::Ui,
+    llm: &mut LlmState,
+    cache: &mut egui_commonmark::CommonMarkCache,
+    m: &Shown,
+    coming: Option<&Doing>,
+) {
+    if m.text.trim().is_empty() && m.did.is_empty() && m.tag_change.is_none() && m.goals.is_empty() && m.growth.is_empty() {
         match coming {
             Some(coming) => waiting(ui, coming),
             None => {
@@ -489,14 +549,18 @@ fn reply(ui: &mut egui::Ui, cache: &mut egui_commonmark::CommonMarkCache, m: &Sh
             egui_commonmark::CommonMarkViewer::new().keep_line_breaks(true).show(ui, cache, &m.text);
         });
     }
+    if let Some(change) = &m.tag_change {
+        ui.add_space(4.0);
+        crate::ai_chat::tag_change_note_for(ui, llm, m.chat_id, m.index, change);
+    }
     for did in &m.did {
         did_line(ui, did);
     }
     crate::ai_chat::goal_note(ui, &m.goals);
     crate::ai_chat::growth_note(ui, &m.growth);
     // Its words are there, and more is coming that isn't for reading: the
-    // prompt of the image it's about to make.
-    if let Some(coming) = coming.filter(|c| c.what.starts_with("Writing the prompt")) {
+    // prompt of the image it's about to make or tags being written.
+    if let Some(coming) = coming.filter(|c| c.what.starts_with("Writing the prompt") || c.what.starts_with("Updating tags")) {
         waiting(ui, coming);
     }
 }
@@ -618,6 +682,10 @@ fn composer(
         crate::ai_chat::assistant_model_selector(row, rect, llm, settings);
 
         let hint = if llm.roleplay.enabled { format!("Message {}", llm.assistant_name()) } else { "Ask the assistant".to_string() };
+        // The text as Text to Image's prompt box has it: the same face, the
+        // hint in it too (left to itself it takes the app's body text).
+        let font = crate::tag_manager::medium(15.0);
+        let hint = egui::RichText::new(hint).font(font.clone()).color(crate::tag_manager::faint());
         let field = row
             .with_layout(Layout::left_to_right(Align::Center), |row| {
                 row.add(
@@ -625,7 +693,7 @@ fn composer(
                         .hint_text(hint)
                         .frame(egui::Frame::NONE)
                         .margin(egui::Margin::ZERO)
-                        .font(egui::FontId::proportional(13.0))
+                        .font(font)
                         .text_color(TEXT())
                         .vertical_align(Align::Center)
                         .desired_width(row.available_width()),
@@ -655,13 +723,15 @@ fn composer(
             field.request_focus();
         }
     });
-    let ring = if has_focus { crate::theme::selection_outline() } else { EDGE() };
+    // The pill as that prompt box is: its sunk well and hairline edge (the
+    // accent ring stays while the text has the keyboard).
+    let ring = if has_focus { crate::theme::selection_outline() } else { crate::settings::hairline() };
     ui.painter().set(
         bg,
         egui::epaint::RectShape::new(
             rect,
             BOX_H / 2.0,
-            crate::settings::well_fill(),
+            crate::tag_manager::well(),
             egui::Stroke::new(1.0_f32, ring),
             egui::StrokeKind::Inside,
         ),
@@ -692,6 +762,8 @@ mod tests {
             let mut fonts = egui::FontDefinitions::default();
             let plain = fonts.families[&egui::FontFamily::Proportional].clone();
             fonts.families.insert(egui::FontFamily::Name("bold".into()), plain);
+            // (And the prompt box's faces: the send box's text is set in one.)
+            crate::tag_manager::add_fonts(&mut fonts);
             ui.ctx().set_fonts(fonts);
             s.fonts = true;
             return;

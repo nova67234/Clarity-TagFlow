@@ -713,7 +713,7 @@ fn actions_row(
         let label = |t: &str| egui::RichText::new(t).size(15.0);
 
         // Copy flashes green when it copies, amber when there's nothing to copy.
-        let mut copy_btn = egui::Button::new(label("Copy"));
+        let mut copy_btn = egui::Button::new(label("Copy")).corner_radius(crate::PILL);
         if let Some(fill) = right_details::flash_fill(
             ui,
             popup.copy_flash,
@@ -742,7 +742,7 @@ fn actions_row(
         // Edit/Save: flashes green when a save succeeds, red when the write
         // fails (stays in edit mode to retry) — same as the right panel.
         let mut edit_btn =
-            egui::Button::new(label(if popup.editing { "Save" } else { "Edit Text" }));
+            egui::Button::new(label(if popup.editing { "Save" } else { "Edit Text" })).corner_radius(crate::PILL);
         if let Some(fill) = right_details::flash_fill(
             ui,
             popup.save_flash,
@@ -777,7 +777,7 @@ fn actions_row(
             }
         }
 
-        if ui.add_enabled(!read_only, egui::Button::new(label("Move")).min_size(size)).clicked() {
+        if ui.add_enabled(!read_only, egui::Button::new(label("Move")).corner_radius(crate::PILL).min_size(size)).clicked() {
             // An unsaved edit is saved on close, before the move.
             *action = DetailAction::Move(path.to_path_buf());
             *want_close = true;
@@ -785,6 +785,7 @@ fn actions_row(
 
         let del = egui::Button::new(label("Delete").color(egui::Color32::WHITE))
             .fill(egui::Color32::from_rgb(180, 40, 40))
+            .corner_radius(crate::PILL)
             .min_size(size);
         if ui.add_enabled(!read_only, del).clicked() {
             // Confirm first, unless confirmations are disabled.

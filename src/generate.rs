@@ -1559,6 +1559,9 @@ pub struct GenerateState {
 
     status: String,
     status_err: bool,
+    /// When the run now going was started (for the seconds beside "Starting
+    /// ComfyUI…" and "Warming up…").
+    run_since: std::time::Instant,
     log: Vec<String>,
     rx: Option<Receiver<RunnerMsg>>,
     running: bool,
@@ -1587,6 +1590,12 @@ pub struct GenerateState {
     extras_open: Option<image_view::extras::Extra>,
     extras_was_open: Option<image_view::extras::Extra>,
     extras_info: Option<String>,
+    /// Krea 2's Enhance (see `image_view::enhance`): the chat model writing
+    /// the prompt out, the prompt as it was and as it was written (for
+    /// Undo), and why it couldn't.
+    enhance: Option<crate::llm::OneShot>,
+    enhance_undo: Option<(String, String)>,
+    enhance_err: Option<String>,
     /// Favorites: models, LoRAs and embeddings (see `image_view::models`),
     /// read in when a list opens.
     faves: Option<Vec<String>>,
@@ -1729,6 +1738,11 @@ impl GenerateState {
         self.family.title()
     }
 
+    /// The prompt currently typed in this generation view's box.
+    pub fn current_prompt(&self) -> &str {
+        self.prompt.trim()
+    }
+
     /// The files the view's model needs are on disk.
     fn downloaded(&self) -> bool {
         #[cfg(test)]
@@ -1795,6 +1809,7 @@ impl GenerateState {
             log: Vec::new(),
             rx: None,
             running: false,
+            run_since: std::time::Instant::now(),
             orb: crate::ai_orb::AiOrb::default(),
             last_image: None,
             gen_images: load_outputs(family),
@@ -1807,6 +1822,9 @@ impl GenerateState {
             extras_open: None,
             extras_was_open: None,
             extras_info: None,
+            enhance: None,
+            enhance_undo: None,
+            enhance_err: None,
             faves: None,
             model_thumbs: Default::default(),
             run_thumb_key: None,
@@ -2655,13 +2673,14 @@ fn negative_popup(ctx: &egui::Context, state: &mut GenerateState) {
             );
             ui.add_space(12.0);
 
-            // The editor, in an Apple-style rounded input well. Edits land
-            // straight in state.negative (live save).
+            // The editor, as Text to Image's prompt box in the right panel has
+            // it: the same sunk well, hairline edge, round corners and text
+            // face. Edits land straight in state.negative (live save).
             egui::Frame::new()
-                .fill(FIELD())
-                .corner_radius(CornerRadius::same(14))
-                .stroke(egui::Stroke::new(1.0_f32, EDGE()))
-                .inner_margin(Margin::same(10))
+                .fill(crate::tag_manager::well())
+                .corner_radius(CornerRadius::same(22))
+                .stroke(egui::Stroke::new(1.0_f32, crate::settings::hairline()))
+                .inner_margin(Margin { left: 18, right: 8, top: 14, bottom: 14 })
                 .show(ui, |ui| {
                     // Grows with the text up to NEGATIVE_BOX_MAX_H, then
                     // scrolls inside: a long negative prompt made the window
@@ -2673,11 +2692,22 @@ fn negative_popup(ctx: &egui::Context, state: &mut GenerateState) {
                         .show(ui, |ui| {
                             // Keep scrolling while a text selection is dragged past the edge.
                             crate::drag_select_autoscroll(ui);
+                            let font = crate::tag_manager::medium(15.0);
+                            // (The hint is set in the box's face too: left to
+                            // itself it takes the app's body text.)
+                            let hint = RichText::new("blurry, low quality, watermark, extra fingers…")
+                                .font(font.clone())
+                                .color(crate::tag_manager::faint());
                             let out = egui::TextEdit::multiline(&mut state.negative)
+                                .font(font)
+                                // Explicit: the Light theme's widget text is
+                                // white (for its blue buttons).
+                                .text_color(TEXT())
+                                .hint_text(hint)
                                 .frame(egui::Frame::NONE)
-                                .desired_width(f32::INFINITY)
+                                .margin(Margin::ZERO)
+                                .desired_width(ui.available_width() - 10.0)
                                 .desired_rows(6)
-                                .hint_text("blurry, low quality, watermark, extra fingers…")
                                 .show(ui);
                             // Spell-check the negative prompt too (right-click suggestions).
                             crate::spellcheck::attach(ui, &out, &mut state.negative, &mut state.neg_spell);
@@ -2687,13 +2717,13 @@ fn negative_popup(ctx: &egui::Context, state: &mut GenerateState) {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if !state.negative.trim().is_empty() {
-                    let clear = egui::Button::new(RichText::new("Clear").color(TEXT()).size(12.0));
+                    let clear = egui::Button::new(RichText::new("Clear").color(TEXT()).size(12.0)).corner_radius(crate::PILL);
                     if ui.add_sized(egui::vec2(74.0, 30.0), clear).clicked() {
                         state.negative.clear();
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let done = egui::Button::new(RichText::new("Done").color(Color32::WHITE).strong()).fill(ACCENT1());
+                    let done = egui::Button::new(RichText::new("Done").color(Color32::WHITE).strong()).fill(ACCENT1()).corner_radius(crate::PILL);
                     if ui.add_sized(egui::vec2(90.0, 30.0), done).clicked() {
                         state.show_negative_popup = false;
                     }
@@ -2905,7 +2935,7 @@ fn lora_popup(ctx: &egui::Context, state: &mut GenerateState) {
 
             ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let done = egui::Button::new(RichText::new("Done").color(Color32::WHITE).strong()).fill(ACCENT1());
+                let done = egui::Button::new(RichText::new("Done").color(Color32::WHITE).strong()).fill(ACCENT1()).corner_radius(crate::PILL);
                 if ui.add_sized(egui::vec2(90.0, 30.0), done).clicked() {
                     state.show_lora_popup = false;
                     cancel_lora_thumb_fetch();
@@ -2954,11 +2984,12 @@ fn lora_delete_dialog(ctx: &egui::Context, state: &mut GenerateState) {
                         let gap = 12.0;
                         ui.add_space((ui.available_width() - (btn_w * 2.0 + gap)) / 2.0);
                         ui.spacing_mut().item_spacing.x = gap;
-                        if ui.add_sized(egui::vec2(btn_w, 30.0), egui::Button::new("Cancel")).clicked() {
+                        if ui.add_sized(egui::vec2(btn_w, 30.0), egui::Button::new("Cancel").corner_radius(crate::PILL)).clicked() {
                             state.lora_delete_confirm = None;
                         }
                         let del = egui::Button::new(RichText::new("Delete").color(Color32::WHITE).strong())
-                            .fill(Color32::from_rgb(180, 40, 40));
+                            .fill(Color32::from_rgb(180, 40, 40))
+                            .corner_radius(crate::PILL);
                         if ui.add_sized(egui::vec2(btn_w, 30.0), del).clicked() {
                             let loras_dir = comfy_base().join("ComfyUI").join("models").join("loras");
                             let _ = std::fs::remove_file(loras_dir.join(&file));
@@ -3174,7 +3205,7 @@ fn embeddings_popup(ctx: &egui::Context, state: &mut GenerateState) {
 
             ui.add_space(10.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let done = egui::Button::new(RichText::new("Done").color(Color32::WHITE).strong()).fill(ACCENT1());
+                let done = egui::Button::new(RichText::new("Done").color(Color32::WHITE).strong()).fill(ACCENT1()).corner_radius(crate::PILL);
                 if ui.add_sized(egui::vec2(90.0, 30.0), done).clicked() {
                     state.show_embeddings_popup = false;
                     cancel_embedding_thumb_fetch();
@@ -3222,11 +3253,12 @@ fn embedding_delete_dialog(ctx: &egui::Context, state: &mut GenerateState) {
                         let gap = 12.0;
                         ui.add_space((ui.available_width() - (btn_w * 2.0 + gap)) / 2.0);
                         ui.spacing_mut().item_spacing.x = gap;
-                        if ui.add_sized(egui::vec2(btn_w, 30.0), egui::Button::new("Cancel")).clicked() {
+                        if ui.add_sized(egui::vec2(btn_w, 30.0), egui::Button::new("Cancel").corner_radius(crate::PILL)).clicked() {
                             state.embedding_delete_confirm = None;
                         }
                         let del = egui::Button::new(RichText::new("Delete").color(Color32::WHITE).strong())
-                            .fill(Color32::from_rgb(180, 40, 40));
+                            .fill(Color32::from_rgb(180, 40, 40))
+                            .corner_radius(crate::PILL);
                         if ui.add_sized(egui::vec2(btn_w, 30.0), del).clicked() {
                             let dir = comfy_base().join("ComfyUI").join("models").join("embeddings");
                             let _ = std::fs::remove_file(dir.join(&file));
@@ -3716,8 +3748,11 @@ fn show_inner(ui: &mut egui::Ui, state: &mut GenerateState, fill_h: f32, current
                     });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let warming = warming_status(state, ui.ctx());
                     let color = if state.status_err {
                         RED
+                    } else if warming.is_some() {
+                        WARMING
                     } else if state.running {
                         ACCENT1()
                     } else {
@@ -3726,7 +3761,8 @@ fn show_inner(ui: &mut egui::Ui, state: &mut GenerateState, fill_h: f32, current
                     // The text keeps to the room the dropdown and the orb
                     // (30 + the 6 before it) leave it.
                     let orb_room = 36.0 + ui.spacing().item_spacing.x;
-                    crate::settings::header_status(ui, &state.status, color, orb_room);
+                    let status = warming.as_deref().unwrap_or(&state.status);
+                    crate::settings::header_status(ui, status, color, orb_room);
                     ui.add_space(6.0);
                     state.orb.set_state(if state.status_err {
                         crate::ai_orb::OrbState::Error
@@ -3735,7 +3771,7 @@ fn show_inner(ui: &mut egui::Ui, state: &mut GenerateState, fill_h: f32, current
                     } else {
                         crate::ai_orb::OrbState::Idle
                     });
-                    state.orb.show(ui, 30.0, None);
+                    state.orb.show(ui, 30.0, warming.is_some().then_some(WARMING));
                 });
             });
         });
@@ -3770,7 +3806,7 @@ fn show_inner(ui: &mut egui::Ui, state: &mut GenerateState, fill_h: f32, current
         ui.horizontal(|ui| {
             let setup = egui::Button::new(RichText::new("Setup Requirements").color(Color32::WHITE))
                 .fill(Color32::from_rgb(96, 99, 105))
-                .corner_radius(CornerRadius::same(12));
+                .corner_radius(crate::PILL);
             if ui.add_enabled_ui(!state.running, |ui| ui.add_sized(egui::vec2(150.0, 28.0), setup)).inner.clicked() {
                 start_setup(state, ui.ctx());
             }
@@ -4131,6 +4167,36 @@ fn show_inner(ui: &mut egui::Ui, state: &mut GenerateState, fill_h: f32, current
         state.below_h = below_h;
         ui.ctx().request_repaint();
     }
+}
+
+/// The status and the orb's colour while a run isn't drawing yet: orange.
+const WARMING: Color32 = Color32::from_rgb(240, 150, 40);
+
+/// A run is on its way to its first step — ComfyUI starting, the job being
+/// sent, the models loading — rather than generating.
+fn warming_up(state: &GenerateState) -> bool {
+    const BEFORE: [&str; 8] = [
+        "Starting",
+        "Warming up",
+        "Waiting for ComfyUI",
+        "Freeing the graphics card",
+        "Restarting ComfyUI",
+        "Uploading",
+        "Queuing",
+        "Sending to",
+    ];
+    state.running && !state.status_err && BEFORE.iter().any(|b| state.status.starts_with(b))
+}
+
+/// The status while a run is [`warming_up`], with how long it has been at
+/// it ("Starting ComfyUI… 12s"); the view is drawn again as the seconds go.
+fn warming_status(state: &GenerateState, ctx: &egui::Context) -> Option<String> {
+    if !warming_up(state) {
+        return None;
+    }
+    let since = state.run_since.elapsed();
+    ctx.request_repaint_after(std::time::Duration::from_millis(1000 - u64::from(since.subsec_millis())));
+    Some(format!("{} {}s", state.status, since.as_secs()))
 }
 
 /// Take in what the background runner has sent since the last frame.
@@ -5263,7 +5329,10 @@ fn start_generate(state: &mut GenerateState, ctx: &egui::Context, cur_image: Opt
     let (tx, rx) = mpsc::channel();
     state.rx = Some(rx);
     state.running = true;
-    state.status = "Generating…".into();
+    // (Not "Generating…" yet: ComfyUI may have to start, and the model to
+    // load, before a step is drawn — see `warming_up`.)
+    state.status = "Starting…".into();
+    state.run_since = std::time::Instant::now();
     state.status_err = false;
     state.nodes_status = None;
     state.run_thumb_key = image_view::models::run_key(state);
@@ -6470,7 +6539,9 @@ fn run_generate(job: GenJob, tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context, 
     // + VRAM offloading), so a full clip is 20-30 min. The user can Stop anytime.
     let is_video = job.model.family().is_video();
     let max_polls = if is_video { 7200 } else { 1200 };
-    status("Generating…");
+    // The job is queued, and nothing is drawn until its models are loaded:
+    // "Generating…" waits for the first step.
+    status("Warming up…");
     let mut images: Option<serde_json::Value> = None;
     // Consecutive polls that found nothing listening on the port.
     let mut refused = 0u32;

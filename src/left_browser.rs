@@ -86,8 +86,10 @@ pub fn show(
                 let search_frame = egui::Frame::default()
                     .fill(PANEL())
                     .stroke(egui::Stroke::new(1.0_f32, EDGE()))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(10, 3));
+                    // Half the bar's height (a 32-tall row, 3 of margin and the
+                    // outline on each side): fully round ends.
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(Margin::symmetric(12, 3));
 
                 let mut gear_resp = None;
                 search_frame.show(ui, |ui| {

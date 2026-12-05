@@ -479,6 +479,30 @@ impl Default for DownloaderState {
 }
 
 impl DownloaderState {
+    /// Concise summary of the Downloader tab for the Work Assistant's scene note.
+    pub fn assistant_summary(&self) -> String {
+        let src = self.source.name();
+        let q = self.tags.trim();
+        let mut out = if q.is_empty() {
+            format!("Downloader source: {src} (query box is empty).")
+        } else {
+            let safe = crate::research::neutralize(q);
+            let shown: String = safe.chars().take(160).collect();
+            format!("Downloader source: {src}, current query: \"{shown}\".")
+        };
+        if self.running {
+            out.push_str(&format!(" Downloading ({}/{}).", self.progress.0, self.progress.1));
+        }
+        out
+    }
+
+    /// Fill the Downloader's search/tags box for the Work Assistant (`DOWNLOAD_QUERY:`).
+    /// Does not auto-start downloading — lets the user review and click Download.
+    pub fn set_assistant_query(&mut self, query: &str) -> &'static str {
+        self.tags = query.trim().to_string();
+        self.source.name()
+    }
+
     /// Snapshot the persisted form values (all sources' credentials included).
     fn saved(&self) -> SavedConfig {
         SavedConfig {
@@ -913,7 +937,7 @@ fn form_sections(ui: &mut egui::Ui, state: &mut DownloaderState, enabled: bool) 
                             let can_check = !checking
                                 && !key.is_empty()
                                 && (source.user_field().is_none() || !user.is_empty());
-                            let btn = egui::Button::new(egui::RichText::new("Check account").size(11.0));
+                            let btn = egui::Button::new(egui::RichText::new("Check account").size(11.0)).corner_radius(crate::PILL);
                             if ui
                                 .add_enabled(can_check, btn)
                                 .on_hover_text(
@@ -1141,13 +1165,13 @@ fn source_selector(ui: &mut egui::Ui, state: &mut DownloaderState) {
             .tint(crate::theme::icon_tint(MUTED()))
             .paint_at(ui, arrow_rect);
     }
-    egui::Popup::menu(&resp).id(menu_id).frame(crate::zoom::menu_frame()).show(|ui| {
-        ui.set_min_width(160.0);
-        let radius = egui::CornerRadius::same(6);
-        ui.visuals_mut().widgets.inactive.corner_radius = radius;
-        ui.visuals_mut().widgets.hovered.corner_radius = radius;
+    // The list the app's dropdowns open: a white border and a tick on the
+    // chosen source.
+    egui::Popup::menu(&resp).id(menu_id).gap(6.0).frame(crate::settings::dropdown_frame()).show(|ui| {
+        ui.set_width(176.0);
+        ui.spacing_mut().item_spacing.y = 3.0;
         for s in Source::ALL {
-            if ui.selectable_label(state.source == s, s.name()).clicked() {
+            if crate::settings::dropdown_option(ui, s.name(), None, None, state.source == s).clicked() {
                 if state.source != s {
                     state.source = s;
                     // The capsule re-checks the new site; remember the choice.

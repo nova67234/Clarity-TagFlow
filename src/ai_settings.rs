@@ -16,7 +16,11 @@
 use eframe::egui;
 
 use crate::llm::LlmState;
-use crate::settings::{card, row, row_sep, section, switch, Settings};
+use crate::settings::{
+    button, danger_button, hairline, row, row_sep, row_with, section, side_tab, status_pill, switch,
+    switch_row, tab_header, toggle_row, Settings, TabDot, SCROLL_GUTTER, SIDEBAR_DIVIDER_X, SIDEBAR_GAP,
+    SIDEBAR_W,
+};
 use crate::slider::PillSlider;
 use crate::theme::*;
 
@@ -35,15 +39,15 @@ pub fn window(ctx: &egui::Context, llm: &mut LlmState, settings: &mut Settings) 
     if !llm.gen_settings_open {
         return;
     }
-    let mut want_close = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !llm.memory_map.open;
+    let mut want_close = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        && !llm.memory_map.open
+        && !egui::Popup::is_any_open(ctx)
+        && !ctx.egui_wants_keyboard_input();
     // Same fixed size rule as the main Settings window (kept on the screen
     // at large interface sizes).
     let (win_w, win_h) = crate::settings::settings_window_size(ctx.content_rect());
-    // Under Liquid Glass it takes the main Settings window's look.
-    let liquid = crate::theme::liquid_markers().is_some();
-    if liquid {
-        crate::settings::begin_main_look();
-    }
+    // Always match the main Settings window's fresh look across every theme.
+    crate::settings::begin_main_look();
     egui::Window::new("AI Settings")
         .id(egui::Id::new("ai_settings_window"))
         .title_bar(false)
@@ -66,56 +70,52 @@ pub fn window(ctx: &egui::Context, llm: &mut LlmState, settings: &mut Settings) 
 
                 // --- Sidebar: icon + title, underline, tabs ---
                 ui.vertical(|ui| {
-                    ui.set_width(136.0);
+                    ui.set_width(SIDEBAR_W);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.spacing_mut().item_spacing.x = 10.0;
                         ui.add(
                             egui::Image::new(egui::include_image!("../icons/ai-brain.svg"))
-                                .fit_to_exact_size(egui::vec2(20.0, 20.0))
-                                .tint(TEXT()),
+                                .fit_to_exact_size(egui::vec2(17.0, 17.0))
+                                .tint(crate::theme::icon_tint(MUTED())),
                         );
-                        ui.heading(egui::RichText::new("AI Settings").color(TEXT()).strong().size(17.0));
+                        ui.label(egui::RichText::new("AI Settings").color(TEXT()).font(crate::settings::bold(19.0)));
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     let w = ui.available_width() - 10.0;
                     let (line, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
-                    ui.painter().hline(line.x_range(), line.center().y, egui::Stroke::new(1.0_f32, EDGE()));
-                    ui.add_space(10.0);
+                    ui.painter().hline(line.x_range(), line.center().y, egui::Stroke::new(1.0_f32, hairline()));
+                    ui.add_space(12.0);
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    for (tab, label) in [
-                        (AiTab::Replies, "Replies"),
-                        (AiTab::Memory, "Memory"),
-                        (AiTab::Roleplay, "Role play"),
-                        (AiTab::Research, "Web research"),
-                    ] {
-                        if crate::settings::side_tab(ui, llm.ai_settings_tab == tab, label, false) {
+
+                    // A tab whose feature is switched on carries a dot.
+                    let dot = |on: bool| if on { TabDot::Active } else { TabDot::None };
+                    let tabs = [
+                        (AiTab::Replies, "Replies", TabDot::None),
+                        (AiTab::Memory, "Memory", dot(settings.ai_memory_enabled)),
+                        (AiTab::Roleplay, "Role play", dot(llm.roleplay.enabled)),
+                        (AiTab::Research, "Web research", dot(settings.ai_web_research)),
+                    ];
+                    for (tab, label, dot) in tabs {
+                        if side_tab(ui, llm.ai_settings_tab == tab, label, dot) {
                             llm.ai_settings_tab = tab;
                         }
                     }
                 });
-                ui.add_space(16.0);
+                ui.add_space(SIDEBAR_GAP);
 
-                // --- Content: close button, then the tab's body ---
+                // --- Content: pinned tab header, then scrollable tab body ---
                 ui.vertical(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::image(
-                                    egui::Image::new(egui::include_image!("../icons/close.svg"))
-                                        .fit_to_exact_size(egui::vec2(24.0, 24.0))
-                                        .tint(TEXT()),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Close")
-                            .clicked()
-                        {
-                            want_close = true;
-                        }
-                    });
-                    ui.add_space(2.0);
-                    const SCROLL_GUTTER: f32 = 12.0;
-                    let mut scroll_ui = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
+                    let (title, subtitle) = match llm.ai_settings_tab {
+                        AiTab::Replies => ("Replies", "Response creativity, sampling bounds, and maximum reply length."),
+                        AiTab::Memory => ("Memory", "Long-term memories across chats, kept album pictures, and AI self-notes."),
+                        AiTab::Roleplay => ("Role play", "Character identity, autonomous traits, goals, and separate story memory."),
+                        AiTab::Research => ("Web research", "Search provider, lookup depth, saved notes, and privacy safeguards."),
+                    };
+                    if tab_header(ui, title, subtitle) {
+                        want_close = true;
+                    }
+
+                    let mut scroll_ui = crate::settings::window_edge_scroll_ui(ui);
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(&mut scroll_ui, |ui| {
@@ -134,11 +134,13 @@ pub fn window(ctx: &egui::Context, llm: &mut LlmState, settings: &mut Settings) 
 
             // The sidebar/content divider, full height.
             let rect = row_resp.response.rect;
-            ui.painter().vline(rect.left() + 144.0, rect.y_range(), egui::Stroke::new(1.0_f32, EDGE()));
+            ui.painter().vline(
+                rect.left() + SIDEBAR_DIVIDER_X,
+                rect.y_range(),
+                egui::Stroke::new(1.0_f32, hairline()),
+            );
         });
-    if liquid {
-        crate::settings::end_main_look();
-    }
+    crate::settings::end_main_look();
     if want_close {
         llm.gen_settings_open = false;
     }
@@ -146,7 +148,7 @@ pub fn window(ctx: &egui::Context, llm: &mut LlmState, settings: &mut Settings) 
 
 /// A slider sized to sit in a settings row's control slot.
 fn row_slider(ui: &mut egui::Ui, slider: PillSlider<'_>) {
-    ui.spacing_mut().slider_width = 110.0;
+    ui.spacing_mut().slider_width = 128.0;
     ui.add(slider);
 }
 
@@ -156,11 +158,11 @@ fn replies_tab(ui: &mut egui::Ui, settings: &mut Settings) {
     let p = &mut settings.ai_gen;
     // Each knob's notch sits at its default.
     let d = crate::llm::GenParams::default();
-    section(ui, "Replies", |ui| {
+    section(ui, "Sampling", |ui| {
         row(
             ui,
             "Temperature",
-            Some("Randomness: 0 is focused and repeatable, 1 is Gemma's recommended default, 2 gets wild."),
+            Some("0 is focused and repeatable, 1 is Gemma's balanced default, 2 is highly creative."),
             |ui| {
                 row_slider(
                     ui,
@@ -175,14 +177,14 @@ fn replies_tab(ui: &mut egui::Ui, settings: &mut Settings) {
         row(
             ui,
             "Top-K",
-            Some("Pick each word from only the K most likely candidates. Lower is safer. Default 64."),
+            Some("Limit each word to the K most likely candidates. Lower is safer. Default 64."),
             |ui| row_slider(ui, PillSlider::new(&mut p.top_k, 1..=128).default_value(d.top_k as f64)),
         );
         row_sep(ui);
         row(
             ui,
             "Top-P",
-            Some("Or by probability: drop unlikely words past this share. Lower is safer. Default 0.95."),
+            Some("Keep only the most likely words up to this probability share. Default 0.95."),
             |ui| {
                 row_slider(
                     ui,
@@ -197,7 +199,7 @@ fn replies_tab(ui: &mut egui::Ui, settings: &mut Settings) {
         row(
             ui,
             "Max reply length",
-            Some("The longest answer the AI may write, in tokens (about ¾ of a word each). Default 3072."),
+            Some("Maximum tokens per answer (about ¾ of a word each). Default 3072."),
             |ui| {
                 row_slider(
                     ui,
@@ -209,14 +211,19 @@ fn replies_tab(ui: &mut egui::Ui, settings: &mut Settings) {
     // The thinking level lives in GenParams too, but it has its own control
     // (the chat's model picker) — resetting the sampling knobs leaves it alone.
     let defaults = crate::llm::GenParams { thinking: p.thinking, ..Default::default() };
-    ui.horizontal(|ui| {
-        if ui
-            .add_enabled(*p != defaults, egui::Button::new(egui::RichText::new("Reset to defaults").size(12.5)))
-            .clicked()
-        {
-            *p = defaults;
-        }
-        ui.label(egui::RichText::new("Thinking is set in the chat's model picker.").color(MUTED()).size(11.0));
+    section(ui, "Defaults", |ui| {
+        row(
+            ui,
+            "Reset sampling knobs",
+            Some("Restores Temperature, Top-K, Top-P, and Max length. Thinking level is set in the chat's model picker."),
+            |ui| {
+                if crate::scan::pill(ui, "Reset to defaults", crate::scan::Pill::Outline, None, *p != defaults)
+                    .clicked()
+                {
+                    *p = defaults;
+                }
+            },
+        );
     });
 }
 
@@ -224,40 +231,33 @@ fn replies_tab(ui: &mut egui::Ui, settings: &mut Settings) {
 fn memory_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) {
     if llm.memory.load_failed {
         section(ui, "Memories couldn't be read", |ui| {
-            ui.label(
-                egui::RichText::new(
-                    "They were probably saved on another computer or user account. They're left \
-                     untouched, and nothing new is saved until you start fresh. Starting fresh keeps \
-                     the old folder as ai_memory.bak.",
-                )
-                .color(TEXT())
-                .size(12.5),
+            row(
+                ui,
+                "Saved on another account or PC",
+                Some("Left untouched until you start fresh (keeps the old folder as ai_memory.bak)."),
+                |ui| {
+                    if button(ui, "Start fresh").clicked() {
+                        llm.memory.start_fresh();
+                        llm.reset_memory_queue();
+                    }
+                },
             );
-            ui.add_space(6.0);
-            if ui.button(egui::RichText::new("Start fresh").size(12.5)).clicked() {
-                llm.memory.start_fresh();
-                llm.reset_memory_queue();
-            }
         });
     }
 
     let (n, topics) = (llm.memory.count(), llm.memory.topics.len());
-    section(ui, "Memory", |ui| {
-        row(
+    section(ui, "Long-term memory", |ui| {
+        toggle_row(
             ui,
             "Remember across chats",
             // Only Windows really encrypts (DPAPI); src/secret.rs merely
             // obfuscates on other systems, so don't promise it there.
             Some(if cfg!(windows) {
-                "After each chat the AI writes down what matters, by itself, and remembers it in new \
-                 chats — only what's said while this is on. Stored encrypted on this computer."
+                "Automatically saves key facts after chats for future conversations. Stored encrypted locally."
             } else {
-                "After each chat the AI writes down what matters, by itself, and remembers it in new \
-                 chats — only what's said while this is on. Stored on this computer."
+                "Automatically saves key facts after chats for future conversations. Stored locally on this PC."
             }),
-            |ui| {
-                switch(ui, &mut settings.ai_memory_enabled);
-            },
+            &mut settings.ai_memory_enabled,
         );
         // What it's doing, while it's on (the switch takes effect next frame).
         if settings.ai_memory_enabled {
@@ -279,11 +279,7 @@ fn memory_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) {
             )
         };
         row(ui, "Memory map", Some(&stats), |ui| {
-            if ui
-                .button(egui::RichText::new("Open").size(12.5))
-                .on_hover_text("See every memory as a 3D brain")
-                .clicked()
-            {
+            if button(ui, "Open").on_hover_text("See every memory as a 3D brain").clicked() {
                 llm.memory_map.show(crate::memory::MemoryKind::Main);
                 llm.gen_settings_open = false;
             }
@@ -293,15 +289,15 @@ fn memory_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) {
     album_section(ui, llm);
 
     section(ui, "The AI's notes", |ui| {
-        ui.label(egui::RichText::new("Persona").color(TEXT()).size(13.0));
+        field_label(ui, "Persona");
         ui.label(
             egui::RichText::new(
-                "How the AI sees itself and its voice. It updates these notes after chats; you can edit them.",
+                "How the AI sees itself and its voice. Updates after chats; edits save when you leave the box.",
             )
             .color(MUTED())
-            .size(10.5),
+            .size(12.0),
         );
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         // Typed into a draft and saved when the box loses focus, so the
         // encrypted file isn't rewritten on every keystroke.
         let id = ui.id().with("persona_draft");
@@ -324,9 +320,9 @@ fn memory_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) {
             ui.data_mut(|d| d.insert_temp(id, draft));
         }
         row_sep(ui);
-        ui.label(egui::RichText::new("Last chat summary").color(TEXT()).size(13.0));
+        field_label(ui, "Last chat summary");
         let summary = if llm.memory.header.summary.trim().is_empty() {
-            "No summary yet. It's written after a chat ends.".to_string()
+            "No summary yet. Written automatically after a chat ends.".to_string()
         } else {
             llm.memory.header.summary.clone()
         };
@@ -336,27 +332,27 @@ fn memory_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) {
     // Forgetting: a red button that asks once before deleting everything.
     let confirm_id = ui.id().with("confirm_clear");
     let confirming = ui.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false);
-    card(ui, |ui| {
-        row(
+    section(ui, "Reset", |ui| {
+        row_with(
             ui,
             "Clear all memories",
-            Some("Deletes every memory, the kept pictures, the summary and the AI's notes from this computer."),
+            Some("Deletes every memory, kept picture, summary, and AI note from this computer."),
+            210.0,
             |ui| {
                 let enabled = !llm.memory.load_failed && (n > 0 || !llm.memory.is_empty());
                 if confirming {
-                    let yes = egui::Button::new(egui::RichText::new("Delete all").color(egui::Color32::WHITE).size(12.5))
-                        .fill(egui::Color32::from_rgb(180, 40, 40));
-                    if ui.add(yes).clicked() {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if danger_button(ui, "Delete all").clicked() {
                         llm.memory.clear_all();
                         crate::album::clear(crate::memory::MemoryKind::Main);
                         // Nor does anything waiting to be read come back.
                         llm.reset_memory_queue();
                         ui.data_mut(|d| d.remove::<bool>(confirm_id));
                     }
-                    if ui.button(egui::RichText::new("Cancel").size(12.5)).clicked() {
+                    if button(ui, "Cancel").clicked() {
                         ui.data_mut(|d| d.remove::<bool>(confirm_id));
                     }
-                } else if ui.add_enabled(enabled, egui::Button::new(egui::RichText::new("Clear…").size(12.5))).clicked() {
+                } else if crate::scan::pill(ui, "Clear…", crate::scan::Pill::Outline, None, enabled).clicked() {
                     ui.data_mut(|d| d.insert_temp(confirm_id, true));
                 }
             },
@@ -375,28 +371,27 @@ fn memory_status(ui: &mut egui::Ui, llm: &mut LlmState) {
         return;
     }
     let saving = llm.saving_memory_now();
-    ui.add_space(6.0);
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
-        let status = match activity {
-            A::Updating => "Saving to memory now…".to_string(),
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let (status, pill_col) = match activity {
+            A::Updating => ("Saving to memory…".to_string(), ACCENT1()),
             // Save now waits a little (after a failed try, or while another
             // PC uses this one's AI).
-            A::Waiting(_) if saving => "Saving to memory soon…".to_string(),
-            A::Waiting(1) => "1 chat isn't saved to memory yet.".to_string(),
-            A::Waiting(n) => format!("{n} chats aren't saved to memory yet."),
-            _ => "Everything is saved.".to_string(),
+            A::Waiting(_) if saving => ("Saving soon…".to_string(), ACCENT1()),
+            A::Waiting(1) => ("1 chat pending".to_string(), egui::Color32::from_rgb(214, 150, 40)),
+            A::Waiting(n) => (format!("{n} chats pending"), egui::Color32::from_rgb(214, 150, 40)),
+            _ => ("Up to date".to_string(), egui::Color32::from_rgb(46, 160, 67)),
         };
-        ui.label(egui::RichText::new(status).color(TEXT()).size(12.5));
+        status_pill(ui, &status, pill_col);
         if matches!(activity, A::Waiting(_)) && !saving {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let tip = if crate::link::remote_chat().is_some() {
                     "Save what's waiting now, on the PC your chats run on (while it has its model loaded)."
                 } else {
-                    "Save what's waiting now instead of after a quiet moment. The model loads first if it \
-                     isn't loaded."
+                    "Save what's waiting now instead of waiting for a quiet moment. Loads the model if needed."
                 };
-                let save = ui
-                    .add_enabled(llm.usable(), egui::Button::new(egui::RichText::new("Save now").size(12.5)))
+                let save = crate::scan::pill(ui, "Save now", crate::scan::Pill::Outline, None, llm.usable())
                     .on_hover_text(tip)
                     .on_disabled_hover_text("Set up the model first (Settings → AI Model).");
                 if save.clicked() {
@@ -436,26 +431,18 @@ fn memory_status(ui: &mut egui::Ui, llm: &mut LlmState) {
             }
             LastPass::Failed { at, why, retry } => {
                 let next = match retry {
-                    Retry::Soon => "It's tried again in a minute — nothing is lost.",
-                    Retry::NextRun => {
-                        "It's kept and tried again when the app next starts (or with Save now) — nothing \
-                         is lost."
-                    }
-                    Retry::GaveUp => {
-                        "It didn't work any time it was tried, so that part of a chat was left out — tell \
-                         the AI again if it mattered."
-                    }
+                    Retry::Soon => "Retries in a minute — nothing is lost.",
+                    Retry::NextRun => "Retries on next launch (or via Save now) — nothing is lost.",
+                    Retry::GaveUp => "Skipped after repeated failures — tell the AI again if it mattered.",
                 };
-                format!("The last save, at {}, didn't work ({why}). {next}", clock(*at))
+                format!("Last save at {} failed ({why}). {next}", clock(*at))
             }
         };
         crate::settings::hint(ui, &line);
     }
     crate::settings::hint(
         ui,
-        "A chat is saved once you leave it, or after 3 quiet minutes while the model is loaded — and \
-         until then, new chats already know what you said in it. Role play and Tag images are never \
-         saved; of Krea 2 prompts, only the pictures (they still use what's remembered).",
+        "Chats save when you leave them or after 3 quiet minutes. Role play and Tag images stay separate.",
     );
 }
 
@@ -510,8 +497,7 @@ fn album_section(ui: &mut egui::Ui, llm: &mut LlmState) {
         if kept.is_empty() {
             crate::settings::hint(
                 ui,
-                "Nothing kept yet. When you share pictures, in a chat or in Krea 2 prompts, the AI keeps \
-                 the few that matter to you — what they show and why — and gets to know what you love.",
+                "Nothing kept yet. Pictures that matter to you in chats or Krea 2 prompts appear here.",
             );
             return;
         }
@@ -572,16 +558,15 @@ fn album_section(ui: &mut egui::Ui, llm: &mut LlmState) {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(format!("Why I kept it: {why}")).color(TEXT()).italics().size(12.0));
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(format!("Kept {}", crate::memory::format_date(k.created)))
                     .color(MUTED())
-                    .size(11.0),
+                    .size(11.5),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button(egui::RichText::new("Delete").size(12.0))
+                if button(ui, "Delete")
                     .on_hover_text("Delete this picture and what the AI remembers about it")
                     .clicked()
                 {
@@ -604,10 +589,10 @@ fn album_section(ui: &mut egui::Ui, llm: &mut LlmState) {
     });
 }
 
-/// A small label above a text box (the Role play tab's character fields).
+/// A bold field label above a text box or editor (Memory notes & Role play character fields).
 fn field_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).color(TEXT()).size(13.0));
-    ui.add_space(2.0);
+    ui.label(egui::RichText::new(text).color(TEXT()).font(crate::settings::bold(13.0)));
+    ui.add_space(3.0);
 }
 
 /// Role play: the character (names, persona) and its memories, which live in
@@ -616,44 +601,38 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
 fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) {
     if llm.roleplay.load_failed {
         section(ui, "The character couldn't be read", |ui| {
-            ui.label(
-                egui::RichText::new(
-                    "It was probably saved on another computer or user account. It's left untouched, \
-                     and nothing is saved over it until you start a new one. Starting a new one keeps \
-                     the old file as ai_chat_roleplay.json.bak.",
-                )
-                .color(TEXT())
-                .size(12.5),
+            row(
+                ui,
+                "Saved on another account or PC",
+                Some("Left untouched until you start a new one (keeps the old file as ai_chat_roleplay.json.bak)."),
+                |ui| {
+                    if button(ui, "Start new").clicked() {
+                        llm.roleplay.start_new_diary();
+                    }
+                },
             );
-            ui.add_space(6.0);
-            if ui.button(egui::RichText::new("Start a new character").size(12.5)).clicked() {
-                llm.roleplay.start_new_diary();
-            }
         });
     }
     if llm.rp_memory.load_failed {
         section(ui, "Role play memories couldn't be read", |ui| {
-            ui.label(
-                egui::RichText::new(
-                    "They were probably saved on another computer or user account. They're left \
-                     untouched, and nothing new is saved until you start fresh. Starting fresh keeps \
-                     the old folder as ai_memory_roleplay.bak.",
-                )
-                .color(TEXT())
-                .size(12.5),
+            row(
+                ui,
+                "Saved on another account or PC",
+                Some("Left untouched until you start fresh (keeps the old folder as ai_memory_roleplay.bak)."),
+                |ui| {
+                    if button(ui, "Start fresh").clicked() {
+                        llm.rp_memory.start_fresh();
+                    }
+                },
             );
-            ui.add_space(6.0);
-            if ui.button(egui::RichText::new("Start fresh").size(12.5)).clicked() {
-                llm.rp_memory.start_fresh();
-            }
         });
     }
 
-    section(ui, "Role play", |ui| {
-        row(
+    section(ui, "Session", |ui| {
+        switch_row(
             ui,
             "Role playing",
-            Some("The AI plays a character with its own name, persona and memories. Switching starts a new chat."),
+            Some("AI stays in character with isolated story memories. Switching starts a fresh chat."),
             |ui| {
                 let mut on = llm.roleplay.enabled;
                 if switch(ui, &mut on).changed() {
@@ -664,13 +643,10 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
         row_sep(ui);
         let rp = &mut llm.roleplay;
         ui.add_enabled_ui(!rp.load_failed, |ui| {
-            row(
+            switch_row(
                 ui,
                 "Date and time",
-                Some(
-                    "The character is told today's date and time on this computer with each message. \
-                     Turn it off for a story set in another time or world.",
-                ),
+                Some("Share this computer's current date and time. Off for stories set in another era or world."),
                 |ui| {
                     if switch(ui, &mut rp.real_time).changed() {
                         rp.save();
@@ -678,14 +654,10 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
                 },
             );
             row_sep(ui);
-            row(
+            switch_row(
                 ui,
                 "Thoughts in character",
-                Some(
-                    "With a model that thinks before answering (Gemma 4 31B, Qwen3-VL 30B Thinking, DeepSeek R1), \
-                     its thoughts are the character's inner voice — first person, in character — \
-                     instead of notes about the chat.",
-                ),
+                Some("Reasoning models keep their hidden thoughts in first-person character voice."),
                 |ui| {
                     if switch(ui, &mut rp.thoughts_in_character).changed() {
                         rp.save();
@@ -704,9 +676,12 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
                 ui.vertical(|ui| {
                     ui.set_width(w);
                     field_label(ui, "AI's name");
-                    changed |=
-                        crate::settings::pill_field(ui, w, egui::TextEdit::singleline(&mut rp.ai_name).hint_text("e.g. Mira"))
-                            .lost_focus();
+                    changed |= crate::settings::pill_field(
+                        ui,
+                        w,
+                        egui::TextEdit::singleline(&mut rp.ai_name).hint_text("e.g. Mira"),
+                    )
+                    .lost_focus();
                 });
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
@@ -734,14 +709,10 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
             field_label(ui, "Traits");
             changed |= traits_editor(ui, rp);
             row_sep(ui);
-            row(
+            switch_row(
                 ui,
                 "Grows on its own",
-                Some(
-                    "As the story changes the character, it gains and drops traits and brings its \
-                     persona up to date itself — a part at a time. A note under the reply says when, \
-                     and a change to the persona can be undone here.",
-                ),
+                Some("Let the character gain/drop traits and update its persona as the story evolves."),
                 |ui| {
                     changed |= switch(ui, &mut rp.own_growth).changed();
                 },
@@ -757,7 +728,7 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
     let (n, topics) = (llm.rp_memory.count(), llm.rp_memory.topics.len());
     section(ui, "Memories", |ui| {
         let stats = if n == 0 {
-            "Nothing remembered yet — the AI writes memories as the story unfolds.".to_string()
+            "Nothing remembered yet — written automatically as the story unfolds.".to_string()
         } else {
             let updated = llm
                 .rp_memory
@@ -770,41 +741,37 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
                 if topics == 1 { "topic" } else { "topics" },
             )
         };
-        row(ui, "Memory map", Some(&stats), |ui| {
-            if ui
-                .button(egui::RichText::new("Open").size(12.5))
-                .on_hover_text("See the character's memories as a 3D brain")
-                .clicked()
-            {
-                llm.memory_map.show(crate::memory::MemoryKind::Roleplay);
+        row_with(ui, "Browse memories", Some(&stats), 196.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if button(ui, "3D Brain").on_hover_text("Explore the character's memories as a 3D brain with live list").clicked() {
+                llm.memory_map.show_in(crate::memory::MemoryKind::Roleplay, crate::memory_map::ViewMode::Brain);
+                llm.gen_settings_open = false;
+            }
+            if button(ui, "List").on_hover_text("Browse and search the character's memories as a clean list").clicked() {
+                llm.memory_map.show_in(crate::memory::MemoryKind::Roleplay, crate::memory_map::ViewMode::List);
                 llm.gen_settings_open = false;
             }
         });
-        row_sep(ui);
-        ui.label(
-            egui::RichText::new(
-                "Kept apart from the AI's main memory, so the story never comes up in normal chats. \
-                 Add, edit or forget memories in the map.",
-            )
-            .color(MUTED())
-            .size(10.5),
+        crate::settings::hint(
+            ui,
+            "Kept separate from main memory so role play never leaks into normal chats.",
         );
     });
 
     // Forgetting: asks once before deleting everything.
     let confirm_id = ui.id().with("confirm_clear_rp");
     let confirming = ui.data(|d| d.get_temp::<bool>(confirm_id)).unwrap_or(false);
-    card(ui, |ui| {
-        row(
+    section(ui, "Reset", |ui| {
+        row_with(
             ui,
             "Clear role play memories",
-            Some("Deletes every role play memory, the character's goals and the pictures the AI kept, from this computer."),
+            Some("Deletes role play memories, goals, and kept pictures (keeps character name, persona & traits)."),
+            210.0,
             |ui| {
                 let enabled = !llm.rp_memory.load_failed && (n > 0 || !llm.roleplay.goals.is_empty());
                 if confirming {
-                    let yes = egui::Button::new(egui::RichText::new("Delete all").color(egui::Color32::WHITE).size(12.5))
-                        .fill(egui::Color32::from_rgb(180, 40, 40));
-                    if ui.add(yes).clicked() {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if danger_button(ui, "Delete all").clicked() {
                         llm.rp_memory.clear_all();
                         crate::roleplay::clear_album();
                         if !llm.roleplay.goals.is_empty() {
@@ -813,10 +780,10 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
                         }
                         ui.data_mut(|d| d.remove::<bool>(confirm_id));
                     }
-                    if ui.button(egui::RichText::new("Cancel").size(12.5)).clicked() {
+                    if button(ui, "Cancel").clicked() {
                         ui.data_mut(|d| d.remove::<bool>(confirm_id));
                     }
-                } else if ui.add_enabled(enabled, egui::Button::new(egui::RichText::new("Clear…").size(12.5))).clicked() {
+                } else if crate::scan::pill(ui, "Clear…", crate::scan::Pill::Outline, None, enabled).clicked() {
                     ui.data_mut(|d| d.insert_temp(confirm_id, true));
                 }
             },
@@ -830,14 +797,17 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
 fn persona_undo(ui: &mut egui::Ui, rp: &mut crate::roleplay::RoleplayState) -> bool {
     let Some(before) = rp.persona_history.last() else { return false };
     let mut undone = false;
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     ui.horizontal(|ui| {
         let when = crate::memory::format_date(before.replaced);
         let was = if before.text.trim().is_empty() { "(empty)" } else { before.text.trim() };
-        ui.label(egui::RichText::new(format!("{} changed this on {when}.", rp.ai_display())).color(MUTED()).size(11.5));
+        ui.label(
+            egui::RichText::new(format!("{} changed this on {when}.", rp.ai_display()))
+                .color(MUTED())
+                .size(12.0),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            undone = ui
-                .button(egui::RichText::new("Undo").size(12.5))
+            undone = button(ui, "Undo")
                 .on_hover_text(format!("Back to how it read before:\n\n{was}"))
                 .clicked();
         });
@@ -1052,14 +1022,10 @@ fn goals_section(ui: &mut egui::Ui, rp: &mut crate::roleplay::RoleplayState) {
     section(ui, "Goals", |ui| {
         let mut changed = false;
         ui.add_enabled_ui(!rp.load_failed, |ui| {
-            row(
+            switch_row(
                 ui,
                 "Own goals",
-                Some(
-                    "The character sets goals of its own as the story unfolds — up to three at a \
-                     time — works toward them, and marks each one achieved or failed. A note under \
-                     the reply says when.",
-                ),
+                Some("Character tracks up to three goals of its own and marks them achieved or failed."),
                 |ui| {
                     changed |= switch(ui, &mut rp.own_goals).changed();
                 },
@@ -1070,7 +1036,7 @@ fn goals_section(ui: &mut egui::Ui, rp: &mut crate::roleplay::RoleplayState) {
                     ui.label(
                         egui::RichText::new("No goals yet — the character sets them as the story gives it reasons.")
                             .color(MUTED())
-                            .size(11.5),
+                            .size(12.0),
                     );
                 }
                 return;
@@ -1096,12 +1062,8 @@ fn goals_section(ui: &mut egui::Ui, rp: &mut crate::roleplay::RoleplayState) {
                 changed = true;
             }
             if rp.goals.iter().any(|g| g.status != GoalStatus::Active) {
-                ui.add_space(2.0);
-                if ui
-                    .button(egui::RichText::new("Clear finished").size(12.5))
-                    .on_hover_text("Forget the achieved and failed goals")
-                    .clicked()
-                {
+                ui.add_space(6.0);
+                if button(ui, "Clear finished").on_hover_text("Forget the achieved and failed goals").clicked() {
                     rp.goals.retain(|g| g.status == GoalStatus::Active);
                     changed = true;
                 }
@@ -1145,11 +1107,11 @@ fn goal_row(ui: &mut egui::Ui, g: &crate::roleplay::Goal) -> bool {
             ui.set_width(w);
             let ink = if g.status == GoalStatus::Failed { MUTED() } else { TEXT() };
             ui.add(egui::Label::new(egui::RichText::new(&g.text).color(ink).size(12.5)).wrap());
-            ui.add(egui::Label::new(egui::RichText::new(meta).color(MUTED()).size(11.0)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(meta).color(MUTED()).size(11.5)).wrap());
         });
         forget = crate::settings::clear_button(ui, "Forget this goal").clicked();
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
     forget
 }
 
@@ -1168,7 +1130,7 @@ fn draft_field(
     let mut draft: String = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| shown.to_string());
     let resp = crate::settings::pill_field(
         ui,
-        172.0,
+        176.0,
         egui::TextEdit::singleline(&mut draft).hint_text(hint).password(password).char_limit(512),
     );
     if resp.lost_focus() {
@@ -1188,12 +1150,12 @@ fn research_tab(ui: &mut egui::Ui, llm: &mut LlmState) {
     let before = llm.research.clone();
     let r = &mut llm.research;
 
-    section(ui, "Search with", |ui| {
+    section(ui, "Search provider", |ui| {
         let about = match r.provider {
-            Provider::Wikipedia => "Wikipedia's own search, articles read in full. Free, nothing to set up.",
-            Provider::Tavily => "A web search made for AI. A free key covers 1,000 searches a month.",
-            Provider::Brave => "Brave's independent web search. Needs a key from Brave's API site.",
-            Provider::Searxng => "Your own SearXNG server: a private metasearch of many engines.",
+            Provider::Wikipedia => "Wikipedia's own search, reading full articles. Free, no setup required.",
+            Provider::Tavily => "Web search designed for AI. Free tier covers 1,000 searches/month.",
+            Provider::Brave => "Brave's independent web search. Requires an API key from Brave.",
+            Provider::Searxng => "Self-hosted SearXNG metasearch server.",
         };
         row(ui, "Service", Some(about), |ui| {
             crate::settings::pill_dropdown(
@@ -1213,7 +1175,7 @@ fn research_tab(ui: &mut egui::Ui, llm: &mut LlmState) {
         match r.provider {
             Provider::Wikipedia => {
                 let lang = r.wiki_lang.clone();
-                row(ui, "Language", Some("Which Wikipedia to search: en, de, fr, es, ja…"), |ui| {
+                row(ui, "Language", Some("Wikipedia edition to search (en, de, fr, es, ja…)."), |ui| {
                     draft_field(ui, "wiki_lang", &lang, "en", false, |v| {
                         r.wiki_lang = if v.is_empty() { "en".to_string() } else { v.to_ascii_lowercase() };
                     });
@@ -1241,11 +1203,12 @@ fn research_tab(ui: &mut egui::Ui, llm: &mut LlmState) {
                         }
                     });
                 });
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    crate::arrow_link(ui, &format!("Get a {name} key"), url, Some(11.0));
+                    crate::arrow_link(ui, &format!("Get a {name} key"), url, Some(12.0));
                     if has {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(egui::RichText::new("Remove key").size(11.5)).clicked() {
+                            if button(ui, "Remove key").clicked() {
                                 match provider {
                                     Provider::Tavily => r.set_tavily_key(""),
                                     _ => r.set_brave_key(""),
@@ -1260,7 +1223,7 @@ fn research_tab(ui: &mut egui::Ui, llm: &mut LlmState) {
                 row(
                     ui,
                     "Server address",
-                    Some("Its JSON results must be on (search: formats: json in its settings.yml)."),
+                    Some("Requires JSON output enabled (search: formats: json in settings.yml)."),
                     |ui| {
                         draft_field(ui, "searxng_url", &addr, "http://localhost:8888", false, |v| {
                             r.searxng_url = v.to_string();
@@ -1277,16 +1240,20 @@ fn research_tab(ui: &mut egui::Ui, llm: &mut LlmState) {
             _ => r.missing(),
         };
         if let Some(why) = why {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(format!("Not ready: {why}.")).color(egui::Color32::from_rgb(210, 70, 70)).size(11.5));
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!("Not ready: {why}."))
+                    .color(egui::Color32::from_rgb(210, 70, 70))
+                    .size(12.0),
+            );
         }
         row_sep(ui);
         row(
             ui,
             "Depth",
             Some(match r.depth {
-                Depth::Quick => "One round of searches, a few pages read. Quickest.",
-                Depth::Thorough => "Up to three rounds: after each, the AI looks again for what's still missing.",
+                Depth::Quick => "One round of searches and a few pages read — fastest.",
+                Depth::Thorough => "Up to three follow-up rounds to fill in missing details.",
             }),
             |ui| {
                 crate::settings::pill_dropdown(
@@ -1304,39 +1271,52 @@ fn research_tab(ui: &mut egui::Ui, llm: &mut LlmState) {
 
     section(ui, "Notes", |ui| {
         let folder = r.notes_folder();
-        row(ui, "Notes folder", Some(&folder.display().to_string()), |ui| {
-            if ui.button(egui::RichText::new("Change…").size(12.5)).clicked()
+        row_with(ui, "Notes folder", Some(&folder.display().to_string()), 196.0, |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if button(ui, "Change…").clicked()
                 && let Some(dir) = rfd::FileDialog::new().set_directory(&folder).pick_folder()
             {
                 r.notes_dir = dir.to_string_lossy().into_owned();
             }
-            ui.add_space(6.0);
-            if ui.button(egui::RichText::new("Open").size(12.5)).on_hover_text("Open the folder").clicked() {
+            if button(ui, "Open").on_hover_text("Open the notes folder").clicked() {
                 let _ = std::fs::create_dir_all(&folder);
                 crate::scan::open_in_default(&folder);
             }
         });
         crate::settings::hint(
             ui,
-            "Every lookup is saved here as a Markdown file: the question, the searches, the answer, \
-             and the exact text the AI was given from each page. Open one from under its reply.",
+            "Every lookup saves as a Markdown file (question, searches, answer, and excerpts) accessible under its reply.",
         );
-        if !r.notes_dir.trim().is_empty() && ui.button(egui::RichText::new("Use the default folder").size(11.5)).clicked() {
-            r.notes_dir.clear();
+        if !r.notes_dir.trim().is_empty() {
+            ui.add_space(8.0);
+            if button(ui, "Use default folder").clicked() {
+                r.notes_dir.clear();
+            }
         }
     });
 
-    section(ui, "Privacy and safety", |ui| {
-        for line in [
-            "Only the searches the AI writes go to the service you picked; the pages it reads are \
-             downloaded straight from this computer. Nothing else is sent.",
-            "Web pages are treated as untrusted. Nothing they say can reach this computer or your home \
-             network, text they hide from readers is dropped, and a reply written from them can't save \
-             memories, keep pictures or change tags — it links only to the pages it read.",
-            "Off in Tag images. Notes are plain files: edit or delete them whenever you like.",
-        ] {
-            ui.label(egui::RichText::new(line).color(TEXT()).size(12.0));
-            ui.add_space(4.0);
+    section(ui, "Privacy & safety", |ui| {
+        let points = [
+            (
+                "Queries only",
+                "Only search queries go to your chosen provider; pages are fetched directly from this PC.",
+            ),
+            (
+                "Page isolation",
+                "Web content is untrusted — hidden text is stripped, local networks are blocked, and web replies cannot alter memories, albums, or tags.",
+            ),
+            (
+                "Plain local notes",
+                "Disabled during Tag images. Saved Markdown notes live on your disk to edit or delete freely.",
+            ),
+        ];
+        for (i, (head, body)) in points.into_iter().enumerate() {
+            ui.label(egui::RichText::new(head).color(TEXT()).font(crate::settings::bold(12.5)));
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new(body).color(MUTED()).size(12.0));
+            if i + 1 < 3 {
+                row_sep(ui);
+            }
         }
     });
 

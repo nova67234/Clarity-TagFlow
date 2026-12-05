@@ -566,7 +566,7 @@ pub fn show_browser(ctx: &egui::Context, state: &mut FtpState, settings: &crate:
                             ui.add_space(8.0);
                             ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(210, 70, 70)).size(12.0));
                             ui.add_space(4.0);
-                            if ui.button("Retry").clicked() {
+                            if ui.add(egui::Button::new("Retry").corner_radius(crate::PILL)).clicked() {
                                 state.error = None;
                             }
                         } else if state.entries.is_none() {
@@ -834,8 +834,7 @@ fn human_size(bytes: usize) -> String {
 /// `fill` Some → filled with white text (click flash); None → plain TEXT label.
 fn footer_button(label: &str, fill: Option<egui::Color32>) -> egui::Button<'static> {
     let text = if fill.is_some() { egui::Color32::WHITE } else { TEXT() };
-    let mut btn = egui::Button::new(egui::RichText::new(label).color(text).size(14.0))
-        .corner_radius(egui::CornerRadius::same(10));
+    let mut btn = egui::Button::new(egui::RichText::new(label).color(text).size(14.0)).corner_radius(crate::PILL);
     if let Some(c) = fill {
         btn = btn.fill(c);
     }

@@ -64,28 +64,40 @@ pub fn panel(ui: &mut egui::Ui, filter: &mut MediaFilter) {
     });
 
     ui.add_space(8.0);
-    // Main-settings-style switch rows (label left, toggle right, inset
-    // hairlines between). Multi-select: each kind toggles independently. "All"
-    // reflects the empty selection — switching it on clears the rest; it can't
-    // be switched off directly (deselect the kinds instead).
-    crate::settings::card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("All").color(TEXT()).size(13.0));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut on = filter.is_all();
-                if crate::settings::switch(ui, &mut on).changed() && on {
-                    *filter = MediaFilter::default();
-                }
-            });
-        });
-        for (label, on) in filter.toggles() {
-            crate::settings::row_sep(ui);
+    // One round pill per option, as the search bar is (label left, toggle
+    // right). Multi-select: each kind toggles independently. "All" reflects
+    // the empty selection — switching it on clears the rest; it can't be
+    // switched off directly (deselect the kinds instead).
+    ui.spacing_mut().item_spacing.y = 6.0;
+    let mut all = filter.is_all();
+    if pill_row(ui, "All", &mut all).changed() && all {
+        *filter = MediaFilter::default();
+    }
+    for (label, on) in filter.toggles() {
+        pill_row(ui, label, on);
+    }
+}
+
+/// One option of the popup: a fully round pill in the search bar's colours
+/// (PANEL fill, faint EDGE outline) holding the label and its switch.
+fn pill_row(ui: &mut egui::Ui, label: &str, on: &mut bool) -> egui::Response {
+    egui::Frame::new()
+        .fill(crate::theme::PANEL())
+        .stroke(egui::Stroke::new(1.0_f32, crate::theme::EDGE()))
+        // Half the pill's height (a 22-tall switch, 6 of margin and the
+        // outline on each side): fully round ends.
+        .corner_radius(egui::CornerRadius::same(18))
+        .inner_margin(egui::Margin::symmetric(14, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(label).color(TEXT()).size(13.0));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    crate::settings::switch(ui, on);
-                });
-            });
-        }
-    });
+                    crate::settings::switch(ui, on)
+                })
+                .inner
+            })
+            .inner
+        })
+        .inner
 }

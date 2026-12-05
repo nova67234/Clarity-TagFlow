@@ -97,14 +97,23 @@ confirmation, not a hover effect — hovering still shows the normal theme glow.
 - **Utility buttons** (e.g. "Get Models"): **110 × 30**, radius **12**.
 - **Icon-only buttons**: icon ~16–20px inside a borderless button.
 
-### Buttons in the Settings window (and its tabs in other files)
-The Settings window has Find Issues' look (sunk pill fields, pill dropdowns,
-glass cards under Liquid Glass), so a plain `ui.button(..)` there looks out of
-place: small and boxy, and solid blue in Light (pink in Aurora). Use the helpers
-in `src/settings.rs` instead:
+### Buttons & rows in Settings / AI Settings (and their tabs in other files)
+Both Settings and AI Settings share the Find Issues look (`680 × up to 600`,
+pinned `tab_header`, left-aligned icon sidebar tabs, sunk pill fields, pill
+dropdowns, and glass cards under Liquid Glass), so a plain `ui.button(..)` looks
+out of place: small and boxy, and solid blue in Light (pink in Aurora). Use the
+helpers in `src/settings.rs` instead:
 - `button(ui, "Forget")`: the outline pill (32 tall), for most actions.
 - `accent_button(ui, "Connect")`: the accent pill (34 tall), for the one thing
   a card is there for. With a greyed-out state: `crate::scan::pill(..)`.
+- `danger_button(ui, "Delete all")`: red pill (32 tall), for confirmed
+  destructive actions.
+- `status_pill(ui, "Installed", color)`: compact rounded status badge.
+- `toggle_row(ui, label, sub, &mut on)` / `switch_row(..)`: switch rows that
+  reserve only `60px` on the right so descriptions stay wide and scannable
+  (use `row(..)` for dropdowns/sliders/fields, or `row_with(..)` for custom widths).
+- `tab_header(ui, title, subtitle)`: pinned tab title, concise subtitle, and
+  close button above the scrollable tab body.
 - `icon_button(ui, icon, tip)`: a round outline button with an icon.
   `clear_button(ui, tip)`: a small × to remove a picked file.
 - `segmented(ui, ..)`: a few short choices (Link's Off / Host / Receiver).

@@ -2,8 +2,8 @@
 //! number — and a periwinkle track: an active fill with a soft glow, a dot per
 //! stop on sliders with ten stops or fewer, a notch at the default value (a
 //! drag close to it lands on it, Shift drags past it, a double-click goes back
-//! to it), and a round white thumb that grows a halo while it's hovered,
-//! dragged or focused.
+//! to it), and a glass thumb: a small white disc with a grey dot in its
+//! middle, which swells into a clear glass droplet while it's pressed.
 //!
 //! A drop-in for `egui::Slider`:
 //! `ui.add(PillSlider::new(&mut value, 0.0..=2.0).step_by(0.05).default_value(1.0))`.
@@ -38,6 +38,9 @@ const GAP: f32 = 12.0;
 /// its minimum height so the label centres on it.
 pub const HEIGHT: f32 = 26.0;
 const RAIL_H: f32 = 6.0;
+/// How far the rail runs past the thumb's travel at each end (inside
+/// THUMB_PAD): room for the end stops' dots within its rounded ends.
+const RAIL_CAP: f32 = 4.0;
 /// Room at each end of the rail so the thumb never overhangs the hit area.
 pub(crate) const THUMB_PAD: f32 = 8.0;
 /// The narrowest the track gets in a row without room for all of it.
@@ -425,7 +428,8 @@ impl Widget for PillSlider<'_> {
         // --- Paint. ---
         let hot = response.hovered() || response.dragged() || response.has_focus();
         let hot_t = ui.ctx().animate_bool(id.with("hot"), hot);
-        let drag_t = ui.ctx().animate_bool(id.with("drag"), response.dragged());
+        let pressed = response.dragged() || response.is_pointer_button_down_on();
+        let press_t = ui.ctx().animate_bool_with_time(id.with("press"), pressed, 0.14);
         let painter = ui.painter();
 
         if let Some(pill) = &pill_response {
@@ -442,9 +446,11 @@ impl Widget for PillSlider<'_> {
 
         let thumb_x = x_of(value);
         let thumb = Pos2::new(thumb_x, center_y);
+        // The rail runs a little past the first and last stops, so their
+        // dots sit inside its rounded ends and not half off its tips.
         let rail = Rect::from_min_max(
-            Pos2::new(left, center_y - RAIL_H / 2.0),
-            Pos2::new(left + usable_w, center_y + RAIL_H / 2.0),
+            Pos2::new(left - RAIL_CAP, center_y - RAIL_H / 2.0),
+            Pos2::new(left + usable_w + RAIL_CAP, center_y + RAIL_H / 2.0),
         );
 
         // The recessed rail.
@@ -488,25 +494,12 @@ impl Widget for PillSlider<'_> {
             }
         }
 
-        // The thumb: a halo while hot, a drop shadow, the white disc, a
-        // periwinkle rim and a centre dot.
-        if hot_t > 0.01 {
-            painter.circle_filled(
-                thumb,
-                8.0 + hot_t * 4.5 + drag_t * 1.5,
-                Color32::from_rgba_unmultiplied(91, 141, 239, (hot_t * 68.0) as u8),
-            );
+        // The thumb: a halo while hovered, then the glass.
+        let halo = hot_t * (1.0 - press_t);
+        if halo > 0.01 {
+            painter.circle_filled(thumb, 8.0 + hot_t * 4.5, Color32::from_rgba_unmultiplied(91, 141, 239, (halo * 68.0) as u8));
         }
-        // At most THUMB_PAD across from its centre, so it never overhangs.
-        let thumb_r = 7.0 + hot_t * 0.75 + drag_t * 0.25;
-        painter.circle_filled(thumb + Vec2::new(0.0, 2.0), thumb_r, colors.shadow);
-        painter.circle_filled(thumb, thumb_r, Color32::from_rgb(246, 249, 255));
-        painter.circle_stroke(
-            thumb,
-            thumb_r - 0.8,
-            Stroke::new(1.6_f32, lerp_color(PERIWINKLE, Color32::from_rgb(140, 188, 255), hot_t)),
-        );
-        painter.circle_filled(thumb, 2.2, Color32::from_rgba_unmultiplied(72, 122, 230, (140.0 + hot_t * 95.0) as u8));
+        paint_thumb(painter, thumb, hot_t, press_t, colors.shadow);
 
         if let Some(pill) = pill_response {
             response |= pill;
@@ -535,6 +528,60 @@ impl Widget for PillSlider<'_> {
         });
         response
     }
+}
+
+/// Half the thumb's size: a disc at rest (within THUMB_PAD of its centre, so
+/// it never overhangs), a wider, taller droplet as `press` rises.
+fn thumb_half(hot: f32, press: f32) -> Vec2 {
+    let rest = 7.0 + hot * 0.75;
+    Vec2::new(rest + press * 9.0, rest + press * 5.0)
+}
+
+/// How white the thumb is: nearly solid at rest, clear glass while pressed.
+fn thumb_frost(press: f32) -> f32 {
+    0.96 - 0.80 * press.clamp(0.0, 1.0)
+}
+
+/// The glass thumb at `center`: a white disc with a grey dot in the middle,
+/// swelling into a clear droplet the rail shows through as `press` rises
+/// (real refracting glass under Liquid Glass, painted glass elsewhere).
+fn paint_thumb(painter: &egui::Painter, center: Pos2, hot: f32, press: f32, shadow: Color32) {
+    let half = thumb_half(hot, press);
+    let rect = Rect::from_center_size(center, half * 2.0);
+    let r = half.y;
+    let frost = thumb_frost(press);
+    if crate::liquid_glass::active() {
+        let style = crate::liquid_glass::Style {
+            blur: 1.0 - 0.65 * press,
+            bezel: 4.0 + 4.0 * press,
+            refract: 1.8 + 7.0 * press,
+            tint: [1.0, 1.0, 1.0, frost],
+            vibrancy: 0.15 + 0.30 * press,
+            spec: 0.65 + 0.90 * press,
+            shadow: [0.0, 1.5 + 1.8 * press, 4.5 + 4.5 * press, if is_light() { 0.24 } else { 0.38 } + 0.12 * press],
+        };
+        painter.add(egui::Shape::Callback(crate::liquid_glass::callback(
+            rect,
+            egui::CornerRadius::from(r),
+            style,
+            painter.opacity(),
+        )));
+    } else {
+        painter.add(
+            egui::epaint::RectShape::filled(rect.translate(Vec2::new(0.0, 1.5 + 1.5 * press)), r, shadow)
+                .with_blur_width(4.0 + 4.0 * press),
+        );
+        painter.rect_filled(rect, r, Color32::from_rgba_unmultiplied(255, 255, 255, (frost * 255.0) as u8));
+    }
+    // The rim: a quiet outline at rest, a bright glass edge while pressed.
+    let rim = lerp_color(
+        if is_light() { Color32::from_black_alpha(46) } else { Color32::from_white_alpha(70) },
+        Color32::from_white_alpha(215),
+        press,
+    );
+    painter.rect_stroke(rect, r, Stroke::new(1.0 + 0.3 * press, rim), StrokeKind::Inside);
+    // The grey dot in the middle.
+    painter.circle_filled(center, 2.2 + 1.0 * press, Color32::from_rgb(132, 136, 146));
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {

@@ -93,7 +93,7 @@ pub fn modal(ctx: &egui::Context, id: &str) -> Option<bool> {
                     let total_w = btn_w * 2.0 + gap;
                     ui.add_space((ui.available_width() - total_w) / 2.0);
                     ui.spacing_mut().item_spacing.x = gap;
-                    let r = egui::CornerRadius::same(8);
+                    let r = crate::PILL;
                     ui.visuals_mut().widgets.inactive.corner_radius = r;
                     ui.visuals_mut().widgets.hovered.corner_radius = r;
                     ui.visuals_mut().widgets.active.corner_radius = r;

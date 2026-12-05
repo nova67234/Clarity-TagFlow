@@ -202,6 +202,18 @@ impl GemmaModel {
         }
     }
 
+    pub fn size_label(self) -> &'static str {
+        match self {
+            GemmaModel::E4B => "~6 GB",
+            GemmaModel::G27B => "~16 GB",
+            GemmaModel::D31B => "~19.5 GB",
+            GemmaModel::Qwen8B => "~6 GB",
+            GemmaModel::Qwen30B => "~18.6 GB",
+            GemmaModel::DeepSeek32B => "~19.9 GB",
+            GemmaModel::DeepSeek8B => "~5 GB",
+        }
+    }
+
     pub fn installed(self) -> bool {
         crate::tagger::resolve(self.folder(), self.model_file()).is_some()
             && self.mmproj_file().is_none_or(|f| crate::tagger::resolve(self.folder(), f).is_some())
@@ -766,6 +778,81 @@ pub(crate) fn worker_loaded() -> bool {
     SHARED.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// A question asked once, outside the chats (Text to Image's Enhance): the
+/// reply to it, as it's written. It runs on the resident worker like a chat
+/// question, with a stop flag of its own — dropping this stops it, the
+/// chat's Stop button doesn't.
+pub(crate) struct OneShot {
+    rx: Receiver<Msg>,
+    flags: RemoteFlags,
+    raw: String,
+    status: String,
+}
+
+impl OneShot {
+    /// Take in what the model has said since. `Some` once it's over: the
+    /// answer, or why there isn't one.
+    pub(crate) fn poll(&mut self) -> Option<Result<String, String>> {
+        loop {
+            match self.rx.try_recv() {
+                Ok(Msg::Status(status)) => self.status = status,
+                Ok(Msg::Token(piece)) => self.raw.push_str(&piece),
+                Ok(Msg::Done(Ok(()))) => return Some(Ok(self.text())),
+                Ok(Msg::Done(Err(why))) => return Some(Err(why)),
+                Ok(Msg::ImageDetail { .. } | Msg::Research(_)) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Some(Err("The chat model stopped — try again.".to_string()));
+                }
+            }
+        }
+    }
+
+    /// The answer so far (less any thought).
+    pub(crate) fn text(&self) -> String {
+        split_channels(&self.raw).1.trim().to_string()
+    }
+
+    /// It has begun to answer.
+    pub(crate) fn wrote(&self) -> bool {
+        !self.raw.is_empty()
+    }
+
+    /// What it's doing before that ("Loading model…").
+    pub(crate) fn status(&self) -> &str {
+        &self.status
+    }
+}
+
+impl Drop for OneShot {
+    fn drop(&mut self) {
+        self.flags.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Ask this PC's chat model (Settings → AI Model) `text` once, after the
+/// pinned `brief` and the model's `ack` of it.
+pub(crate) fn ask_once(
+    ctx: &egui::Context,
+    brief: String,
+    ack: &str,
+    text: String,
+    params: GenParams,
+) -> Result<OneShot, String> {
+    let Some((model, detail)) = crate::link::host_llm() else {
+        return Err("The chat model isn't ready yet — try again in a moment.".to_string());
+    };
+    if !model.installed() {
+        return Err(format!("{} isn't downloaded yet — get it in Settings → AI Model.", model.label()));
+    }
+    let msg = |user: bool, text: String| CmdMsg { user, text, image: None };
+    let msgs = vec![msg(true, brief), msg(false, ack.to_string()), msg(true, text)];
+    let (reply, rx) = std::sync::mpsc::channel();
+    let flags = RemoteFlags::default();
+    submit(ctx, model, detail, Cmd::Ask { msgs, params, pinned: 2, detailed: false, reply, remote: Some(flags.clone()) })?;
+    Ok(OneShot { rx, flags, raw: String::new(), status: "Starting…".to_string() })
+}
+
 /// The chat model a Link host serves with (its own AI Model setting), when
 /// it's set up here.
 pub(crate) fn host_model_label() -> Option<String> {
@@ -1233,6 +1320,8 @@ pub struct LlmState {
     pub installed: bool,
     /// In-flight setup download, polled each frame.
     pub download: Option<crate::ai_models::DownloadHandle>,
+    /// Which catalog model `download` is fetching (may differ from the active `model`).
+    pub download_model: Option<GemmaModel>,
     pub download_err: Option<String>,
 
     // --- AI Chat view (src/ai_chat.rs) ---
@@ -1525,6 +1614,7 @@ impl Default for LlmState {
         Self {
             installed: installed(),
             download: None,
+            download_model: None,
             download_err: None,
             chats: vec![Chat::new(0)],
             active_chat: 0,
@@ -1596,15 +1686,25 @@ impl Default for LlmState {
 }
 
 impl LlmState {
-    /// The "Set up everything" button: download both GGUFs on a background
-    /// thread via the shared model downloader.
+    /// The "Set up everything" button: download the selected model's GGUFs on
+    /// a background thread via the shared model downloader.
+    #[allow(dead_code)]
     pub fn start_setup(&mut self) {
+        self.start_download(self.model);
+    }
+
+    /// Download a specific catalog model on a background thread via the shared
+    /// model downloader without disturbing the currently active model.
+    pub fn start_download(&mut self, model: GemmaModel) {
         if self.download.is_some() {
             return;
         }
         self.download_err = None;
-        self.download = crate::ai_models::start_model_download(self.model.folder());
-        if self.download.is_none() {
+        self.download = crate::ai_models::start_model_download(model.folder());
+        if self.download.is_some() {
+            self.download_model = Some(model);
+        } else {
+            self.download_model = None;
             self.download_err = Some("Model missing from the catalog".to_string());
         }
     }
@@ -1757,6 +1857,7 @@ impl LlmState {
                         Some(dl.error().unwrap_or_else(|| "Download failed".to_string()));
                 }
                 self.download = None;
+                self.download_model = None;
             }
 
         // The loaded model's Image detail, reported when it loaded (perhaps
@@ -2634,8 +2735,10 @@ impl LlmState {
     /// reply that only asked goes). The rest wait in `assistant.actions`.
     fn end_assistant_reply(&mut self, complete: bool) {
         self.assistant.looking = false;
-        let Some(chat) = self.gen_chat.and_then(|id| self.chats.iter_mut().find(|c| c.id == id)) else { return };
+        let Some(chat_id) = self.gen_chat else { return };
+        let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
         let Some(asked) = chat.msgs.iter().rposition(|m| m.role == ChatRole::User) else { return };
+        let reply_index = chat.msgs.len().saturating_sub(1);
         let Some(reply) = chat.msgs.last_mut().filter(|m| m.role == ChatRole::Model) else { return };
         #[cfg(not(target_os = "macos"))]
         crate::generate::diag_post(
@@ -2650,8 +2753,7 @@ impl LlmState {
         // "Recreate this image"): the brief's "LOOK first", taken to the
         // letter. Asked again, once, told that it sees the image — rather
         // than leave an empty reply ("No answer.").
-        let only_look =
-            d.look && reply.text.trim().is_empty() && d.open.is_none() && d.generate.is_none() && d.verdict.is_none();
+        let only_look = d.look && reply.text.trim().is_empty() && !d.has_actions();
         if only_look && chat.msgs[asked].image.is_some() && !self.assistant.told_it_sees {
             chat.msgs.truncate(asked + 1);
             self.assistant.told_it_sees = true;
@@ -2677,9 +2779,35 @@ impl LlmState {
         }
         // Its opinion is of the image it was last shown here.
         let shown = chat.msgs.iter().rev().filter(|m| m.role == ChatRole::User).find_map(|m| m.image.clone());
+        let selected = self.assistant.scene.selected.clone();
         let Some(reply) = chat.msgs.last_mut() else { return };
+
+        if !d.tag_edits.is_empty() {
+            match selected.clone() {
+                Some(image) => {
+                    self.tag_requests.push(crate::ai_tagging::TagRequest::Apply {
+                        chat_id,
+                        index: reply_index,
+                        image,
+                        edits: d.tag_edits,
+                    });
+                }
+                None => {
+                    reply.tag_change = Some(crate::ai_tagging::TagChange::failed(
+                        PathBuf::new(),
+                        "no image is selected",
+                    ));
+                }
+            }
+        }
+        if d.auto_tag {
+            self.assistant.actions.push(crate::assistant::Action::AutoTag);
+        }
         if let Some(place) = d.open {
             self.assistant.actions.push(crate::assistant::Action::Open(place));
+        }
+        if let Some(model_key) = d.open_model {
+            self.assistant.actions.push(crate::assistant::Action::OpenModel(model_key));
         }
         if let Some(prompt) = d.generate {
             let scene = &self.assistant.scene;
@@ -2697,6 +2825,26 @@ impl LlmState {
             } else {
                 self.assistant.actions.push(crate::assistant::Action::Generate(prompt));
             }
+        }
+        if let Some(prompt) = d.generate_video {
+            self.assistant.actions.push(crate::assistant::Action::GenerateVideo(prompt));
+        }
+        if let Some(query) = d.search {
+            self.assistant.actions.push(crate::assistant::Action::Search(query));
+        }
+        if d.step != 0 {
+            self.assistant.actions.push(crate::assistant::Action::Step(d.step));
+        }
+        if let Some(on) = d.favorite {
+            if let Some(image) = selected {
+                self.assistant.actions.push(crate::assistant::Action::Favorite { image, on });
+            } else {
+                let sep = if reply.text.trim().is_empty() { "" } else { "\n\n" };
+                reply.text = format!("{}{sep}I couldn't do that: no image is selected.", reply.text.trim_end());
+            }
+        }
+        if let Some(query) = d.download_query {
+            self.assistant.actions.push(crate::assistant::Action::DownloadQuery(query));
         }
         if let Some((like, why)) = d.verdict
             && let Some(image) = shown

@@ -131,9 +131,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GenerateState) {
 /// The status line and its colour. Before generation is set up on this PC
 /// (`needs_setup`) the app's "Ready" would send a first prompt nowhere: the
 /// line says what is needed instead (the setup button has it).
-fn shown_status(state: &GenerateState, needs_setup: bool) -> (String, Color32) {
+fn shown_status(state: &GenerateState, needs_setup: bool, warming: Option<String>) -> (String, Color32) {
     if state.status_err {
         (state.status.clone(), RED)
+    } else if let Some(warming) = warming {
+        // ComfyUI starting or the model loading: orange, with the seconds.
+        (warming, WARMING)
     } else if state.running {
         (state.status.clone(), ACCENT1())
     } else if needs_setup && state.remote_host.is_none() && state.status == "Ready" {
@@ -164,7 +167,9 @@ fn needs_token(state: &GenerateState) -> bool {
 /// ([`needs_setup`], [`needs_token`]).
 fn header(ui: &mut egui::Ui, state: &mut GenerateState) {
     let needs_setup = needs_setup(state);
-    let (status, color) = shown_status(state, needs_setup);
+    let warming = warming_status(state, ui.ctx());
+    let orb_color = warming.is_some().then_some(WARMING);
+    let (status, color) = shown_status(state, needs_setup, warming);
     state.orb.set_state(if state.status_err {
         crate::ai_orb::OrbState::Error
     } else if state.running {
@@ -172,7 +177,7 @@ fn header(ui: &mut egui::Ui, state: &mut GenerateState) {
     } else {
         crate::ai_orb::OrbState::Idle
     });
-    let gear = view_header(ui, &mut state.orb, "Text to Image", &status, color, "Setup", state.show_setup);
+    let gear = view_header(ui, &mut state.orb, orb_color, "Text to Image", &status, color, "Setup", state.show_setup);
     if (needs_setup || needs_token(state)) && ui.is_rect_visible(gear.rect) {
         // On the button's shoulder, ringed in the panel's colour so it reads
         // as a dot on the button rather than a bite out of it.
@@ -492,8 +497,9 @@ fn picker(
 /// The prompt box, `height` tall: the prompt (long text scrolls inside)
 /// over its row of buttons — the "+" menu in the bottom-left corner, send
 /// (stop, while a job runs) in the bottom-right one, and between them the
-/// LoRAs | Embeddings pill; what an import says sits over the row. A file
-/// dropped on the box is imported.
+/// LoRAs | Embeddings pill (LoRAs | Enhance for Krea 2, which has no
+/// embeddings); what an import says sits over the row. A file dropped on the
+/// box is imported.
 fn prompt_box(ui: &mut egui::Ui, state: &mut GenerateState, height: f32) {
     const RADIUS: f32 = 22.0;
     let drag_over = dragging_over_prompt(ui, state);
@@ -699,7 +705,7 @@ fn segment(ui: &mut egui::Ui, state: &GenerateState, rect: egui::Rect, setting: 
     }
     // The image's value starts with its shape.
     let icon = (setting == Setting::Image).then(|| shapes()[aspect_idx(state.width, state.height)].0.clone());
-    let (icon_w, icon_gap) = if icon.is_some() { (13.0, 5.0) } else { (0.0, 0.0) };
+    let (icon_w, icon_gap) = if icon.is_some() { (18.0, 6.0) } else { (0.0, 0.0) };
     let room = (rect.width() - 12.0 - icon_w - icon_gap).max(0.0);
     let name_ink = if open { MUTED() } else { faint() };
     let (name, text, name_h, text_h) = ui.fonts_mut(|f| {
@@ -954,6 +960,7 @@ fn console(ui: &mut egui::Ui, state: &GenerateState) {
         });
 }
 
+mod enhance;
 pub(super) mod extras;
 pub(super) mod models;
 
