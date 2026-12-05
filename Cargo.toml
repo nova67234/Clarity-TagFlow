@@ -1,6 +1,6 @@
 [package]
 name = "Clarity_TagFlow"
-version = "6.2.17-alpha"
+version = "6.2.18-beta"
 edition = "2024"
 license = "MIT"
 
