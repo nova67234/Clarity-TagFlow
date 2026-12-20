@@ -171,6 +171,8 @@ mod tag_manager;
 mod tag_manager_settings;
 mod tagger;
 mod top_bar;
+// AI Training (Settings → AI Training): Krea 2 LoRA trainer + Link VRAM router.
+mod train;
 mod update;
 mod video; // embedded VLC playback (real backend only under --features vlc)
 mod zoom; // zoom + pan for the centre image viewer
@@ -400,6 +402,8 @@ struct ViewerApp {
     llm: llm::LlmState,
     /// Link (Settings → Link): hosting this PC's models, or using another's.
     link: link::LinkState,
+    /// AI Training (Settings → AI Training): Krea 2 LoRA trainer + live previews.
+    train: train::TrainState,
 
     // Panel States
     right_state: right_details::RightPanelState,
@@ -517,6 +521,7 @@ impl Default for ViewerApp {
             ftp: ftp::FtpState::default(),
             llm: llm::LlmState::default(),
             link: link::LinkState::new(egui::Context::default()),
+            train: train::TrainState::new(),
             right_state: right_details::RightPanelState::default(),
             settings: settings::Settings::default(),
             scan: scan::ScanState::default(),
@@ -2837,7 +2842,18 @@ impl eframe::App for ViewerApp {
         self.llm.set_model(self.settings.ai_gemma_model);
         self.llm.set_memory_enabled(self.settings.ai_memory_enabled);
         self.llm.set_ai_chat_on(self.settings.ai_chat);
-        settings::show(ui.ctx(), &mut self.settings, &mut self.update, &mut self.ftp, &mut self.llm, &mut self.link);
+        self.train.tick(ui.ctx());
+        settings::show(
+            ui.ctx(),
+            &mut self.settings,
+            &mut self.update,
+            &mut self.ftp,
+            &mut self.llm,
+            &mut self.link,
+            &mut self.train,
+            self.current_folder.as_deref(),
+        );
+        train::preview_window(ui.ctx(), &mut self.train);
         // Files another PC offers over Link.
         link::offer_prompt(ui.ctx(), &mut self.link);
 

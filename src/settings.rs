@@ -21,6 +21,7 @@ pub enum SettingsTab {
     General,
     Appearance,
     AiModel,
+    AiTraining,
     Link,
     Ftp,
     Updates,
@@ -228,6 +229,9 @@ pub struct Settings {
     /// Link (Settings → Link): host this PC's models for another PC, or use
     /// another PC's (src/link.rs).
     pub link: crate::link::LinkSettings,
+    /// AI Training (Settings → AI Training): Krea 2 LoRA trainer settings and
+    /// Link VRAM auto-routing preference (src/train.rs).
+    pub train: crate::train::TrainSettings,
 }
 
 /// The interface size steps offered in Settings > Appearance.
@@ -368,6 +372,7 @@ impl Default for Settings {
             ui_scale: 1.0,
             ui_scale_auto: true,
             link: crate::link::LinkSettings::default(),
+            train: crate::train::TrainSettings::default(),
         }
     }
 }
@@ -376,7 +381,9 @@ impl Default for Settings {
 /// title-bar close button dismisses it (so does clicking the gear again).
 /// `ftp` carries the FTP/FTPS tab's live state (password + connection test);
 /// `llm` the AI Model tab's (setup download + inference worker); `link` the
-/// Link tab's (the running host or receiver).
+/// Link tab's (the running host or receiver); `train` the AI Training tab's
+/// (Krea 2 LoRA trainer, Link VRAM router, and live preview state).
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ctx: &egui::Context,
     settings: &mut Settings,
@@ -384,14 +391,18 @@ pub fn show(
     ftp: &mut crate::ftp::FtpState,
     llm: &mut crate::llm::LlmState,
     link: &mut crate::link::LinkState,
+    train: &mut crate::train::TrainState,
+    current_folder: Option<&std::path::Path>,
 ) {
     if !settings.open {
         return;
     }
 
+    // (Escape closes AI Training's comparison window first, when that is up.)
     let mut want_close = ctx.input(|i| i.key_pressed(egui::Key::Escape))
         && !egui::Popup::is_any_open(ctx)
-        && !ctx.egui_wants_keyboard_input();
+        && !ctx.egui_wants_keyboard_input()
+        && !train.comparing();
     // One fixed window size for every tab (clamped only to the screen so it
     // still fits small displays) — the size never follows a tab's content.
     let (win_w, win_h) = settings_window_size(ctx.content_rect());
@@ -473,6 +484,13 @@ pub fn show(
                     tab_button(
                         ui,
                         settings,
+                        SettingsTab::AiTraining,
+                        "AI Training",
+                        train.tab_dot(),
+                    );
+                    tab_button(
+                        ui,
+                        settings,
                         SettingsTab::Link,
                         "Link",
                         TabDot::None,
@@ -500,6 +518,7 @@ pub fn show(
                         SettingsTab::General => ("General", "Workspace behaviour, thumbnails, video playback, and file safety."),
                         SettingsTab::Appearance => ("Appearance", "Layout mode, interface scale, colour themes, and chat readability."),
                         SettingsTab::AiModel => ("AI Model", "Local chat & vision models, work assistant, and neural voice."),
+                        SettingsTab::AiTraining => ("AI Training", "Train Krea 2 LoRAs with live quality previews and Link auto-VRAM."),
                         SettingsTab::Link => ("Link", "Share models, GPU power, and files across PCs on your local network."),
                         SettingsTab::Ftp => ("FTP / FTPS", "Browse and tag image libraries hosted on a remote FTP server."),
                         SettingsTab::Updates => ("Updates", "Check for Clarity TagFlow releases and update ComfyUI in place."),
@@ -526,6 +545,7 @@ pub fn show(
                                 SettingsTab::General => general_tab(ui, settings),
                                 SettingsTab::Appearance => appearance_tab(ui, settings),
                                 SettingsTab::AiModel => ai_model_tab(ui, settings, llm),
+                                SettingsTab::AiTraining => crate::train::settings_tab(ui, settings, train, current_folder),
                                 SettingsTab::Link => crate::link::settings_tab(ui, settings, link),
                                 SettingsTab::Ftp => ftp_tab(ui, settings, ftp),
                                 SettingsTab::Updates => crate::update::updates_tab(ui, update, settings),

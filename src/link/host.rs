@@ -88,6 +88,9 @@ pub(crate) struct HostShared {
 impl HostShared {
     pub fn info(&self) -> HostInfo {
         let c = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Only a host that offers its GPU for training says what GPU that is.
+        let (gpu_name, vram_gb, vram_free_gb) =
+            if c.services.training { self.backend.gpu_info() } else { (None, 0.0, 0.0) };
         HostInfo {
             name: c.name,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -95,6 +98,10 @@ impl HostShared {
             chat_model: if c.services.chat { self.backend.chat_model() } else { None },
             chat_thinks: c.services.chat && self.backend.chat_thinks(),
             background: c.background,
+            gpu_name,
+            vram_gb,
+            vram_free_gb,
+            training_ready: c.services.training && self.backend.training_ready(),
         }
     }
 
@@ -479,6 +486,8 @@ struct HostHandler {
 const CHAT_FILE_MAX: u64 = 1024 * 1024 * 1024;
 /// Largest start image of an image-to-video job.
 const GEN_FILE_MAX: u64 = 256 * 1024 * 1024;
+/// Largest dataset archive uploaded for a remote AI training job (2 GiB).
+const TRAIN_FILE_MAX: u64 = 2 * 1024 * 1024 * 1024;
 
 impl Handler for HostHandler {
     fn admit(&self, peer: &Peer, service: &str, body: &Value, blobs: &[BlobMeta]) -> Result<PathBuf, String> {
@@ -491,7 +500,7 @@ impl Handler for HostHandler {
             return Err(format!("{name} isn't taking requests right now — try again in a moment"));
         }
         let temp = self.shared.backend.temp_dir();
-        if !matches!(service, "llm.ask" | "gen.run" | "files.send") && !blobs.is_empty() {
+        if !matches!(service, "llm.ask" | "gen.run" | "files.send" | "train.run") && !blobs.is_empty() {
             return Err("Unexpected files".into());
         }
         match service {
@@ -520,6 +529,22 @@ impl Handler for HostHandler {
                 }
                 if blobs.len() > 1 || blobs.iter().any(|b| b.size > GEN_FILE_MAX) {
                     return Err("That start image is too large to send".into());
+                }
+                Ok(temp)
+            }
+            "train.run" => {
+                if !services.training {
+                    return Err(off("AI training"));
+                }
+                // Before a long upload, not after it.
+                if crate::train::krea2::training_in_progress() {
+                    return Err("This host is already training a LoRA. Try again when it finishes.".into());
+                }
+                if blobs.len() > 1 {
+                    return Err("A training job sends one dataset archive, not several files".into());
+                }
+                if blobs.iter().any(|b| b.size > TRAIN_FILE_MAX) {
+                    return Err("That training dataset archive is too large to send (2 GB max)".into());
                 }
                 Ok(temp)
             }
@@ -554,6 +579,7 @@ impl Handler for HostHandler {
         let label = match call.service.as_str() {
             "llm.ask" => Some("AI chat"),
             "gen.run" => Some(if backend.gen_is_video(&call.body) == Some(true) { "Generating a video" } else { "Generating an image" }),
+            "train.run" => Some("Training Krea 2 LoRA"),
             "files.send" => Some("Sending files"),
             _ => None,
         };
@@ -566,6 +592,7 @@ impl Handler for HostHandler {
             "gen.run" => backend.gen_run(&call),
             "gen.thumbs" => backend.gen_thumbs(&call),
             "gen.lora_info" => backend.gen_lora_info(&call),
+            "train.run" => backend.train_run(&call),
             "files.offer" => {
                 let (background, unasked) = {
                     let c = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());

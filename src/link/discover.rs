@@ -25,6 +25,12 @@ pub(crate) struct Found {
     /// Filled in by the receiver: the address the answer came from.
     #[serde(default)]
     pub ip: String,
+    /// Whether this host shares AI training. That much, and no more: a reply
+    /// goes to anyone on the network who asks, so what GPU the PC has, how
+    /// much VRAM, and whether the trainer is installed are only told to a
+    /// paired device, over the encrypted session (`HostInfo`).
+    #[serde(default)]
+    pub share_training: bool,
 }
 
 impl Found {
@@ -54,8 +60,11 @@ pub(crate) fn respond(shared: Arc<HostShared>) {
         if &buf[..n] != PROBE || !addr::is_local(from.ip()) {
             continue;
         }
-        let name = shared.config.lock().unwrap_or_else(|e| e.into_inner()).name.clone();
-        let reply = Found { name, fp: fp.clone(), port, ip: String::new() };
+        let (name, share_training) = {
+            let c = shared.config.lock().unwrap_or_else(|e| e.into_inner());
+            (c.name.clone(), c.services.training)
+        };
+        let reply = Found { name, fp: fp.clone(), port, ip: String::new(), share_training };
         if let Ok(bytes) = serde_json::to_vec(&reply) {
             let _ = sock.send_to(&bytes, from);
         }

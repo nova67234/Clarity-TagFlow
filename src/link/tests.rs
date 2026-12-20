@@ -134,7 +134,7 @@ fn side(name: &str) -> Side {
 }
 
 fn all_shared() -> Services {
-    Services { chat: true, images: true, video: true, files: true }
+    Services { chat: true, images: true, video: true, files: true, training: true }
 }
 
 fn start_host(h: &Side, port: u16, services: Services, accept_files_unasked: bool) -> Host {
@@ -359,7 +359,7 @@ fn calls_stream_events_and_files_both_ways() {
 fn what_the_host_doesnt_share_is_refused() {
     let (h, r) = (side("share_h"), side("share_r"));
     let port = free_port();
-    let host = start_host(&h, port, Services { chat: false, images: true, video: false, files: false }, false);
+    let host = start_host(&h, port, Services { chat: false, images: true, video: false, files: false, training: false }, false);
     let c = pair(&host, &r, port);
     let peer = c.shared.peer().unwrap();
     let dir = r.dir.join("incoming");
@@ -594,4 +594,66 @@ fn background_host_serves_and_hands_over() {
     assert!(status.success());
     assert!(!link.join("background.json").exists());
     let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn training_host_probe_and_most_vram_selection() {
+    let (h, r) = (side("train_h"), side("train_r"));
+    let port = free_port();
+    let host = start_host(&h, port, all_shared(), false);
+    let c = pair(&host, &r, port);
+    let host_key = crypto::to_hex(&h.id.public);
+    let addr = format!("127.0.0.1:{port}");
+
+    // Encrypted probe reads live HostInfo without disrupting the active Receiver.
+    let (info, resolved) = super::client::probe_known_host(&r.id, "Receiver", &addr, &host_key).unwrap();
+    assert!(info.services.training);
+    assert!(resolved.ends_with(&format!(":{port}")));
+
+    // When multiple paired hosts are available, pick_best_training_host chooses the most VRAM.
+    let mut nodes = vec![
+        super::TrainingHost {
+            key: "k1".into(),
+            name: "Mid-16GB".into(),
+            addr: "192.168.1.10:47821".into(),
+            gpu_name: Some("RTX 4080".into()),
+            vram_gb: 16.0,
+            vram_free_gb: 14.0,
+            shares_training: true,
+            training_ready: true,
+            paired: true,
+            active_receiver: true,
+        },
+        super::TrainingHost {
+            key: "k2".into(),
+            name: "Beast-48GB".into(),
+            addr: "192.168.1.11:47821".into(),
+            gpu_name: Some("RTX A6000".into()),
+            vram_gb: 48.0,
+            vram_free_gb: 45.0,
+            shares_training: true,
+            training_ready: true,
+            paired: true,
+            active_receiver: false,
+        },
+        super::TrainingHost {
+            key: "k3".into(),
+            name: "Unpaired-96GB".into(),
+            addr: "192.168.1.12:47821".into(),
+            gpu_name: Some("RTX PRO 6000".into()),
+            vram_gb: 96.0,
+            vram_free_gb: 92.0,
+            shares_training: true,
+            training_ready: true,
+            paired: false,
+            active_receiver: false,
+        },
+    ];
+    super::sort_training_hosts(&mut nodes);
+    let best = super::pick_best_training_host(&nodes).unwrap();
+    assert_eq!(best.name, "Beast-48GB");
+    assert_eq!(nodes[0].name, "Beast-48GB");
+
+    c.stop();
+    host.stop();
 }

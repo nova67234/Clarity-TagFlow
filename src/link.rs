@@ -64,6 +64,7 @@ pub struct LinkSettings {
     pub share_images: bool,
     pub share_video: bool,
     pub share_files: bool,
+    pub share_training: bool,
     /// Save files from paired devices without asking.
     pub accept_files_unasked: bool,
     /// Keep hosting (in the background) when the app is closed.
@@ -77,6 +78,8 @@ pub struct LinkSettings {
     pub use_chat: bool,
     /// Run image / video generation on the host.
     pub use_gen: bool,
+    /// Offload AI LoRA training to the host (or highest-VRAM paired PC on Link).
+    pub use_training: bool,
     /// Where files from the other PC are saved ("" = the default folder).
     pub received_folder: String,
 }
@@ -90,12 +93,14 @@ impl Default for LinkSettings {
             share_images: true,
             share_video: true,
             share_files: true,
+            share_training: true,
             accept_files_unasked: false,
             background: false,
             autostart: false,
             host_addr: String::new(),
             use_chat: true,
             use_gen: true,
+            use_training: true,
             received_folder: String::new(),
         }
     }
@@ -163,6 +168,7 @@ fn host_config(s: &LinkSettings, background: bool) -> host::HostConfig {
             images: s.share_images && GEN_AVAILABLE,
             video: s.share_video && GEN_AVAILABLE,
             files: s.share_files,
+            training: s.share_training && GEN_AVAILABLE,
         },
         accept_files_unasked: s.accept_files_unasked,
         background,
@@ -185,6 +191,14 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn chat_thinks(&self) -> bool {
         false
     }
+    /// This host's strongest trainable GPU: `(name, total_vram_gb, free_vram_gb)`.
+    fn gpu_info(&self) -> (Option<String>, f32, f32) {
+        (None, 0.0, 0.0)
+    }
+    /// Whether this host has the Krea 2 trainer and base weights installed.
+    fn training_ready(&self) -> bool {
+        false
+    }
     /// Whether a `gen.run` request is for video (`None`: not a generator).
     fn gen_is_video(&self, body: &Value) -> Option<bool>;
     fn llm_ask(&self, call: &Incoming) -> Result<Value, String>;
@@ -192,6 +206,10 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn gen_run(&self, call: &Incoming) -> Result<Value, String>;
     fn gen_thumbs(&self, call: &Incoming) -> Result<Value, String>;
     fn gen_lora_info(&self, call: &Incoming) -> Result<Value, String>;
+    fn train_run(&self, call: &Incoming) -> Result<Value, String> {
+        let _ = call;
+        Err("AI training isn't available on this host".into())
+    }
 }
 
 /// The real thing: this app's chat model and generators.
@@ -284,6 +302,27 @@ impl Backend for AppBackend {
             Err("Generation isn't available on macOS".into())
         }
     }
+
+    fn gpu_info(&self) -> (Option<String>, f32, f32) {
+        let g = crate::train::gpu::cached_local_gpu();
+        (g.name, g.vram_total_gb, g.vram_free_gb)
+    }
+
+    fn training_ready(&self) -> bool {
+        crate::train::krea2::inspect_install().ready()
+    }
+
+    fn train_run(&self, call: &Incoming) -> Result<Value, String> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            crate::train::serve_remote(call, &self.ctx)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = call;
+            Err("AI training isn't available on macOS".into())
+        }
+    }
 }
 
 /// The chat model and image detail a host serves with: its own AI Model
@@ -308,9 +347,206 @@ struct ReceiverView {
     info: HostInfo,
     use_chat: bool,
     use_gen: bool,
+    use_training: bool,
 }
 
 static RECEIVER: Mutex<Option<ReceiverView>> = Mutex::new(None);
+
+/// A Link PC discovered or probed as a candidate for AI training, carrying its
+/// live GPU & VRAM so the app can automatically pick whichever PC has the most VRAM.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TrainingHost {
+    /// Hex identity key (empty for unpaired LAN hosts found only via UDP).
+    pub key: String,
+    pub name: String,
+    pub addr: String,
+    pub gpu_name: Option<String>,
+    pub vram_gb: f32,
+    pub vram_free_gb: f32,
+    pub shares_training: bool,
+    pub training_ready: bool,
+    /// True when already paired with this PC (ready to dispatch training to).
+    pub paired: bool,
+    /// True when this is the currently active Link Receiver host.
+    pub active_receiver: bool,
+}
+
+impl TrainingHost {
+    pub fn eligible(&self) -> bool {
+        self.paired && self.shares_training && self.vram_gb >= crate::train::gpu::MIN_KREA2_VRAM_GB
+    }
+
+    pub fn gpu_label(&self) -> String {
+        match self.gpu_name.as_deref().map(crate::train::gpu::short_gpu_name) {
+            Some(g) if self.vram_gb > 0.1 => format!("{g} · {:.0} GB VRAM", self.vram_gb),
+            Some(g) => g.to_string(),
+            None if self.vram_gb > 0.1 => format!("{:.0} GB VRAM", self.vram_gb),
+            None => "Unknown GPU".into(),
+        }
+    }
+}
+
+/// Probe ALL paired Link hosts (plus the active receiver and UDP LAN discovery)
+/// in parallel, returning every reachable PC sorted by **total VRAM descending**
+/// (then free VRAM, then training readiness).
+pub(crate) fn probe_training_hosts(port: u16) -> Vec<TrainingHost> {
+    let mut out: Vec<TrainingHost> = Vec::new();
+    let mut seen_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_fps: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Currently connected Link host (instant, zero extra handshake).
+    if let Some(v) = RECEIVER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && !v.peer.is_closed()
+    {
+        let key_hex = crypto::to_hex(&v.peer.key);
+        seen_keys.insert(key_hex.clone());
+        seen_fps.insert(crypto::fingerprint(&v.peer.key));
+        out.push(TrainingHost {
+            key: key_hex,
+            name: v.info.name.clone(),
+            addr: v.peer.addr.to_string(),
+            gpu_name: v.info.gpu_name.clone(),
+            vram_gb: v.info.vram_gb,
+            vram_free_gb: v.info.vram_free_gb,
+            shares_training: v.info.services.training && v.use_training,
+            training_ready: v.info.training_ready,
+            paired: true,
+            active_receiver: true,
+        });
+    }
+
+    // 2. UDP LAN discovery (finds hosts whose IP changed + any unpaired high-VRAM PCs).
+    let lan_found = discover::find(port, Duration::from_millis(1200));
+
+    // 3. Probe all other remembered paired hosts from `trust.json` in parallel.
+    let dir = link_dir();
+    let trust_store = trust::Trust::load(&dir);
+    let own_id = crypto::Identity::load_or_create(&dir).ok();
+    let own_fp = own_id.as_ref().map(|i| crypto::fingerprint(&i.public));
+
+    if let Some(id) = own_id {
+        let my_name = addr::device_name();
+        let mut handles = Vec::new();
+        for h in trust_store.hosts {
+            if seen_keys.contains(&h.key) {
+                continue;
+            }
+            let fp = crypto::from_hex(&h.key).map(|k| crypto::fingerprint(&k));
+            if let Some(ref f) = fp {
+                seen_fps.insert(f.clone());
+            }
+            // Prefer fresh LAN IP from discovery if that host answered on UDP.
+            let target = fp
+                .as_deref()
+                .and_then(|f| lan_found.iter().find(|d| d.fp == f).map(discover::Found::addr))
+                .unwrap_or_else(|| h.addr.clone());
+            let id_c = id.clone();
+            let my_name_c = my_name.clone();
+            handles.push(std::thread::spawn(move || {
+                let probed = client::probe_known_host(&id_c, &my_name_c, &target, &h.key)
+                    .or_else(|_| {
+                        if target != h.addr {
+                            client::probe_known_host(&id_c, &my_name_c, &h.addr, &h.key)
+                        } else {
+                            Err("unreachable".into())
+                        }
+                    });
+                (h, probed)
+            }));
+        }
+        for th in handles {
+            if let Ok((h, Ok((info, resolved_addr)))) = th.join() {
+                seen_keys.insert(h.key.clone());
+                out.push(TrainingHost {
+                    key: h.key,
+                    name: host::clean_name(&info.name),
+                    addr: resolved_addr,
+                    gpu_name: info.gpu_name,
+                    vram_gb: info.vram_gb,
+                    vram_free_gb: info.vram_free_gb,
+                    shares_training: info.services.training,
+                    training_ready: info.training_ready,
+                    paired: true,
+                    active_receiver: false,
+                });
+            }
+        }
+    }
+
+    // 4. Add any *unpaired* LAN hosts advertising training (excluding this PC itself)
+    // so the UI can show "Found <PC> (<VRAM> GB) — pair in Link to use it".
+    for f in lan_found {
+        if own_fp.as_deref() == Some(f.fp.as_str()) || seen_fps.contains(&f.fp) {
+            continue;
+        }
+        if f.share_training {
+            // What GPU it has is only told to a paired device.
+            out.push(TrainingHost {
+                key: String::new(),
+                name: f.name.clone(),
+                addr: f.addr(),
+                gpu_name: None,
+                vram_gb: 0.0,
+                vram_free_gb: 0.0,
+                shares_training: true,
+                training_ready: false,
+                paired: false,
+                active_receiver: false,
+            });
+        }
+    }
+
+    sort_training_hosts(&mut out);
+    out
+}
+
+/// Sort candidate training hosts with eligible paired hosts first, ordered by
+/// highest total VRAM descending (tie-breaking on free VRAM, then readiness).
+pub(crate) fn sort_training_hosts(hosts: &mut [TrainingHost]) {
+    hosts.sort_by(|a, b| {
+        b.eligible()
+            .cmp(&a.eligible())
+            .then_with(|| b.paired.cmp(&a.paired))
+            .then_with(|| b.vram_gb.total_cmp(&a.vram_gb))
+            .then_with(|| b.vram_free_gb.total_cmp(&a.vram_free_gb))
+            .then_with(|| b.training_ready.cmp(&a.training_ready))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+}
+
+/// Pick the paired Link host with the **most VRAM** that shares AI training
+/// and has at least `MIN_KREA2_VRAM_GB` VRAM.
+pub(crate) fn pick_best_training_host(hosts: &[TrainingHost]) -> Option<&TrainingHost> {
+    hosts.iter().filter(|h| h.eligible()).max_by(|a, b| {
+        a.vram_gb
+            .total_cmp(&b.vram_gb)
+            .then_with(|| a.vram_free_gb.total_cmp(&b.vram_free_gb))
+            .then_with(|| a.training_ready.cmp(&b.training_ready))
+    })
+}
+
+/// Obtain a live [`Peer`] for running a remote training job on `host`.
+/// Reuses the active Receiver session when it matches `host.key`; otherwise
+/// opens a dedicated encrypted session (indicated by `owned = true`, which the
+/// caller closes once the job completes).
+pub(crate) fn connect_training_peer(host: &TrainingHost) -> Result<(Arc<Peer>, bool), String> {
+    if !host.paired || host.key.is_empty() {
+        return Err(format!("{} isn't paired yet — pair it in Settings → Link first.", host.name));
+    }
+    if let Some(v) = RECEIVER.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && !v.peer.is_closed()
+        && crypto::to_hex(&v.peer.key) == host.key
+    {
+        return Ok((v.peer.clone(), false));
+    }
+    let id = crypto::Identity::load_or_create(&link_dir())?;
+    let (peer, info) = client::open_training_peer(&id, &addr::device_name(), &host.addr, &host.key)?;
+    if !info.services.training {
+        peer.close();
+        return Err(format!("{} doesn't share AI training right now (enable it in Settings → Link → Host).", info.name));
+    }
+    Ok((peer, true))
+}
 
 /// The host the app handed over to its background copy on closing, while
 /// jobs devices have running on it finish.
@@ -683,7 +919,7 @@ impl LinkState {
         let view = self.client.as_ref().and_then(|c| {
             let peer = c.shared.peer()?;
             let info = c.shared.info()?;
-            Some(ReceiverView { peer, info, use_chat: s.use_chat, use_gen: s.use_gen })
+            Some(ReceiverView { peer, info, use_chat: s.use_chat, use_gen: s.use_gen, use_training: s.use_training })
         });
         *RECEIVER.lock().unwrap_or_else(|e| e.into_inner()) = view;
     }
@@ -1071,8 +1307,16 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
             );
             row_sep(ui);
             toggle_row(ui, "Video generation", Some("LTX, Wan, and MiniMax H3."), &mut settings.link.share_video);
+            row_sep(ui);
+            let local_gpu = crate::train::gpu::cached_local_gpu();
+            let train_sub = if local_gpu.can_train_krea2() {
+                format!("Let lower-VRAM PCs train Krea 2 LoRAs on this GPU ({}).", local_gpu.label())
+            } else {
+                format!("Share Krea 2 LoRA training ({}).", local_gpu.label())
+            };
+            toggle_row(ui, "AI training", Some(&train_sub), &mut settings.link.share_training);
         } else {
-            row(ui, "Image and video generation", Some("Not available on macOS."), |_| {});
+            row(ui, "Image, video & AI training", Some("Not available on macOS."), |_| {});
         }
         row_sep(ui);
         toggle_row(
@@ -1284,11 +1528,18 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
                 if i.services.video {
                     shares.push("video");
                 }
+                if i.services.training {
+                    shares.push("AI training");
+                }
                 if i.services.files {
                     shares.push("files");
                 }
                 let what = if shares.is_empty() { "nothing right now".to_string() } else { shares.join(", ") };
-                row(ui, &format!("Connected to {}", i.name), Some(&format!("Shares: {what}.")), |ui| {
+                let gpu_note = match &i.gpu_name {
+                    Some(g) if i.vram_gb > 0.1 => format!(" ({g} · {:.0} GB VRAM)", i.vram_gb),
+                    _ => String::new(),
+                };
+                row(ui, &format!("Connected to {}", i.name), Some(&format!("Shares: {what}{gpu_note}.")), |ui| {
                     status_pill(ui, "Connected", GREEN);
                 });
             }
@@ -1338,6 +1589,19 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
             "Not shared by the host.".to_string()
         };
         toggle_row(ui, "Image and video generation", Some(&gen_sub), &mut settings.link.use_gen);
+        row_sep(ui);
+        let train_sub = if info.is_none() {
+            "Offloads Krea 2 training automatically when this PC doesn't have enough VRAM.".to_string()
+        } else if i.services.training {
+            if i.vram_gb > 0.1 {
+                format!("Trains Krea 2 LoRAs on {} ({:.0} GB VRAM); auto-picks the highest-VRAM paired PC.", i.name, i.vram_gb)
+            } else {
+                format!("Trains Krea 2 LoRAs on {} when needed.", i.name)
+            }
+        } else {
+            "Not shared by the host.".to_string()
+        };
+        toggle_row(ui, "AI training", Some(&train_sub), &mut settings.link.use_training);
         hint(ui, "Off runs locally on this PC. Traffic to the host is end-to-end encrypted and never stored there.");
     });
 

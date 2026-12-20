@@ -392,3 +392,122 @@ impl Handler for ReceiverHandler {
         self.shared.backend.wake();
     }
 }
+
+/// Probe a remembered paired host over an encrypted Link handshake just long
+/// enough to read its live [`HostInfo`] (including current GPU, total/free VRAM,
+/// and whether AI training is shared & ready). Never disturbs the main Receiver
+/// session.
+pub(crate) fn probe_known_host(
+    identity: &Identity,
+    name: &str,
+    target: &str,
+    expected_key: &str,
+) -> Result<(HostInfo, String), String> {
+    let addrs = addr::parse_host(target)?;
+    let stream = addrs
+        .iter()
+        .find_map(|a| TcpStream::connect_timeout(a, Duration::from_millis(1800)).ok())
+        .ok_or_else(|| format!("Couldn't reach {target}"))?;
+    let from = stream.peer_addr().map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(4)));
+    let mut s = wire::handshake_initiator(stream, identity)?;
+    let host_hex = crypto::to_hex(&s.remote_key);
+    if host_hex != expected_key {
+        return Err("Different PC answered at that address".into());
+    }
+    s.writer
+        .json(
+            1,
+            &Msg::Hello {
+                name: name.to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                proto: PROTO,
+                spake: None,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let frame = s.reader.next().map_err(|e| e.to_string())?;
+    let msg = serde_json::from_slice::<Msg>(&frame.body).map_err(|_| "Unexpected reply".to_string())?;
+    match msg {
+        Msg::Welcome { info } => Ok((info, from.to_string())),
+        Msg::PairRequired { .. } => Err("Not paired on that host".into()),
+        Msg::Refused { reason } => Err(reason),
+        _ => Err("Unexpected reply".into()),
+    }
+}
+
+/// Minimal read-only handler for a dedicated one-shot training session.
+struct TrainingOnlyHandler;
+
+impl Handler for TrainingOnlyHandler {
+    fn admit(&self, _peer: &Peer, _service: &str, _body: &Value, _blobs: &[BlobMeta]) -> Result<PathBuf, String> {
+        Err("Training session doesn't accept incoming calls".into())
+    }
+
+    fn handle(&self, call: Incoming) {
+        call.fail("Training session doesn't accept incoming calls");
+    }
+}
+
+/// Open a dedicated encrypted Link peer session to a specific remembered paired
+/// host (e.g. the LAN computer with the most VRAM) so training can run there
+/// even if the primary Receiver is pointed at a different PC or Link mode is Off/Host.
+/// Caller should call `peer.close()` when the training job ends.
+pub(crate) fn open_training_peer(
+    identity: &Identity,
+    name: &str,
+    target: &str,
+    expected_key: &str,
+) -> Result<(Arc<Peer>, HostInfo), String> {
+    let addrs = addr::parse_host(target)?;
+    let stream = addrs
+        .iter()
+        .find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(4)).ok())
+        .ok_or_else(|| format!("Couldn't reach {target}"))?;
+    let from = stream.peer_addr().map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let deadline = wire::OpeningDeadline::start(&stream, super::host::OPENING_LIMIT);
+    let mut s = wire::handshake_initiator(stream, identity)?;
+    let host_hex = crypto::to_hex(&s.remote_key);
+    if host_hex != expected_key {
+        return Err("Another PC answered at that address — check pairing in Settings → Link.".into());
+    }
+    s.writer
+        .json(
+            1,
+            &Msg::Hello {
+                name: name.to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                proto: PROTO,
+                spake: None,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let frame = s.reader.next().map_err(|e| e.to_string())?;
+    let msg = serde_json::from_slice::<Msg>(&frame.body).map_err(|_| "Unexpected reply".to_string())?;
+    let info = match msg {
+        Msg::Welcome { info } => info,
+        Msg::PairRequired { name } => {
+            return Err(format!("{name} doesn't have this PC paired — pair it in Settings → Link first."));
+        }
+        Msg::Refused { reason } => {
+            return Err(format!("Host refused training session: {reason}"));
+        }
+        _ => return Err("Unexpected reply from host".into()),
+    };
+    drop(deadline);
+    let peer = Peer::new(super::host::clean_name(&info.name), s.remote_key.clone(), from, s.writer.clone(), false);
+    let p_bg = peer.clone();
+    std::thread::Builder::new()
+        .name("link-train-peer".into())
+        .spawn(move || {
+            let handler: Arc<dyn Handler> = Arc::new(TrainingOnlyHandler);
+            let _ = peer::serve(p_bg, s.reader, handler);
+        })
+        .map_err(|e| format!("spawn link reader: {e}"))?;
+    Ok((peer, info))
+}

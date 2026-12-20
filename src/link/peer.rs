@@ -29,17 +29,27 @@ pub(crate) const PROTO: u32 = 1;
 const PING_EVERY: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(15) };
 const SILENT_LIMIT: Duration = if cfg!(test) { Duration::from_secs(3) } else { Duration::from_secs(50) };
 
+fn ping_every() -> Duration {
+    PING_EVERY
+}
+
+fn silent_limit() -> Duration {
+    SILENT_LIMIT
+}
+
 /// Calls one side may have running on the other at once.
 const MAX_INCOMING: usize = 16;
 
 /// What the host offers. Checked again by the host on every call — the
 /// receiver uses it only to show what's available.
 #[derive(Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[serde(default)]
 pub(crate) struct Services {
     pub chat: bool,
     pub images: bool,
     pub video: bool,
     pub files: bool,
+    pub training: bool,
 }
 
 /// What a host tells a receiver about itself.
@@ -57,6 +67,14 @@ pub(crate) struct HostInfo {
     /// The host is running in the background (no window): it can't ask its
     /// owner anything, e.g. whether to accept files.
     pub background: bool,
+    /// Strongest trainable GPU name on this host (e.g. "NVIDIA GeForce RTX 5090").
+    pub gpu_name: Option<String>,
+    /// Total VRAM of that GPU in GiB (0 when no trainable GPU is available).
+    pub vram_gb: f32,
+    /// Free VRAM of that GPU in GiB at the time of the announcement.
+    pub vram_free_gb: f32,
+    /// Whether the host already has the Krea 2 LoRA trainer + weights set up.
+    pub training_ready: bool,
 }
 
 /// One file of a call.
@@ -194,8 +212,13 @@ impl Peer {
     /// so the reader never waits on a write. A peer that keeps it full
     /// without reading is let go.
     fn reply_later(&self, call: u32, msg: Msg) {
-        let queued = self.outbox.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|tx| tx.try_send((call, msg)));
-        if matches!(queued, Some(Err(_))) {
+        let failed = self
+            .outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|tx| tx.try_send((call, msg)).is_err());
+        if failed {
             self.close();
         }
     }
@@ -468,12 +491,12 @@ pub(crate) fn serve(peer: Arc<Peer>, mut reader: Reader, handler: Arc<dyn Handle
             while !peer.is_closed() {
                 std::thread::sleep(Duration::from_millis(500));
                 let quiet = started.elapsed().saturating_sub(Duration::from_millis(heard.load(Ordering::SeqCst)));
-                if quiet > SILENT_LIMIT {
+                if quiet > silent_limit() {
                     silent.store(true, Ordering::SeqCst);
                     peer.close();
                     break;
                 }
-                if pinged.elapsed() >= PING_EVERY {
+                if pinged.elapsed() >= ping_every() {
                     pinged = Instant::now();
                     if !peer.control(&Msg::Ping) {
                         peer.close();
