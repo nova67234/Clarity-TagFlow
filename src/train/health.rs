@@ -220,7 +220,7 @@ fn loss_trend(settled: &[f32]) -> Option<f32> {
     let mean = |part: &[f32]| part.iter().sum::<f32>() / part.len() as f32;
     let early = mean(&settled[..third]);
     let late = mean(&settled[settled.len() - third..]);
-    (early > 1e-5).then(|| (late - early) / early * 100.0)
+    (early > 1e-5).then_some((late - early) / early * 100.0)
 }
 
 /// Whether the average loss has left its usual level: at twice the median of
