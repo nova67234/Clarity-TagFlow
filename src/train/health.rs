@@ -103,7 +103,8 @@ pub struct HealthReport {
     pub advice: String,
     /// Smoothed current loss (EMA).
     pub ema_loss: Option<f32>,
-    /// Percentage change from early steps to recent steps (negative = dropping).
+    /// Percentage change from the run's first settled steps to its latest
+    /// (negative = dropping); see [`loss_trend`]. `None` until there are enough.
     pub loss_trend_pct: Option<f32>,
     /// Latest Subject preview change vs Step 0 (0..100%).
     pub subject_shift_pct: Option<f32>,
@@ -136,7 +137,7 @@ pub fn analyze_preview(img: &DynamicImage, baseline: Option<&BaselineStamp>) -> 
 
         let max_c = r.max(g).max(b);
         let min_c = r.min(g).min(b);
-        if max_c >= 0.992 || max_c <= 0.008 {
+        if min_c >= 0.992 || max_c <= 0.008 {
             clipped += 1;
         }
         let sat = if max_c > 1e-4 { (max_c - min_c) / max_c } else { 0.0 };
@@ -198,11 +199,56 @@ pub fn analyze_preview(img: &DynamicImage, baseline: Option<&BaselineStamp>) -> 
     (metrics, stamp)
 }
 
+/// Steps before a run's loss says anything. The figure the trainer reports is
+/// not a step's own loss but the average over the last pass through the images
+/// (its `avr_loss`), and it starts again from nothing with every run: the first
+/// ones are the average of a handful of steps, and land anywhere.
+const LOSS_SETTLES_AFTER: u32 = 40;
+
+/// A smaller change than this, in percent, is not one. The loss depends far
+/// more on how much noise a step happened to draw than on what was learned:
+/// a healthy 500-step run on 28 images wandered by 10% either way.
+const LOSS_NOISE_PCT: f32 = 20.0;
+
+/// How the average loss moved, in percent, from the first third of the settled
+/// steps to the last third.
+fn loss_trend(settled: &[f32]) -> Option<f32> {
+    if settled.len() < 60 {
+        return None;
+    }
+    let third = settled.len() / 3;
+    let mean = |part: &[f32]| part.iter().sum::<f32>() / part.len() as f32;
+    let early = mean(&settled[..third]);
+    let late = mean(&settled[settled.len() - third..]);
+    (early > 1e-5).then(|| (late - early) / early * 100.0)
+}
+
+/// Whether the average loss has left its usual level: at twice the median of
+/// the steps before, and well outside how far those were spread. One hard image
+/// barely moves an average; a run that is coming apart doubles it in a few
+/// steps. (Median and median deviation, so that the bad steps themselves don't
+/// become the usual level.)
+fn loss_jumped(settled: &[f32]) -> bool {
+    let (Some(&last), true) = (settled.last(), settled.len() >= 40) else {
+        return false;
+    };
+    let median = |mut values: Vec<f32>| {
+        values.sort_by(f32::total_cmp);
+        values[values.len() / 2]
+    };
+    let before = &settled[..settled.len() - 20];
+    let usual = median(before.to_vec());
+    let spread = 1.48 * median(before.iter().map(|l| (l - usual).abs()).collect());
+    usual > 1e-4 && last > (usual * 2.0).max(usual + 5.0 * spread)
+}
+
 /// Evaluate overall training health from the step/loss history and the latest
-/// baseline + live preview metrics.
+/// baseline + live preview metrics. `run_start` is the step the run counts on
+/// from (0, unless it continues another): where its average loss began.
 pub fn evaluate(
     step: u32,
     total_steps: u32,
+    run_start: u32,
     losses: &[(u32, f32)],
     subject_base: Option<&PreviewMetrics>,
     subject_latest: Option<&PreviewMetrics>,
@@ -220,25 +266,8 @@ pub fn evaluate(
         });
     }
 
-    let loss_trend_pct = if valid.len() >= 12 {
-        let early_n = (valid.len() / 4).clamp(4, 25);
-        let late_n = (valid.len() / 4).clamp(4, 25);
-        let early_avg: f32 = valid[..early_n].iter().map(|(_, l)| *l).sum::<f32>() / early_n as f32;
-        let late_avg: f32 = valid[valid.len() - late_n..].iter().map(|(_, l)| *l).sum::<f32>() / late_n as f32;
-        if early_avg > 1e-5 {
-            Some(((late_avg - early_avg) / early_avg) * 100.0)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let recent_spike = if let (Some(e), Some(last)) = (ema, valid.last().map(|x| x.1)) {
-        e > 1e-4 && last > (e * 2.6).max(1.2)
-    } else {
-        false
-    };
+    let settled: Vec<f32> = valid.iter().filter(|(s, _)| *s > run_start + LOSS_SETTLES_AFTER).map(|(_, l)| *l).collect();
+    let loss_trend_pct = loss_trend(&settled);
 
     // 2. Preview visual signals.
     let subject_shift = subject_latest.and_then(|m| m.delta_vs_baseline);
@@ -298,11 +327,11 @@ pub fn evaluate(
         };
     }
 
-    if recent_spike && step > 100 {
+    if loss_jumped(&settled) {
         return HealthReport {
             grade: HealthGrade::NeedsAttention,
             score: Some(40),
-            summary: "Sudden loss spike detected.".into(),
+            summary: "Loss has jumped to more than twice its usual level.".into(),
             advice: "Watch the next preview closely; if quality drops, stop and try lr 5e-5.".into(),
             ema_loss: ema,
             loss_trend_pct,
@@ -371,27 +400,17 @@ pub fn evaluate(
         };
     }
 
-    // 7. Healthy learning vs turning out great!
-    let learned_visibly = subject_shift.is_some_and(|d| d >= 0.06);
-    let loss_dropping = loss_trend_pct.is_some_and(|t| t <= -3.0);
-    if learned_visibly || (loss_dropping && step >= 150) {
-        let mut score: i32 = 82;
-        if learned_visibly {
-            score += 8;
-        }
-        if loss_dropping {
-            score += 5;
-        }
-        if control_drift.is_some_and(|d| d < 0.14) {
-            score += 3;
-        }
-        let score = score.clamp(75, 98) as u8;
-        let summary = match (subject_shift_pct, loss_trend_pct) {
-            (Some(s), Some(t)) => format!("Looking clean — subject shifted {s:.0}% from baseline while loss moved {t:+.0}%."),
-            (Some(s), None) => format!("Looking clean — subject preview shifted {s:.0}% from Step 0 with crisp detail."),
-            (None, Some(t)) => format!("Loss is trending smoothly ({t:+.0}%) with stable gradients."),
-            (None, None) => "Training cleanly with steady loss.".into(),
+    // 7. Healthy learning vs turning out great! Only the previews can say so:
+    // the loss of a run that learns well may as easily rise a little as fall.
+    if let Some(shift) = subject_shift_pct.filter(|s| *s >= 6.0) {
+        let score = if control_drift.is_some_and(|d| d < 0.14) { 93 } else { 90 };
+        let loss = match loss_trend_pct {
+            None => "with crisp detail".to_string(),
+            Some(t) if t.abs() < LOSS_NOISE_PCT => "while loss held steady".to_string(),
+            Some(t) if t < 0.0 => format!("while loss fell {:.0}%", -t),
+            Some(t) => format!("while loss rose {t:.0}%"),
         };
+        let summary = format!("Looking clean — subject preview shifted {shift:.0}% from Step 0 {loss}.");
         return HealthReport {
             grade: HealthGrade::Great,
             score: Some(score),
@@ -442,15 +461,91 @@ mod tests {
         let (ctrl_m, _) = analyze_preview(&ctrl_img, Some(&base_stamp));
 
         let losses: Vec<(u32, f32)> = (1..=30).map(|i| (i * 20, 0.42 - i as f32 * 0.005)).collect();
-        let report = evaluate(600, 1500, &losses, Some(&base_m), Some(&sub_m), Some(&ctrl_m));
+        let report = evaluate(600, 1500, 0, &losses, Some(&base_m), Some(&sub_m), Some(&ctrl_m));
         assert_eq!(report.grade, HealthGrade::Great);
         assert!(report.score.unwrap() >= 80);
+    }
+
+    /// What the trainer reports for steps with these losses of their own: the
+    /// average over the last pass through `images` images.
+    fn reported(own: &[f32], images: usize, start: u32) -> Vec<(u32, f32)> {
+        (1..=own.len())
+            .map(|n| {
+                let pass = &own[n.saturating_sub(images)..n];
+                (start + n as u32, pass.iter().sum::<f32>() / pass.len() as f32)
+            })
+            .collect()
+    }
+
+    /// Losses as uneven as a healthy run's: 0.02 to 0.20, in no order.
+    fn healthy(steps: usize) -> Vec<f32> {
+        let mut seed = 7u32;
+        (0..steps)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                0.02 + 0.18 * ((seed >> 16) as f32 / 65_535.0)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_healthy_runs_wandering_loss_is_neither_a_warning_nor_praise() {
+        for images in [5, 28, 100] {
+            let losses = reported(&healthy(1500), images, 0);
+            for n in 1..=losses.len() {
+                let report = evaluate(n as u32, 1500, 0, &losses[..n], None, None, None);
+                assert!(
+                    matches!(report.grade, HealthGrade::WarmingUp | HealthGrade::Learning),
+                    "{images} images, step {n}: {} {:?}",
+                    report.summary,
+                    report.loss_trend_pct
+                );
+            }
+            // Nor is it told as a change once the previews show learning.
+            let (_, base) = analyze_preview(&make_pattern_img(80, 96), None);
+            let (subject, _) = analyze_preview(&make_pattern_img(115, 100), Some(&base));
+            let report = evaluate(1500, 1500, 0, &losses, None, Some(&subject), None);
+            assert_eq!(report.grade, HealthGrade::Great);
+            assert!(report.summary.contains("loss held steady"), "{}", report.summary);
+        }
+    }
+
+    #[test]
+    fn a_run_that_comes_apart_is_caught_within_a_pass() {
+        for images in [5, 28, 100] {
+            // From step 301 on, every step's loss is ten times the usual.
+            let own: Vec<f32> = healthy(300).into_iter().chain([1.0; 100]).collect();
+            let losses = reported(&own, images, 0);
+            let caught = (1..=losses.len())
+                .find(|n| evaluate(*n as u32, 1500, 0, &losses[..*n], None, None, None).grade == HealthGrade::NeedsAttention)
+                .expect("never noticed");
+            assert!(caught > 300 && caught <= 300 + images.max(6), "{images} images: step {caught}");
+            // …and it stays a warning while the loss stays there.
+            assert_eq!(evaluate(400, 1500, 0, &losses, None, None, None).grade, HealthGrade::NeedsAttention);
+        }
+        // One hard image isn't a run coming apart.
+        let own: Vec<f32> = healthy(300).into_iter().chain([1.0]).chain(healthy(60)).collect();
+        let losses = reported(&own, 28, 0);
+        assert!((300..=losses.len()).all(|n| evaluate(n as u32, 1500, 0, &losses[..n], None, None, None).grade == HealthGrade::Learning));
+    }
+
+    #[test]
+    fn a_continued_runs_first_losses_are_not_a_jump() {
+        // The curve of the run it continues stays on screen before its own,
+        // whose average starts over: here with the hardest step first.
+        let mut losses = reported(&healthy(500), 28, 0);
+        let own: Vec<f32> = std::iter::once(0.6).chain(healthy(80)).collect();
+        losses.extend(reported(&own, 28, 500));
+        for n in 501..=losses.len() {
+            let report = evaluate(n as u32, 1500, 500, &losses[..n], None, None, None);
+            assert_eq!(report.grade, HealthGrade::Learning, "step {n}: {}", report.summary);
+        }
     }
 
     #[test]
     fn nan_loss_triggers_needs_attention() {
         let losses = vec![(10, 0.4), (20, f32::NAN)];
-        let report = evaluate(20, 1000, &losses, None, None, None);
+        let report = evaluate(20, 1000, 0, &losses, None, None, None);
         assert_eq!(report.grade, HealthGrade::NeedsAttention);
     }
 
@@ -462,7 +557,7 @@ mod tests {
         let (ctrl_m, _) = analyze_preview(&drifted_ctrl, Some(&base_stamp));
 
         let losses: Vec<(u32, f32)> = (1..=20).map(|i| (i * 25, 0.35 - i as f32 * 0.004)).collect();
-        let report = evaluate(750, 1500, &losses, Some(&base_m), Some(&ctrl_m), Some(&ctrl_m));
+        let report = evaluate(750, 1500, 0, &losses, Some(&base_m), Some(&ctrl_m), Some(&ctrl_m));
         assert_eq!(report.grade, HealthGrade::WatchOverfit);
     }
 
@@ -471,7 +566,17 @@ mod tests {
         let blank = DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 64, Rgb([128, 128, 128])));
         let (m, _) = analyze_preview(&blank, None);
         let losses = vec![(100, 0.30), (200, 0.28)];
-        let report = evaluate(200, 1000, &losses, None, Some(&m), None);
+        let report = evaluate(200, 1000, 0, &losses, None, Some(&m), None);
         assert_eq!(report.grade, HealthGrade::NeedsAttention);
+    }
+
+    #[test]
+    fn clipped_pct_ignores_saturated_single_channels() {
+        let vivid_red = DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 64, Rgb([255, 0, 0])));
+        assert_eq!(analyze_preview(&vivid_red, None).0.clipped_pct, 0.0);
+        let white = DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 64, Rgb([255, 255, 255])));
+        assert_eq!(analyze_preview(&white, None).0.clipped_pct, 1.0);
+        let black = DynamicImage::ImageRgb8(RgbImage::from_pixel(64, 64, Rgb([0, 0, 0])));
+        assert_eq!(analyze_preview(&black, None).0.clipped_pct, 1.0);
     }
 }

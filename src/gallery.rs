@@ -26,7 +26,8 @@ const DEFAULT_ASPECT: f32 = 1.0;
 /// Render the gallery into a central panel filling the area below the top bar.
 /// `keep_place`: the list changed in place this frame (Live file updates) —
 /// the view stays where it is. Returns the index of a clicked image (to open
-/// in the detail popup), if any.
+/// in the detail popup), if any, and what a tile's right-click menu asked for
+/// (the left browser's menu).
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -40,8 +41,9 @@ pub fn show(
     // Target tile/column width, driven by the Thumbnail-size setting.
     target_col_w: f32,
     keep_place: bool,
-) -> Option<usize> {
+) -> (Option<usize>, crate::left_browser::TileAction) {
     let mut clicked = None;
+    let mut action = crate::left_browser::TileAction::None;
     egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
@@ -153,8 +155,14 @@ pub fn show(
                                 let path = &images[i];
                                 let a = aspect_of(thumbs, video_thumbs, path);
                                 let w = col_ui.available_width();
-                                let (rect, resp) = col_ui
-                                    .allocate_exact_size(egui::vec2(w, w * a), egui::Sense::click());
+                                let (rect, _) = col_ui
+                                    .allocate_exact_size(egui::vec2(w, w * a), egui::Sense::hover());
+                                // Keyed by file, not by place: if the list
+                                // shifts while a tile's right-click menu is
+                                // open, the menu stays with the file it was
+                                // opened on.
+                                let id = egui::Id::new(("gallery_tile", path));
+                                let resp = col_ui.interact(rect, id, egui::Sense::click());
 
                                 // Only decode/paint tiles actually in view (lazy).
                                 if col_ui.is_rect_visible(rect) {
@@ -163,6 +171,7 @@ pub fn show(
                                     if let Some(liked) = favorites.ai_opinion(path) {
                                         crate::left_browser::ai_badge(col_ui, rect, liked);
                                     }
+                                    crate::left_browser::tile_menu(&resp, path, i, is_fav, favorites, &mut action);
                                 } else {
                                     col_ui
                                         .painter()
@@ -180,7 +189,7 @@ pub fn show(
                     });
                 });
         });
-    clicked
+    (clicked, action)
 }
 
 /// Where the anchor tile (`path`, `k`th in the list last frame) starts now:
@@ -308,7 +317,7 @@ pub fn search_pill(
 
                     // Search field fills the remaining pill width.
                     let resp = ui.add(
-                        egui::TextEdit::singleline(search)
+                        crate::emoji::TextEdit::singleline(search)
                             .hint_text(egui::RichText::new("Search tag…").color(MUTED()))
                             .frame(egui::Frame::NONE)
                             .desired_width(ui.available_width())

@@ -874,7 +874,7 @@ fn form_sections(ui: &mut egui::Ui, state: &mut DownloaderState, enabled: bool) 
                                 && let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                     state.output_dir = dir.display().to_string();
                                 }
-                            field_edit(ui, enabled, egui::TextEdit::singleline(&mut state.output_dir)
+                            field_edit(ui, enabled, crate::emoji::TextEdit::singleline(&mut state.output_dir)
                                 .hint_text("Where files are saved"));
                         });
                     });
@@ -894,7 +894,7 @@ fn form_sections(ui: &mut egui::Ui, state: &mut DownloaderState, enabled: bool) 
                                 Source::Danbooru => &mut state.danbooru_login,
                                 _ => &mut state.user_id,
                             };
-                            field_edit(ui, enabled, egui::TextEdit::singleline(user)
+                            field_edit(ui, enabled, crate::emoji::TextEdit::singleline(user)
                                 .hint_text(if source.key_required() { "Required" } else { "Optional" }));
                             ui.add_space(8.0);
                         }
@@ -913,7 +913,7 @@ fn form_sections(ui: &mut egui::Ui, state: &mut DownloaderState, enabled: bool) 
                         } else {
                             format!("Optional — {} works without one", source.name())
                         };
-                        field_edit(ui, enabled, egui::TextEdit::singleline(key)
+                        field_edit(ui, enabled, crate::emoji::TextEdit::singleline(key)
                             .password(true)
                             .hint_text(key_hint));
                         ui.add_space(3.0);
@@ -969,11 +969,11 @@ fn form_sections(ui: &mut egui::Ui, state: &mut DownloaderState, enabled: bool) 
 
                     section_card(ui, egui::include_image!("../icons/tag.svg"), orange, "Search", None, |ui| {
                         field_label(ui, if source.is_booru() { "Tags" } else { "Search" });
-                        field_edit(ui, enabled, egui::TextEdit::singleline(&mut state.tags)
+                        field_edit(ui, enabled, crate::emoji::TextEdit::singleline(&mut state.tags)
                             .hint_text(source.tags_hint()));
                         ui.add_space(8.0);
                         field_label(ui, "Blacklist");
-                        field_edit(ui, enabled, egui::TextEdit::singleline(&mut state.blacklist)
+                        field_edit(ui, enabled, crate::emoji::TextEdit::singleline(&mut state.blacklist)
                             .hint_text(source.blacklist_hint()));
                     });
 
@@ -1449,11 +1449,11 @@ fn wallhaven_options(ui: &mut egui::Ui, enabled: bool, wh: &mut crate::wallhaven
         ui.add_enabled_ui(enabled, |ui| {
             ui.label(egui::RichText::new("Min res").color(TEXT()))
                 .on_hover_text("Only wallpapers at least this large, e.g. 1920x1080. Blank = any size.");
-            crate::settings::panel_pill_field(ui, 100.0, egui::TextEdit::singleline(&mut wh.atleast).hint_text("any"));
+            crate::settings::panel_pill_field(ui, 100.0, crate::emoji::TextEdit::singleline(&mut wh.atleast).hint_text("any"));
             ui.add_space(12.0);
             ui.label(egui::RichText::new("Ratios").color(TEXT()))
                 .on_hover_text("Comma-separated aspect ratios, e.g. 16x9,16x10. Blank = any shape.");
-            crate::settings::panel_pill_field(ui, 112.0, egui::TextEdit::singleline(&mut wh.ratios).hint_text("any"));
+            crate::settings::panel_pill_field(ui, 112.0, crate::emoji::TextEdit::singleline(&mut wh.ratios).hint_text("any"));
         });
     });
     ui.add_space(8.0);
@@ -1529,7 +1529,7 @@ fn field_label(ui: &mut egui::Ui, label: &str) {
 
 /// A full-width text field with the theme's FIELD well background so it stands
 /// out against the PANEL section card (PANEL-on-PANEL made the box invisible).
-fn field_edit(ui: &mut egui::Ui, enabled: bool, edit: egui::TextEdit<'_>) {
+fn field_edit(ui: &mut egui::Ui, enabled: bool, edit: crate::emoji::TextEdit<'_>) {
     ui.add_enabled_ui(enabled, |ui| crate::settings::panel_pill_field(ui, f32::INFINITY, edit));
 }
 

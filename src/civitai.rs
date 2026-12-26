@@ -918,7 +918,7 @@ fn api_key_popup(ctx: &egui::Context, state: &mut CivitaiState) {
                 if crate::settings::pill_field(
                     ui,
                     f32::INFINITY,
-                    egui::TextEdit::singleline(&mut state.api_key)
+                    crate::emoji::TextEdit::singleline(&mut state.api_key)
                         .password(true)
                         .hint_text("Paste your Civitai API key"),
                 )
@@ -1096,7 +1096,7 @@ fn folders_popup(ctx: &egui::Context, state: &mut CivitaiState) {
                     dirs_changed |= crate::settings::pill_field(
                         ui,
                         f32::INFINITY,
-                        egui::TextEdit::singleline(state.download_dirs.get_mut(cat)).hint_text("Folder for this type"),
+                        crate::emoji::TextEdit::singleline(state.download_dirs.get_mut(cat)).hint_text("Folder for this type"),
                     )
                     .changed();
                 });

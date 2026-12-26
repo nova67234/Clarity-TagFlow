@@ -739,6 +739,12 @@ fn submit(ctx: &egui::Context, model: GemmaModel, detail: ImageDetail, cmd: Cmd)
     stop_passes();
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
     let same = |w: &SharedWorker| w.model == model && (!model.has_image_detail() || w.detail == detail);
+    // A LoRA training run is planned for the whole graphics card (it unloads
+    // this model when it starts): loading a model beside it would run both
+    // out of memory, hours into the run.
+    if !shared.as_ref().is_some_and(same) && crate::train::krea2::training_in_progress() {
+        return Err("A LoRA is training on this PC's graphics card — the chat model loads again when it finishes (or stop it in Settings → AI Training).".to_string());
+    }
     if !shared.as_ref().is_some_and(same) {
         *shared = None;
         *DETAIL_REPORT.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -839,14 +845,29 @@ pub(crate) fn ask_once(
     text: String,
     params: GenParams,
 ) -> Result<OneShot, String> {
+    ask_once_about(ctx, brief, ack, text, None, params)
+}
+
+/// [`ask_once`] with a picture for the model to look at beside `text`.
+pub(crate) fn ask_once_about(
+    ctx: &egui::Context,
+    brief: String,
+    ack: &str,
+    text: String,
+    image: Option<PathBuf>,
+    params: GenParams,
+) -> Result<OneShot, String> {
     let Some((model, detail)) = crate::link::host_llm() else {
         return Err("The chat model isn't ready yet — try again in a moment.".to_string());
     };
     if !model.installed() {
         return Err(format!("{} isn't downloaded yet — get it in Settings → AI Model.", model.label()));
     }
-    let msg = |user: bool, text: String| CmdMsg { user, text, image: None };
-    let msgs = vec![msg(true, brief), msg(false, ack.to_string()), msg(true, text)];
+    if image.is_some() && !model.sees_images() {
+        return Err(format!("{} reads text only — pick a model that sees images in Settings → AI Model.", model.label()));
+    }
+    let msg = |user: bool, text: String, image: Option<PathBuf>| CmdMsg { user, text, image };
+    let msgs = vec![msg(true, brief, None), msg(false, ack.to_string(), None), msg(true, text, image)];
     let (reply, rx) = std::sync::mpsc::channel();
     let flags = RemoteFlags::default();
     submit(ctx, model, detail, Cmd::Ask { msgs, params, pinned: 2, detailed: false, reply, remote: Some(flags.clone()) })?;

@@ -307,7 +307,7 @@ fn memory_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) {
             .add_enabled_ui(!llm.memory.load_failed, |ui| {
                 crate::settings::well_box(
                     ui,
-                    egui::TextEdit::multiline(&mut draft)
+                    crate::emoji::TextEdit::multiline(&mut draft)
                         .hint_text("Nothing yet — the AI writes this after your first chats.")
                         .desired_rows(3),
                 )
@@ -679,7 +679,7 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
                     changed |= crate::settings::pill_field(
                         ui,
                         w,
-                        egui::TextEdit::singleline(&mut rp.ai_name).hint_text("e.g. Mira"),
+                        crate::emoji::TextEdit::singleline(&mut rp.ai_name).hint_text("e.g. Mira"),
                     )
                     .lost_focus();
                 });
@@ -690,7 +690,7 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
                     changed |= crate::settings::pill_field(
                         ui,
                         w,
-                        egui::TextEdit::singleline(&mut rp.user_name).hint_text("What it calls you"),
+                        crate::emoji::TextEdit::singleline(&mut rp.user_name).hint_text("What it calls you"),
                     )
                     .lost_focus();
                 });
@@ -699,7 +699,7 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
             field_label(ui, "Persona");
             changed |= crate::settings::well_box(
                 ui,
-                egui::TextEdit::multiline(&mut rp.persona)
+                crate::emoji::TextEdit::multiline(&mut rp.persona)
                     .desired_rows(4)
                     .hint_text("Who is the AI? Looks, personality, the world you're in…"),
             )
@@ -997,7 +997,7 @@ fn trait_field(ui: &mut egui::Ui, draft: &mut TraitDraft) -> Option<TraitDone> {
     // (In a ui of its own: a pill field leaves a row's cursor inside its
     // own right end, so the next pill sat on it.)
     let edit =
-        egui::TextEdit::singleline(&mut draft.text).hint_text("A few words").char_limit(crate::roleplay::MAX_TRAIT_CHARS);
+        crate::emoji::TextEdit::singleline(&mut draft.text).hint_text("A few words").char_limit(crate::roleplay::MAX_TRAIT_CHARS);
     let resp = ui
         .allocate_ui_with_layout(egui::vec2(width, TRAIT_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             crate::settings::pill_field(ui, width, edit)
@@ -1131,7 +1131,7 @@ fn draft_field(
     let resp = crate::settings::pill_field(
         ui,
         176.0,
-        egui::TextEdit::singleline(&mut draft).hint_text(hint).password(password).char_limit(512),
+        crate::emoji::TextEdit::singleline(&mut draft).hint_text(hint).password(password).char_limit(512),
     );
     if resp.lost_focus() {
         commit(draft.trim());

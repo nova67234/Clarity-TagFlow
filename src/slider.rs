@@ -300,7 +300,7 @@ impl Widget for PillSlider<'_> {
                         .max_rect(pill_rect.shrink2(Vec2::new(8.0, 0.0)))
                         .layout(Layout::centered_and_justified(Direction::TopDown)),
                 );
-                let mut out = egui::TextEdit::singleline(&mut edit.text)
+                let mut out = crate::emoji::TextEdit::singleline(&mut edit.text)
                     .id(id.with("field"))
                     .frame(egui::Frame::NONE)
                     .font(font.clone())

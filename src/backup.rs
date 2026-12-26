@@ -571,7 +571,7 @@ fn text_field(ui: &mut egui::Ui, value: &mut String, hint: &str, password: bool)
     crate::settings::pill_field(
         ui,
         f32::INFINITY,
-        egui::TextEdit::singleline(value).password(password).hint_text(hint),
+        crate::emoji::TextEdit::singleline(value).password(password).hint_text(hint),
     );
 }
 

@@ -1392,7 +1392,7 @@ fn ai_model_tab(ui: &mut egui::Ui, settings: &mut Settings, llm: &mut crate::llm
                     let resp = pill_field(
                         ui,
                         f32::INFINITY,
-                        egui::TextEdit::singleline(&mut settings.ai_voice_style).hint_text(crate::voice::DEFAULT_STYLE),
+                        crate::emoji::TextEdit::singleline(&mut settings.ai_voice_style).hint_text(crate::voice::DEFAULT_STYLE),
                     );
                     if resp.changed() {
                         llm.voice.style.clone_from(&settings.ai_voice_style);
@@ -1450,7 +1450,7 @@ fn ai_model_tab(ui: &mut egui::Ui, settings: &mut Settings, llm: &mut crate::llm
                         let resp = pill_field(
                             ui,
                             f32::INFINITY,
-                            egui::TextEdit::singleline(&mut settings.ai_voice_ref_text)
+                            crate::emoji::TextEdit::singleline(&mut settings.ai_voice_ref_text)
                                 .hint_text("Type the exact transcript of the recording"),
                         );
                         if resp.changed() {
@@ -1529,7 +1529,7 @@ fn ftp_tab(ui: &mut egui::Ui, settings: &mut Settings, ftp: &mut crate::ftp::Ftp
             pill_field(
                 ui,
                 ROW_CONTROL_W - 8.0,
-                egui::TextEdit::singleline(value).password(password).hint_text(hint_text),
+                crate::emoji::TextEdit::singleline(value).password(password).hint_text(hint_text),
             )
         };
 
@@ -2088,14 +2088,14 @@ pub(crate) fn label_value_row(ui: &mut egui::Ui, label: &str, value: &str, size:
 /// A one-line text box as Find Issues' folder field has it: a sunk pill,
 /// ringed in the accent colour while it's being typed in. `width` may be
 /// `f32::INFINITY` (all there is).
-pub(crate) fn pill_field(ui: &mut egui::Ui, width: f32, edit: egui::TextEdit<'_>) -> egui::Response {
+pub(crate) fn pill_field(ui: &mut egui::Ui, width: f32, edit: crate::emoji::TextEdit<'_>) -> egui::Response {
     let edge = if liquid_main() { EDGE() } else { egui::Color32::TRANSPARENT };
     pill_field_in(ui, width, edit, well_fill(), edge)
 }
 
 /// [`pill_field`] in the left panel's search-bar colours (PANEL fill, faint
 /// EDGE outline), for text boxes on cards rather than in Settings rows.
-pub(crate) fn panel_pill_field(ui: &mut egui::Ui, width: f32, edit: egui::TextEdit<'_>) -> egui::Response {
+pub(crate) fn panel_pill_field(ui: &mut egui::Ui, width: f32, edit: crate::emoji::TextEdit<'_>) -> egui::Response {
     pill_field_in(ui, width, edit, PANEL(), EDGE())
 }
 
@@ -2103,7 +2103,7 @@ pub(crate) fn panel_pill_field(ui: &mut egui::Ui, width: f32, edit: egui::TextEd
 fn pill_field_in(
     ui: &mut egui::Ui,
     width: f32,
-    edit: egui::TextEdit<'_>,
+    edit: crate::emoji::TextEdit<'_>,
     fill: egui::Color32,
     edge: egui::Color32,
 ) -> egui::Response {
@@ -2135,7 +2135,7 @@ fn pill_field_in(
 
 /// A multi-line text box to match [`pill_field`]: the same sunk fill and
 /// accent ring, with rounded corners instead of round ends. Full width.
-pub(crate) fn well_box(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
+pub(crate) fn well_box(ui: &mut egui::Ui, edit: crate::emoji::TextEdit<'_>) -> egui::Response {
     // As in pill_field: the well's slot first, filled in once the size and
     // focus are known.
     let bg = ui.painter().add(egui::Shape::Noop);
@@ -2672,6 +2672,16 @@ fn dropdown_pill(
         paint_chevron(p, egui::pos2(rect.right() - 17.0, rect.center().y), t, ink);
     }
     resp
+}
+
+/// The ring an open dropdown wears, for a picker that paints itself (Text to
+/// Image's bars): the accent edge and its soft halo, `t` of the way in.
+pub(crate) fn paint_open_ring(p: &egui::Painter, rect: egui::Rect, radius: f32, t: f32) {
+    if t <= 0.01 {
+        return;
+    }
+    p.rect_stroke(rect, radius, egui::Stroke::new(3.0 * t, drop_accent().gamma_multiply(0.18 * t)), egui::StrokeKind::Outside);
+    p.rect_stroke(rect, radius, egui::Stroke::new(1.0_f32, drop_accent_ink().gamma_multiply(0.65 * t)), egui::StrokeKind::Inside);
 }
 
 /// The open list: a rounded panel under the pill's right end, its options

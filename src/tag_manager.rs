@@ -1105,7 +1105,7 @@ fn draft_box(
         let t = raw.trim();
         !t.is_empty() && tags.iter().any(|e| e.eq_ignore_ascii_case(t))
     });
-    let out = egui::TextEdit::singleline(&mut state.draft)
+    let out = crate::emoji::TextEdit::singleline(&mut state.draft)
         // (Named: what's drawn above the box comes and goes with the selection.)
         .id(egui::Id::new("tagmgr_draft"))
         .frame(egui::Frame::NONE)
@@ -1258,7 +1258,7 @@ fn edit_chip(ui: &mut egui::Ui, buf: &mut String) -> egui::Response {
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     child.add(
-        egui::TextEdit::singleline(buf)
+        crate::emoji::TextEdit::singleline(buf)
             .frame(egui::Frame::NONE)
             .margin(Margin::ZERO)
             .font(font)

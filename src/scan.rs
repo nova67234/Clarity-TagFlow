@@ -592,7 +592,7 @@ fn folder_pill(ui: &mut egui::Ui, text: &mut String, enabled: bool) -> FieldResu
     if enabled && (focused || text.trim().is_empty()) {
         let resp = ui.put(
             text_rect,
-            egui::TextEdit::singleline(text)
+            crate::emoji::TextEdit::singleline(text)
                 .id(id)
                 .frame(egui::Frame::NONE)
                 .font(font)

@@ -1,4 +1,5 @@
-//! The text box's LoRAs | Embeddings pill (between its + and send, in the
+//! The text box's LoRAs | Embeddings pill (LoRAs | Enhance for Krea 2 and the
+//! video models; between its + and send, in the
 //! Family | Model bar's style) and the lists it opens over the text box:
 //! picture tiles as in the Model list, each keeping its picture's shape (as
 //! the left panel's do). A click turns one on — ringed, its weight slider
@@ -92,8 +93,10 @@ pub(super) fn pill(ui: &mut egui::Ui, rect: egui::Rect, prompt: egui::Rect, stat
         egui::Stroke::new(1.0_f32, hairline()),
     );
 
-    // Krea 2 has no embeddings: its right half is Enhance.
-    let krea = state.family == GenFamily::Krea2;
+    // Krea 2 has no embeddings, and neither have the video models (they
+    // read their prompts with language models too): the right half is
+    // Enhance.
+    let krea = state.family == GenFamily::Krea2 || state.family.is_video();
     if krea {
         if state.extras_open == Some(Extra::Embeddings) {
             state.extras_open = None;

@@ -12,6 +12,9 @@
 use eframe::egui::{self, Color32};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod text_edit;
+pub use text_edit::TextEdit;
+
 /// The Twemoji SVG bytes for an emoji grapheme, if one exists.
 ///
 /// U+FE0F (the emoji-presentation variation selector, e.g. in 🌧️ / ❤️) is

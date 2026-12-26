@@ -471,7 +471,7 @@ fn settings_popup(anchor: &egui::Response, state: &mut Pixal3DState) {
                         let resp = crate::settings::pill_field(
                             ui,
                             150.0,
-                            egui::TextEdit::singleline(&mut state.hf_token).password(true),
+                            crate::emoji::TextEdit::singleline(&mut state.hf_token).password(true),
                         )
                         .on_hover_ui(|ui| {
                                 ui.set_max_width(260.0);

@@ -1433,7 +1433,7 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
             crate::settings::pill_field(
                 ui,
                 148.0,
-                egui::TextEdit::singleline(&mut settings.link.host_addr).hint_text("192.168.1.23"),
+                crate::emoji::TextEdit::singleline(&mut settings.link.host_addr).hint_text("192.168.1.23"),
             );
         });
         row_sep(ui);
@@ -1553,7 +1553,7 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
                     let resp = crate::settings::pill_field(
                         ui,
                         120.0,
-                        egui::TextEdit::singleline(&mut link.code_input).hint_text("123 456"),
+                        crate::emoji::TextEdit::singleline(&mut link.code_input).hint_text("123 456"),
                     );
                     let code = crypto::normalize_code(&link.code_input);
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));

@@ -322,7 +322,7 @@ fn value_pill(ui: &mut egui::Ui, rect: egui::Rect, value: &mut f32) {
                 .max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
                 .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
         );
-        let mut out = egui::TextEdit::singleline(&mut typing.text)
+        let mut out = crate::emoji::TextEdit::singleline(&mut typing.text)
             .id(id.with("field"))
             .frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
@@ -413,7 +413,7 @@ fn blacklist_box(ui: &mut egui::Ui, text: &mut String) {
                 // of text: without this the box grew by it at the second.)
                 ui.set_min_height(least);
                 ui.add(
-                    egui::TextEdit::multiline(text)
+                    crate::emoji::TextEdit::multiline(text)
                         .frame(egui::Frame::NONE)
                         .margin(egui::Margin::ZERO)
                         .font(medium(13.0))

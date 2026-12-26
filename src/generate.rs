@@ -223,6 +223,27 @@ impl GenFamily {
     fn fixed_fps(self) -> Option<i32> {
         (self == GenFamily::MiniMax).then_some(H3_FPS)
     }
+    /// The family as Text to Video's family picker names it: without the
+    /// "Director" its tab has ("LTX", "Wan", "MiniMax").
+    fn short(self) -> &'static str {
+        self.title().trim_end_matches(" Director")
+    }
+    /// The clip lengths a video family renders: every `step` frames from
+    /// `first` up to `last` (LTX 8k+1, Wan 4k+1, MiniMax H3 17k+5 — its open
+    /// weights were trained up to 362 frames, about 15 seconds).
+    fn frame_grid(self) -> (i32, i32, i32) {
+        match self {
+            GenFamily::MiniMax => (39, 17, 362),
+            GenFamily::Wan => (25, 4, 257),
+            _ => (25, 8, 257),
+        }
+    }
+    /// `frames` on the family's grid: the nearest length it renders.
+    fn snap_frames(self, frames: i32) -> i32 {
+        let (first, step, last) = self.frame_grid();
+        let k = ((frames.clamp(first, last) - first) as f32 / step as f32).round() as i32;
+        first + k * step
+    }
     /// This family loads a single swappable model file, so the picker can offer
     /// auto-detected installed models. SDXL swaps a full checkpoint (CheckpointLoaderSimple);
     /// Anima swaps the diffusion model (UNETLoader); LTX swaps the transformer
@@ -1645,16 +1666,15 @@ pub struct GenerateState {
     /// (`Settings::gen_uses` — the hidden count the work assistant chooses
     /// the user's usual model by).
     runs_started: u32,
-    /// Z-Image: measured height (last frame) of everything between the prompt box
-    /// and the end of the Log row. The prompt stretches by this much short of the
-    /// panel bottom, so the Log row + copy icon sit exactly on the bottom edge.
-    below_h: f32,
-    /// Video families (LTX): number of frames to render (snapped to 8k+1 in the
-    /// workflow), the playback frame rate, and whether to animate the selected
-    /// image (image-to-video) instead of pure text-to-video.
+    /// Video families: number of frames to render (on the family's grid, see
+    /// [`GenFamily::frame_grid`]) and the playback frame rate.
     frames: i32,
     fps: i32,
-    i2v: bool,
+    /// Video families: the picture the clip starts from (image-to-video;
+    /// `None`: text-to-video) and the one it ends on, for the models that
+    /// take one (see [`takes_last_frame`]).
+    first_frame: Option<PathBuf>,
+    last_frame: Option<PathBuf>,
     /// Z-Image: the reference square-edge size (px) the aspect tiles scale to, so
     /// one "Size" slider resizes every ratio at once. Unused by other families.
     size: i32,
@@ -1706,7 +1726,7 @@ impl GenerateState {
     /// (src/assistant.rs): into the prompt box, in place of what's there,
     /// and run as the Generate button runs it — with the model, size and
     /// LoRAs the view has. Why not, when it can't: it's busy, or not set up.
-    pub fn assistant_generate(&mut self, prompt: &str, ctx: &egui::Context, current_image: Option<&Path>) -> Result<(), String> {
+    pub fn assistant_generate(&mut self, prompt: &str, ctx: &egui::Context) -> Result<(), String> {
         if self.running {
             return Err(format!("{} is busy with another run.", self.family.title()));
         }
@@ -1724,7 +1744,7 @@ impl GenerateState {
             None => {}
         }
         self.prompt = prompt.to_string();
-        start_generate(self, ctx, current_image);
+        start_generate(self, ctx);
         if self.running { Ok(()) } else { Err(self.status.clone()) }
     }
 
@@ -1843,10 +1863,10 @@ impl GenerateState {
             cancel: Arc::new(AtomicBool::new(false)),
             stop_between_steps: false,
             runs_started: 0,
-            below_h: 210.0,
             frames,
             fps: DEFAULT_FPS,
-            i2v: false,
+            first_frame: None,
+            last_frame: None,
             size: DEFAULT_SIZE,
             lora_refresh_spin: None,
             prompt_rect: None,
@@ -2698,7 +2718,7 @@ fn negative_popup(ctx: &egui::Context, state: &mut GenerateState) {
                             let hint = RichText::new("blurry, low quality, watermark, extra fingers…")
                                 .font(font.clone())
                                 .color(crate::tag_manager::faint());
-                            let out = egui::TextEdit::multiline(&mut state.negative)
+                            let out = crate::emoji::TextEdit::multiline(&mut state.negative)
                                 .font(font)
                                 // Explicit: the Light theme's widget text is
                                 // white (for its blue buttons).
@@ -3681,492 +3701,12 @@ fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Render the Generate view into the right panel. `current_image` is the
-/// browser's selected file, used as the source for LTX image-to-video (None for
-/// the image families).
+/// Render the Generate view into the right panel: Text to Image for the image
+/// families, Text to Video — the same layout, with a video's own settings —
+/// for the video Directors. `current_image` is the browser's selected file,
+/// which a video's first or last frame can be taken from.
 pub fn show(ui: &mut egui::Ui, state: &mut GenerateState, current_image: Option<&Path>) {
-    // Text to Image has its own layout; what follows is the video Directors'.
-    if !state.family.is_video() {
-        image_view::show(ui, state);
-        return;
-    }
-    // The whole view is one scrollable column. Normally everything fits exactly
-    // (the prompt box is stretched so the Log row — and the log console while
-    // open — bottoms out at the panel edge); the scroll area is the fallback
-    // for short windows where the prompt's minimum height pushes content past
-    // the edge.
-    let panel_h = ui.available_height();
-    // Push the scrollbar into the card's right margin so it rides the panel
-    // edge instead of sitting on the controls (same treatment as the gallery).
-    const SCROLL_GUTTER: f32 = 12.0;
-    let mut scroll_ui = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
-    egui::ScrollArea::vertical()
-        .id_salt(state.family.title()) // per-tab scroll position
-        .auto_shrink([false, false])
-        .show(&mut scroll_ui, |ui| {
-            ui.set_max_width(ui.available_width() - SCROLL_GUTTER);
-            show_inner(ui, state, panel_h, current_image)
-        });
-}
-
-/// The view body. `fill_h` is the panel height to fill: the prompt box
-/// stretches so the content below it ends exactly at that height.
-fn show_inner(ui: &mut egui::Ui, state: &mut GenerateState, fill_h: f32, current_image: Option<&Path>) {
-    let top_y = ui.cursor().min.y;
-    sync_remote(state, ui.ctx());
-    drain_runner(state, ui.ctx());
-
-    // --- Header (title + status + orb), mirroring Pixal3D. ---
-    egui::Frame::new()
-        .fill(PANEL())
-        .stroke(egui::Stroke::new(1.0_f32, EDGE()))
-        .corner_radius(CornerRadius::same(18))
-        .inner_margin(Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            ui.set_height(40.0);
-            ui.horizontal_centered(|ui| {
-                {
-                    // A dropdown to switch model within this group — Text-to-Video
-                    // (LTX / Wan) for the video Directors, Text-to-Image (SDXL /
-                    // Anima / Flux / Z-Image) otherwise — with an arrow glyph to the
-                    // left of the model name.
-                    let options: &[GenFamily] = if state.family.is_video() {
-                        &GenFamily::VIDEO
-                    } else {
-                        &[GenFamily::Sdxl, GenFamily::Anima, GenFamily::Krea2, GenFamily::Flux, GenFamily::ZImage]
-                    };
-                    // The Settings window's dropdown pill and list.
-                    crate::settings::pill_combo(ui, "family_menu", 170.0, state.family.title(), |ui| {
-                        for &fam in options {
-                            if crate::settings::dropdown_option(ui, fam.title(), None, None, state.family == fam).clicked() {
-                                if state.family != fam {
-                                    state.family_switch = Some(fam);
-                                }
-                                ui.close();
-                            }
-                        }
-                    });
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let warming = warming_status(state, ui.ctx());
-                    let color = if state.status_err {
-                        RED
-                    } else if warming.is_some() {
-                        WARMING
-                    } else if state.running {
-                        ACCENT1()
-                    } else {
-                        GREEN
-                    };
-                    // The text keeps to the room the dropdown and the orb
-                    // (30 + the 6 before it) leave it.
-                    let orb_room = 36.0 + ui.spacing().item_spacing.x;
-                    let status = warming.as_deref().unwrap_or(&state.status);
-                    crate::settings::header_status(ui, status, color, orb_room);
-                    ui.add_space(6.0);
-                    state.orb.set_state(if state.status_err {
-                        crate::ai_orb::OrbState::Error
-                    } else if state.running {
-                        crate::ai_orb::OrbState::Thinking
-                    } else {
-                        crate::ai_orb::OrbState::Idle
-                    });
-                    state.orb.show(ui, 30.0, warming.is_some().then_some(WARMING));
-                });
-            });
-        });
-
-    ui.add_space(8.0);
-
-    // --- Setup row (or, on a Link host, where the job runs). ---
-    if let Some(host) = state.remote_host.clone() {
-        ui.horizontal(|ui| {
-            ui.set_min_height(28.0);
-            // The note first, so it keeps its place at the right; the PC's
-            // name has what's left and is cut short there (a long name ran
-            // under the note and off the panel).
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let txt = match &state.remote_catalog {
-                    None if catalog_error().is_some() => "Couldn't get its models",
-                    None => "Checking its models…",
-                    Some(c) if !c.installed => "Generation isn't set up there",
-                    Some(_) => "Its GPU and models",
-                };
-                ui.label(RichText::new(txt).color(MUTED()).size(11.0));
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(format!("Runs on {host}")).color(TEXT()).strong().size(12.5))
-                            .truncate(),
-                    )
-                    .on_hover_text("Settings → Link: this PC uses that PC's GPU and models");
-                });
-            });
-        });
-    } else {
-        ui.horizontal(|ui| {
-            let setup = egui::Button::new(RichText::new("Setup Requirements").color(Color32::WHITE))
-                .fill(Color32::from_rgb(96, 99, 105))
-                .corner_radius(crate::PILL);
-            if ui.add_enabled_ui(!state.running, |ui| ui.add_sized(egui::vec2(150.0, 28.0), setup)).inner.clicked() {
-                start_setup(state, ui.ctx());
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let txt = if is_installed() { "Installed" } else { "NVIDIA or recent AMD GPU required" };
-                ui.label(RichText::new(txt).color(MUTED()).size(11.0));
-            });
-        });
-    }
-
-    ui.add_space(8.0);
-
-    // (The model picker sits inside the prompt box footer, next to the send
-    // icon; Z-Image's LoRA picker is in the + menu there.)
-    if state.model.gated() && state.remote_host.is_none() {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.label(RichText::new("HF token (dev is gated)").color(MUTED()).size(11.0));
-            ui.add(
-                egui::Image::new(egui::include_image!("../icons/info.svg"))
-                    .fit_to_exact_size(egui::vec2(14.0, 14.0))
-                    .tint(icon_tint(MUTED())),
-            )
-            .on_hover_ui(|ui| {
-                ui.set_max_width(260.0);
-                ui.label("Flux dev is a gated model: accept its license on Hugging Face and paste a token.");
-                crate::arrow_link(ui, "Manage tokens", "https://huggingface.co/settings/tokens", None);
-            });
-            let resp = crate::settings::pill_field(
-                ui,
-                f32::INFINITY,
-                egui::TextEdit::singleline(&mut state.hf_token).password(true),
-            );
-            if resp.lost_focus() {
-                crate::pixal3d::save_hf_token(&state.hf_token);
-            }
-        });
-    }
-
-    popups(ui.ctx(), state);
-
-    ui.add_space(10.0);
-
-    let drag_over_prompt = dragging_over_prompt(ui, state);
-
-    // --- Prompt (stretched to the panel; long text scrolls inside). ---
-    // Header row: "Prompt" on the left; on the right, the drag-and-drop import
-    // hint while a file is over the box, otherwise the "custom nodes added /
-    // being used" status from the last import.
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Prompt").color(MUTED()).size(12.0));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if drag_over_prompt {
-                ui.label(RichText::new("Drop to import prompt + install its tools").color(DROP_BLUE).size(12.0));
-            } else if state.running {
-                // While installing/generating, show the live status.
-                if let Some(s) = &state.nodes_status {
-                    ui.label(RichText::new(s).color(DROP_BLUE).size(12.0));
-                }
-            } else if state.imported_workflow.is_some() {
-                // Persistent indicator: Generate will run the dropped workflow.
-                ui.label(RichText::new("⚡ Custom nodes active — using imported workflow").color(GREEN).size(12.0))
-                    .on_hover_text("Generate runs the dropped image's own ComfyUI graph (custom nodes and all).\nClear it from the + menu to use the built-in pipeline.");
-            } else if let Some(s) = &state.nodes_status {
-                ui.label(RichText::new(s).color(GREEN).size(12.0));
-            }
-        });
-    });
-    ui.add_space(2.0);
-    // Both Flux and Z-Image dress the prompt box in the "Details & Actions" panel
-    // styling (PANEL fill, rounded-22 corners, faint edge). No drop shadow: the
-    // panel's shadow paints below the box and isn't clickable, which made the
-    // textbox feel like you had to "click higher" to focus it.
-    let prompt_frame = egui::Frame::new()
-        .fill(PANEL())
-        .corner_radius(CornerRadius::same(22))
-        .inner_margin(Margin::same(12))
-        .stroke(egui::Stroke::new(1.0_f32, EDGE()));
-    // The box stretches downward so the settings + Log row below it (height
-    // measured last frame → state.below_h) bottom out exactly at the panel's
-    // edge. 24 = the prompt frame's own top+bottom inner margins.
-    let prompt_max_h = (fill_h - (ui.cursor().min.y - top_y) - state.below_h - 24.0).max(140.0);
-    // A strip at the bottom of the box is reserved for the footer buttons
-    // (+ menu / model selector / send) so prompt text never hides under them.
-    let btn_strip = 34.0;
-    // Enough rows to fill the box's visible height, so a click anywhere inside
-    // lands on the text. (egui 0.34 ignores TextEdit::min_size's height — the
-    // allocation comes from desired_rows — so the row count is the only lever.)
-    let row_h = ui.text_style_height(&egui::TextStyle::Body);
-    let prompt_rows = (((prompt_max_h - btn_strip - 4.0) / row_h).floor() as usize).max(4);
-    let prompt_resp = prompt_frame
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical()
-                .id_salt("flux_prompt")
-                .max_height(prompt_max_h - btn_strip)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    // Keep scrolling while a text selection is dragged past the edge.
-                    crate::drag_select_autoscroll(ui);
-                    // Video models are very prompt-length-sensitive — nudge toward
-                    // long, motion-describing prompts.
-                    let hint = if state.family.is_video() {
-                        "Describe the scene AND the motion, in a few detailed sentences — video models need long prompts…"
-                    } else {
-                        "a cinematic photo of…"
-                    };
-                    let out = egui::TextEdit::multiline(&mut state.prompt)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(prompt_rows)
-                        .frame(egui::Frame::NONE)
-                        .hint_text(hint)
-                        .show(ui);
-                    // Live spell-check: red squiggles + right-click suggestions.
-                    crate::spellcheck::attach(ui, &out, &mut state.prompt, &mut state.spell);
-                });
-            {
-                // Footer buttons pinned inside the box's bottom corners.
-                // Allocate an exact-height strip: a bare `with_layout` here would
-                // claim all remaining height (unbounded inside the outer scroll
-                // area) and balloon the prompt box to thousands of pixels.
-                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
-                    // "+" menu in the bottom-LEFT corner (flips to an × while
-                    // open) — home of the LoRA picker and future tools.
-                    add_menu(ui, state, true);
-
-                    // Send / stop pinned to the bottom-RIGHT corner, with the
-                    // compact model selector to their left.
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        send_or_stop(ui, state, current_image);
-                        ui.add_space(2.0);
-                        model_selector(ui, state);
-                    });
-                });
-            }
-        });
-    let after_prompt_y = ui.cursor().min.y;
-
-    prompt_drop(ui, state, prompt_resp.response.rect, drag_over_prompt);
-
-    ui.add_space(8.0);
-
-    // --- Settings. ---
-    slider(ui, "Steps", &mut state.steps, 1..=50, state.model.default_steps() as f64);
-    if state.family.has_guidance() {
-        slider(ui, "Guidance (CFG)", &mut state.cfg, 1.0..=8.0, state.model.default_cfg() as f64);
-    }
-    // Video families (LTX / Wan): length + frame rate, grouped with the sliders
-    // above the Size / aspect-ratio block. (The text/image-to-video mode toggle
-    // sits below the aspect tiles, just above the seed row.)
-    if state.family.is_video() {
-        slider(ui, "Frames", &mut state.frames, 25..=257, default_frames(state.family) as f64);
-        if state.family.fixed_fps().is_none() {
-            slider(ui, "FPS", &mut state.fps, 8..=30, DEFAULT_FPS as f64);
-        }
-    }
-    // Resolution: every family uses a single "Size" slider + quick aspect-ratio
-    // tiles (square/landscape/portrait) instead of fine Width/Height sliders — the
-    // slider scales every preset live, and one click on a tile picks the ratio.
-    // The presets are family-aware (see `aspect_dims`) so each model's landscape
-    // tile sits on its native, best-looking resolution.
-    {
-        // The Size slider scales all three presets; recompute the active dims so the
-        // current selection tracks the slider live (snapped to the family's grid).
-        let mut size = state.size;
-        ui.horizontal(|ui| {
-            ui.set_min_height(crate::slider::HEIGHT);
-            ui.label(RichText::new("Size").color(MUTED()).size(12.0));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(PillSlider::new(&mut size, 512..=2048).step_by(64.0).default_value(DEFAULT_SIZE as f64));
-            });
-        });
-        if size != state.size {
-            state.size = size;
-            let idx = aspect_idx(state.width, state.height);
-            let (w, h) = aspect_dims(state.family, idx, size);
-            state.width = w;
-            state.height = h;
-        }
-        aspect_selector(ui, state);
-    }
-    // Video families: the text/image-to-video mode toggle, above the seed row.
-    if state.family.is_video() {
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().icon_width_inner = 11.0;
-            if ui.radio(!state.i2v, "").clicked() {
-                state.i2v = false;
-            }
-            mode_label(ui, "Text", "video");
-            ui.add_space(10.0);
-            if ui.radio(state.i2v, "").clicked() {
-                state.i2v = true;
-            }
-            mode_label(ui, "Image", "video");
-        });
-        if state.i2v {
-            let txt = match current_image {
-                Some(p) if crate::is_video(p) => {
-                    "The selected file is a video — select an image to animate.".to_string()
-                }
-                Some(p) => format!(
-                    "Source: {}",
-                    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-                ),
-                None => "Select an image in the browser to animate.".to_string(),
-            };
-            ui.label(RichText::new(txt).color(MUTED()).size(11.0));
-        }
-        ui.add_space(2.0);
-    }
-    ui.horizontal(|ui| {
-        // A radio-style filled dot instead of a checkmark for the toggle.
-        // Only the inner dot is enlarged; the outer circle keeps its default size.
-        ui.spacing_mut().icon_width_inner = 11.0;
-        if ui.radio(state.randomize_seed, "").clicked() {
-            state.randomize_seed = !state.randomize_seed;
-        }
-        ui.label(RichText::new("Randomize seed").color(TEXT()).size(12.0));
-    });
-    if !state.randomize_seed {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Seed").color(MUTED()).size(12.0));
-            ui.add(egui::DragValue::new(&mut state.seed));
-        });
-    }
-
-    ui.add_space(10.0);
-
-    // Generated images appear in the left browser + centre viewer while this view
-    // is open (see ViewerApp::sync_flux_browser).
-    if !state.gen_images.is_empty() {
-        let noun = if state.family.is_video() { "video" } else { "image" };
-        ui.label(
-            RichText::new(format!(
-                "{} {noun}(s) this session — browse them on the left.",
-                state.gen_images.len()
-            ))
-            .color(MUTED())
-            .size(11.0),
-        );
-        ui.add_space(8.0);
-    }
-
-    // --- Log (collapsible). ---
-    ui.horizontal(|ui| {
-        // SVG disclosure arrow: drop-down when open, right when collapsed.
-        // `image_and_text` vertically centres the icon against the label.
-        let arrow_src = if state.show_log {
-            egui::include_image!("../icons/arrow_drop_down.svg")
-        } else {
-            egui::include_image!("../icons/arrow_right.svg")
-        };
-        // Fixed-size pill drawn by hand: the icon + label are painted centered
-        // *inside* it, so the pill never moves or resizes with the content (egui's
-        // Button auto-sizes to its content, which made it track the text).
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(46.0, 18.0), egui::Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if ui.is_rect_visible(rect) {
-            let visuals = *ui.style().interact(&resp);
-            let txt = visuals.text_color();
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(10), // pill (radius = half the 20px height)
-                visuals.weak_bg_fill,
-                visuals.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
-
-            // Lay out the "Log" label, then centre [icon | gap | text] as a group.
-            let icon = 14.0_f32;
-            let gap = 3.0_f32;
-            let galley = ui.painter().layout_no_wrap("Log".to_owned(), egui::FontId::proportional(11.0), txt);
-            let content_w = icon + gap + galley.size().x;
-            let x0 = rect.center().x - content_w / 1.7;
-            let cy = rect.center().y;
-
-            let icon_rect = egui::Rect::from_min_size(egui::pos2(x0, cy - icon / 2.0), egui::vec2(icon, icon));
-            egui::Image::new(arrow_src)
-                .tint(icon_tint(txt))
-                .paint_at(ui, icon_rect);
-            ui.painter()
-                .galley(egui::pos2(x0 + icon + gap, cy - galley.size().y / 2.0), galley, txt);
-        }
-        if resp.clicked() {
-            state.show_log = !state.show_log;
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Flash the icon green (copied) or red (failed) for ~0.9s after a click.
-            const COPY_FLASH_SECS: f32 = 0.9;
-            let flash_tint = match state.copy_flash {
-                Some((when, ok)) if when.elapsed().as_secs_f32() < COPY_FLASH_SECS => {
-                    ui.ctx().request_repaint(); // fade out smoothly / clear when done
-                    Some(if ok { GREEN } else { RED })
-                }
-                _ => None,
-            };
-            let tint = flash_tint.unwrap_or_else(|| icon_tint(MUTED()));
-            let copy_icon = egui::Image::new(egui::include_image!("../icons/copy.svg"))
-                .fit_to_exact_size(egui::vec2(16.0, 16.0))
-                .tint(tint);
-            let copy = egui::Button::image(copy_icon).frame(false);
-            let tip = match state.copy_flash {
-                Some((_, true)) if flash_tint.is_some() => "Copied!",
-                Some((_, false)) if flash_tint.is_some() => "Copy failed",
-                _ => "Copy the log",
-            };
-            if ui.add_enabled(!state.log.is_empty(), copy).on_hover_text(tip).clicked() {
-                copy_log(state);
-            }
-        });
-    });
-    if state.show_log {
-        let bg = crate::theme::console_bg();
-        egui::Frame::new()
-            .fill(bg)
-            .corner_radius(CornerRadius::same(22))
-            .inner_margin(Margin::same(10))
-            .stroke(egui::Stroke::new(1.0_f32, EDGE()))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                // Same fixed-height well as the Gelbooru downloader console:
-                // auto_shrink off so it holds its size instead of collapsing
-                // to however few lines are logged.
-                egui::ScrollArea::vertical()
-                    .max_height(120.0)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        // Keep scrolling while a text selection is dragged past the edge.
-                        crate::drag_select_autoscroll(ui);
-                        if state.log.is_empty() {
-                            ui.label(
-                                RichText::new("Log output will appear here.")
-                                    .color(MUTED())
-                                    .monospace()
-                                    .size(12.0),
-                            );
-                        } else {
-                            for l in &state.log {
-                                ui.label(RichText::new(l).color(TEXT()).monospace().size(12.0));
-                            }
-                        }
-                    });
-            });
-    }
-    // Remember how tall everything between the prompt box and the panel bottom
-    // is — the settings + Log row, plus the log console while it's open — so
-    // next frame the prompt stretches (or shrinks) to land it all exactly on
-    // the panel's bottom edge. Including the open console here is what keeps
-    // it fully on screen instead of overflowing past the edge. Both cursor
-    // reads sit one item-spacing past their widget, so the difference needs no
-    // correction.
-    let below_h = ui.cursor().min.y - after_prompt_y;
-    if (below_h - state.below_h).abs() > 0.5 {
-        // Sizing settles one frame after a layout change — repaint to get there.
-        state.below_h = below_h;
-        ui.ctx().request_repaint();
-    }
+    image_view::show(ui, state, current_image);
 }
 
 /// The status and the orb's colour while a run isn't drawing yet: orange.
@@ -4272,10 +3812,10 @@ fn dragging_over_prompt(ui: &egui::Ui, state: &GenerateState) -> bool {
     dragging_files && state.prompt_rect.is_none_or(|r| hover_pos.is_none_or(|p| r.contains(p)))
 }
 
-/// The prompt box's "+" (an × while its menu is open): the LoRA and
-/// embeddings pickers (`pickers`: Text to Image has its own, beside it), the
-/// negative prompt, and letting go of an imported workflow.
-fn add_menu(ui: &mut egui::Ui, state: &mut GenerateState, pickers: bool) {
+/// The prompt box's "+" (an × while its menu is open): the negative prompt,
+/// and letting go of an imported workflow. (The LoRAs and what goes with
+/// them have their own pill, beside it.)
+fn add_menu(ui: &mut egui::Ui, state: &mut GenerateState) {
     let menu_id = ui.id().with(("add_menu", state.family.title()));
     let open = egui::Popup::is_id_open(ui.ctx(), menu_id);
     let (icon, tip) = if open {
@@ -4291,34 +3831,6 @@ fn add_menu(ui: &mut egui::Ui, state: &mut GenerateState, pickers: bool) {
         .show(|ui| {
             ui.set_min_width(150.0);
             round_menu_rows(ui);
-            if pickers {
-                // Every selected LoRA is applied (incl. "other model"
-                // picks), so count them all.
-                let n = state.loras.iter().filter(|l| l.selected).count();
-                let label = if n > 0 { format!("LoRA ({n})") } else { "LoRA".to_string() };
-                let licon = egui::Image::new(egui::include_image!("../icons/lora.svg"))
-                    .fit_to_exact_size(egui::vec2(16.0, 16.0))
-                    .tint(icon_tint(TEXT()));
-                if ui.add(egui::Button::image_and_text(licon, RichText::new(label).size(12.0)).frame(false)).clicked() {
-                    refresh_loras(state, ui.ctx());
-                    state.show_lora_popup = true;
-                    ui.close();
-                }
-
-                // Embeddings (textual inversion): selected ones are
-                // injected into the workflow's pos/neg encoder.
-                let en = state.embeddings.iter().filter(|e| e.selected).count();
-                let elabel = if en > 0 { format!("Embeddings ({en})") } else { "Embeddings".to_string() };
-                let eicon = egui::Image::new(egui::include_image!("../icons/extension.svg"))
-                    .fit_to_exact_size(egui::vec2(16.0, 16.0))
-                    .tint(icon_tint(TEXT()));
-                if ui.add(egui::Button::image_and_text(eicon, RichText::new(elabel).size(12.0)).frame(false)).clicked() {
-                    refresh_embeddings(state, ui.ctx());
-                    state.show_embeddings_popup = true;
-                    ui.close();
-                }
-            }
-
             // Negative prompt: opens an editor popup; the text
             // is saved live and applied to the negative encoder.
             let nlabel = if state.negative.trim().is_empty() {
@@ -4329,7 +3841,15 @@ fn add_menu(ui: &mut egui::Ui, state: &mut GenerateState, pickers: bool) {
             let nicon = egui::Image::new(egui::include_image!("../icons/edit.svg"))
                 .fit_to_exact_size(egui::vec2(16.0, 16.0))
                 .tint(icon_tint(TEXT()));
-            if ui.add(egui::Button::image_and_text(nicon, RichText::new(nlabel).size(12.0)).frame(false)).clicked() {
+            // (Not for a model that samples without one: MiniMax H3 and
+            // LTX-2.3 read the prompt alone.)
+            let reads_it = state.family != GenFamily::MiniMax && state.model != GenModel::Ltx2Distilled;
+            let row = egui::Button::image_and_text(nicon, RichText::new(nlabel).size(12.0)).frame(false);
+            if ui
+                .add_enabled(reads_it, row)
+                .on_disabled_hover_text("This model doesn't read a negative prompt")
+                .clicked()
+            {
                 state.show_negative_popup = true;
                 ui.close();
             }
@@ -4359,7 +3879,7 @@ enum SendClick {
 
 /// The prompt box's send icon — its stop icon while a job runs, and nothing
 /// (a blank of its size) while there's no prompt to send.
-fn send_or_stop(ui: &mut egui::Ui, state: &mut GenerateState, current_image: Option<&Path>) -> SendClick {
+fn send_or_stop(ui: &mut egui::Ui, state: &mut GenerateState) -> SendClick {
     if state.running {
         let tip = if state.stop_between_steps { "Stop after the current step" } else { "Stop generating" };
         if round_icon_button(ui, egui::include_image!("../icons/stop.svg"), 18.0, tip, true).clicked() {
@@ -4375,29 +3895,15 @@ fn send_or_stop(ui: &mut egui::Ui, state: &mut GenerateState, current_image: Opt
         // On a Link host: what it has ready.
         let remote_ready = state.remote_host.as_ref().map(|h| remote_ready(state, h));
         let inst = remote_ready.as_ref().map_or_else(is_installed, |r| r.is_ok());
-        // Image-to-video needs a selected source *image*. After a
-        // video run the browser selects the newest output (a
-        // .webm), which ComfyUI can't use as the start frame.
-        let src_is_video = current_image.is_some_and(crate::is_video);
-        let needs_img =
-            state.family.is_video() && state.i2v && (current_image.is_none() || src_is_video);
-        let ready = inst && !needs_img;
+        let ready = inst;
         let not_ready = match &remote_ready {
             Some(Err(why)) => why.clone(),
             _ => "Run Setup Requirements first".to_string(),
         };
-        let tip = if !inst {
-            not_ready.as_str()
-        } else if needs_img && src_is_video {
-            "The selected file is a video — select an image to animate"
-        } else if needs_img {
-            "Select an image in the browser first"
-        } else {
-            "Generate"
-        };
+        let tip = if !inst { not_ready.as_str() } else { "Generate" };
         if round_icon_button(ui, egui::include_image!("../icons/send.svg"), 18.0, tip, ready).clicked() {
             if ready {
-                start_generate(state, ui.ctx(), current_image);
+                start_generate(state, ui.ctx());
             } else if !inst && remote_ready.is_none() {
                 return SendClick::NotSetUp;
             }
@@ -4467,158 +3973,11 @@ fn copy_log(state: &mut GenerateState) {
     state.copy_flash = Some((std::time::Instant::now(), ok));
 }
 
-/// The model list: the family's built-in models, then (for the families that
-/// load one swappable file) the installed checkpoints found on disk and the
-/// switch that shows the other families' ones. `short` leaves out what the
-/// Text to Image bar says beside the list: the family's name goes from each
-/// built-in model's, and its size is the row's note.
-fn model_list(ui: &mut egui::Ui, state: &mut GenerateState) {
-    // Built-in (downloadable) model variants. Selecting one clears any
-    // custom-checkpoint override.
-    for &m in GenModel::all_for(state.family) {
-        let selected = state.checkpoint.is_none() && state.model == m;
-        let missing_on_host = match (&state.remote_host, &state.remote_catalog) {
-            (Some(host), Some(cat)) if !cat.ready.contains(&m) => Some(format!("not set up on {host}")),
-            _ => None,
-        };
-        if crate::settings::dropdown_option(ui, m.label(), None, missing_on_host.as_deref(), selected).clicked() {
-            state.model = m;
-            state.checkpoint = None;
-            state.steps = m.default_steps();
-            state.cfg = m.default_cfg();
-            ui.close();
-        }
-    }
-
-    // Auto-detected installed checkpoints, filtered to this family (like
-    // the LoRA picker). Only families that load a single swappable
-    // checkpoint show this section.
-    if state.family.uses_checkpoint_picker() {
-        let family = state.family;
-        let show_other = state.show_other_ckpts;
-        let sel = state.checkpoint.clone();
-        // Partition into compatible (this family / unknown) vs off-family.
-        // Owned copies so the list isn't borrowed while we mutate `state`.
-        let mut compatible: Vec<(String, LoraBase)> = Vec::new();
-        let mut others: Vec<(String, LoraBase)> = Vec::new();
-        let base_files = family.builtin_ckpt_files();
-        for c in &state.checkpoints {
-            // The built-in base(s) are already listed above — don't duplicate.
-            if base_files.contains(&c.file.as_str()) {
-                continue;
-            }
-            if c.base.matches(family) || c.base == LoraBase::Unknown {
-                compatible.push((c.file.clone(), c.base));
-            } else {
-                others.push((c.file.clone(), c.base));
-            }
-        }
-
-        let mut pick: Option<String> = None;
-        if !compatible.is_empty() || (!others.is_empty() && show_other) {
-            ui.separator();
-            ui.label(RichText::new("Installed checkpoints").color(MUTED()).size(11.0));
-        }
-        for (file, _) in &compatible {
-            let selected = sel.as_deref() == Some(file.as_str());
-            if crate::settings::dropdown_option(ui, ckpt_display_name(file), None, None, selected).clicked() {
-                pick = Some(file.clone());
-            }
-        }
-        if show_other {
-            for (file, base) in &others {
-                let selected = sel.as_deref() == Some(file.as_str());
-                let resp =
-                    crate::settings::dropdown_option(ui, ckpt_display_name(file), None, Some(base.label()), selected);
-                if resp.clicked() {
-                    pick = Some(file.clone());
-                }
-            }
-        }
-        if let Some(file) = pick {
-            // A custom checkpoint runs through the family's default model
-            // node config; keep that model's default steps/cfg.
-            let m = family.default_model();
-            state.model = m;
-            state.steps = m.default_steps();
-            state.cfg = m.default_cfg();
-            state.checkpoint = Some(file);
-            ui.close();
-        }
-
-        if !others.is_empty() {
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.add_space(8.0);
-                ui.label(RichText::new("Show other-family checkpoints").color(TEXT()).size(12.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(4.0);
-                    crate::settings::switch(ui, &mut state.show_other_ckpts);
-                });
-            });
-        }
-    }
-}
-
 /// Round the hover highlight of menu rows (egui's default is square).
 fn round_menu_rows(ui: &mut egui::Ui) {
     let radius = CornerRadius::same(6);
     ui.visuals_mut().widgets.inactive.corner_radius = radius;
     ui.visuals_mut().widgets.hovered.corner_radius = radius;
-}
-
-/// Compact model selector for the prompt-box footer: the model name (truncated
-/// with … past 150px — hover shows the full name) plus an up/down chevron.
-/// Clicking opens the model list in a rounded-22 popup above the footer.
-fn model_selector(ui: &mut egui::Ui, state: &mut GenerateState) {
-    // When an installed checkpoint is selected, the footer shows its (extension-
-    // stripped) filename; otherwise the built-in model's label.
-    let full: String = match &state.checkpoint {
-        Some(f) => ckpt_display_name(f).to_string(),
-        None => state.model.label().to_string(),
-    };
-    let menu_id = ui.id().with(("model_menu", state.family.title()));
-    let open = egui::Popup::is_id_open(ui.ctx(), menu_id);
-
-    // Auto-detect installed checkpoints once each time the picker opens (cheap
-    // header reads), so newly-downloaded checkpoints show up without a restart.
-    if state.family.uses_checkpoint_picker() && open && !state.ckpt_menu_was_open {
-        refresh_checkpoints(state);
-    }
-    state.ckpt_menu_was_open = open;
-
-    let mut job = egui::text::LayoutJob::simple_singleline(full.clone(), egui::FontId::proportional(12.0), TEXT());
-    job.wrap = egui::text::TextWrapping::truncate_at_width(150.0);
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let (arrow, gap) = (14.0, 2.0);
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(galley.size().x + gap + arrow, 28.0), egui::Sense::click());
-    let resp = resp.on_hover_text(full).on_hover_cursor(egui::CursorIcon::PointingHand);
-    if ui.is_rect_visible(rect) {
-        let text_pos = egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0);
-        ui.painter().galley(text_pos, galley, TEXT());
-        let arrow_src = if open {
-            egui::include_image!("../icons/arrow_up.svg")
-        } else {
-            egui::include_image!("../icons/arrow_down.svg")
-        };
-        let arrow_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.right() - arrow / 2.0, rect.center().y),
-            egui::vec2(arrow, arrow),
-        );
-        egui::Image::new(arrow_src).tint(icon_tint(MUTED())).paint_at(ui, arrow_rect);
-    }
-    egui::Popup::menu(&resp)
-        .id(menu_id)
-        .align(egui::RectAlign::TOP_END)
-        .frame(crate::settings::dropdown_frame())
-        .show(|ui| {
-            // Fixed: the rows fill the list's width, so an open-ended one
-            // stretched across the window.
-            ui.set_width(260.0);
-            ui.spacing_mut().item_spacing.y = 3.0;
-            model_list(ui, state);
-        });
 }
 
 /// A checkpoint's display name: the filename with its `.safetensors` / `.ckpt`
@@ -4722,85 +4081,6 @@ fn aspect_dims(family: GenFamily, idx: usize, size: i32) -> (i32, i32) {
     }
 }
 
-/// Resolution picker: three equal-width tiles (square / landscape / portrait)
-/// replacing the Width/Height sliders. Each shows its live pixel size (scaled by
-/// the Size slider, family-aware via `aspect_dims`) and sets the dimensions on
-/// click; the tile matching the current orientation is highlighted with the
-/// accent border.
-fn aspect_selector(ui: &mut egui::Ui, state: &mut GenerateState) {
-    let tiles = [
-        (egui::include_image!("../icons/square.svg"), "Square"),
-        (egui::include_image!("../icons/landscape.svg"), "Landscape"),
-        (egui::include_image!("../icons/portrait.svg"), "Portrait"),
-    ];
-    let active = aspect_idx(state.width, state.height);
-
-    ui.label(RichText::new("Aspect ratio").color(MUTED()).size(12.0));
-    ui.add_space(4.0);
-    ui.columns(3, |cols| {
-        for (i, (icon, label)) in tiles.into_iter().enumerate() {
-            let (w, h) = aspect_dims(state.family, i, state.size);
-            if aspect_tile(&mut cols[i], icon, label, &format!("{w}×{h}"), i == active) {
-                state.width = w;
-                state.height = h;
-            }
-        }
-    });
-}
-
-/// One aspect-ratio tile: a card-framed icon + label + live `dims` text that
-/// highlights when active (same accent treatment as the LoRA cards). Returns true
-/// on click.
-fn aspect_tile(ui: &mut egui::Ui, icon: egui::ImageSource<'_>, label: &str, dims: &str, selected: bool) -> bool {
-    let (fill, stroke) = if selected {
-        (lerp_color(PANEL(), ACCENT1(), 0.14), egui::Stroke::new(2.0_f32, ACCENT1()))
-    } else {
-        (PANEL(), egui::Stroke::new(1.0_f32, EDGE()))
-    };
-    let inner = egui::Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(8, 10))
-        .stroke(stroke)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                let col = if selected { TEXT() } else { MUTED() };
-                ui.add(
-                    egui::Image::new(icon)
-                        .fit_to_exact_size(egui::vec2(26.0, 26.0))
-                        .tint(icon_tint(col)),
-                );
-                ui.add_space(3.0);
-                ui.label(RichText::new(label).color(col).size(11.0));
-                ui.label(RichText::new(dims).color(MUTED()).size(9.5));
-            });
-        });
-    let resp = inner.response.interact(egui::Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
-}
-
-/// Label + right-aligned slider row, its notch at `default`; works for both
-/// the f32 and i32 settings.
-fn slider<N: egui::emath::Numeric>(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut N,
-    range: std::ops::RangeInclusive<N>,
-    default: f64,
-) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(crate::slider::HEIGHT);
-        ui.label(RichText::new(label).color(MUTED()).size(12.0));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(PillSlider::new(value, range).default_value(default));
-        });
-    });
-}
-
 /// A family's default clip length (snapped to each model's stride later). Wan
 /// 2.2 5B at its native 1280×704 is heavy (~45 s/step on a 16 GB laptop), so
 /// it defaults to a short 2-second clip (49 = 4·12+1) for a fast first run;
@@ -4812,21 +4092,6 @@ fn default_frames(family: GenFamily) -> i32 {
         GenFamily::MiniMax => 73,
         _ => 97,
     }
-}
-
-/// A "<from> → <to>" mode label using the arrow_right_alt SVG glyph in place of a
-/// literal "→" (e.g. "Text → video"). Rendered inline with tight spacing.
-fn mode_label(ui: &mut egui::Ui, from: &str, to: &str) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(RichText::new(from).color(TEXT()).size(12.0));
-        ui.add(
-            egui::Image::new(egui::include_image!("../icons/arrow_right_alt.svg"))
-                .fit_to_exact_size(egui::vec2(16.0, 14.0))
-                .tint(TEXT()),
-        );
-        ui.label(RichText::new(to).color(TEXT()).size(12.0));
-    });
 }
 
 /// Set while Setup, a drag-drop import or a ComfyUI update installs into the
@@ -5317,12 +4582,27 @@ static SERVER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex:
 /// queue is idle. Cleared whenever a fresh server process is launched.
 static SERVER_RESTART_PENDING: AtomicBool = AtomicBool::new(false);
 
-fn start_generate(state: &mut GenerateState, ctx: &egui::Context, cur_image: Option<&Path>) {
-    // Image-to-video needs an image: after a video run the browser selects the
-    // newest output (a .webm), which would otherwise be uploaded as the start
-    // frame and fail inside ComfyUI.
-    if state.family.is_video() && state.i2v && cur_image.is_some_and(crate::is_video) {
-        state.status = "The selected file is a video — select an image to animate".into();
+fn start_generate(state: &mut GenerateState, ctx: &egui::Context) {
+    // The frames a video starts from and ends on, for the models that take
+    // them: each must still be there to send.
+    let video = state.family.is_video();
+    let first = state.first_frame.clone().filter(|_| video);
+    let last = state.last_frame.clone().filter(|_| video && takes_last_frame(state.family, state.checkpoint.as_deref()));
+    for (which, frame) in [("first", &first), ("last", &last)] {
+        if let Some(path) = frame
+            && !crate::archive::is_entry(path)
+            && !path.is_file()
+        {
+            state.status = format!("The {which} frame's picture is gone — choose it again");
+            state.status_err = true;
+            return;
+        }
+    }
+    // A LoRA training run is planned for the whole graphics card: an image
+    // model loaded beside it would run both out of memory. (A job that runs
+    // on a Link host doesn't touch this PC's card.)
+    if remote(state.family).is_none() && crate::train::krea2::training_in_progress() {
+        state.status = "A LoRA is training on this PC's graphics card — generate when it finishes, or stop it in Settings → AI Training".into();
         state.status_err = true;
         return;
     }
@@ -5350,8 +4630,6 @@ fn start_generate(state: &mut GenerateState, ctx: &egui::Context, cur_image: Opt
     } else {
         state.seed
     };
-    // Image-to-video uses the currently-selected image as the first frame.
-    let i2v = state.family.is_video() && state.i2v;
     let job = GenJob {
         model: state.model,
         prompt: state.prompt.clone(),
@@ -5375,8 +4653,9 @@ fn start_generate(state: &mut GenerateState, ctx: &egui::Context, cur_image: Opt
         negative: state.negative.clone(),
         frames: state.frames,
         fps: state.fps,
-        i2v,
-        src_image: if i2v { cur_image.map(|p| p.to_path_buf()) } else { None },
+        i2v: first.is_some(),
+        src_image: first,
+        end_image: last,
         imported_workflow: state.imported_workflow.clone(),
         out_dir: None,
         remote: false,
@@ -6247,9 +5526,12 @@ struct GenJob {
     /// Video (LTX): frame count + playback rate.
     frames: i32,
     fps: i32,
-    /// Video (LTX): animate `src_image` (image-to-video) instead of text-to-video.
+    /// Video: animate `src_image` (image-to-video) instead of text-to-video.
     i2v: bool,
     src_image: Option<PathBuf>,
+    /// Video: the picture the clip ends on, for the models that take one
+    /// (with or without a first one).
+    end_image: Option<PathBuf>,
     /// An imported ComfyUI API graph to run verbatim (with prompt/negative/seed
     /// swapped in) instead of the built-in pipeline. `None` = built-in.
     imported_workflow: Option<String>,
@@ -6431,9 +5713,10 @@ fn run_generate(job: GenJob, tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context, 
     // unified graph also needs *a* valid image for text-to-video (it's bypassed),
     // so upload a neutral blank in that case.
     let mut image_name: Option<String> = None;
-    // A Link device's start image, removed from ComfyUI's input folder when
-    // the job ends (however it ends).
+    // A Link device's start image (and its end image), removed from ComfyUI's
+    // input folder when the job ends (however it ends).
     let forget_input = ForgetComfyFile::new(&comfy, "input");
+    let forget_end = ForgetComfyFile::new(&comfy, "input");
     let ltx2 = job.model == GenModel::Ltx2Distilled;
     if job.i2v {
         if let Some(src) = &job.src_image {
@@ -6463,6 +5746,24 @@ fn run_generate(job: GenJob, tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context, 
             }
         }
     }
+    // The picture the clip ends on.
+    let mut end_name: Option<String> = None;
+    if let Some(end) = &job.end_image {
+        status("Uploading the last frame…");
+        match upload_image(&agent, end) {
+            Ok(name) => {
+                send(format!("== Uploaded {name}"));
+                if job.remote {
+                    forget_end.set("", &name);
+                }
+                end_name = Some(name);
+            }
+            Err(e) => {
+                send(format!("ERROR: last-frame upload failed: {e}"));
+                return false;
+            }
+        }
+    }
 
     // Queue the workflow. Scope `http_status_as_error(false)` to THIS request so a
     // 4xx returns a readable body instead of a bare status code — ComfyUI puts the
@@ -6484,7 +5785,7 @@ fn run_generate(job: GenJob, tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context, 
                 None => crate::sd_metadata::parse_comfy_json(graph).unwrap_or(serde_json::Value::Null),
             }
         }
-        None => build_workflow(&job, image_name.as_deref()),
+        None => build_workflow(&job, image_name.as_deref(), end_name.as_deref()),
     };
     let body = serde_json::json!({ "prompt": wf, "client_id": "clarity-tagflow" }).to_string();
     let resp = match agent
@@ -6724,7 +6025,12 @@ impl Drop for ForgetComfyFile {
 /// Upload an image file to ComfyUI's input dir so a LoadImage node can reference
 /// it by the returned name. Used for LTX image-to-video.
 fn upload_image(agent: &ureq::Agent, path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    // (A picture inside a zip is read out of it.)
+    let bytes = if crate::archive::is_entry(path) {
+        crate::archive::read(path).map_err(|e| e.to_string())?
+    } else {
+        std::fs::read(path).map_err(|e| e.to_string())?
+    };
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -6874,17 +6180,31 @@ fn add_png_text(png: &[u8], keyword: &str, text: &str) -> Vec<u8> {
     out
 }
 
+/// The model takes a picture to end the clip on: MiniMax H3 and LTX do, and
+/// Wan's 14B models picked from the Model list (`checkpoint`) — the built-in
+/// Wan 2.2 5B takes a first frame only.
+fn takes_last_frame(family: GenFamily, checkpoint: Option<&str>) -> bool {
+    match family {
+        GenFamily::MiniMax | GenFamily::Ltx => true,
+        GenFamily::Wan => checkpoint.is_some(),
+        _ => false,
+    }
+}
+
 /// Build the ComfyUI API workflow for the job's model family. `image_name` is the
-/// server-side filename of an uploaded source image (LTX image-to-video only).
-fn build_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
+/// server-side filename of an uploaded source image (image-to-video: the first
+/// frame) and `end_name` that of the picture the clip ends on (the models of
+/// [`takes_last_frame`]).
+fn build_workflow(job: &GenJob, image_name: Option<&str>, end_name: Option<&str>) -> serde_json::Value {
+    let end_name = end_name.filter(|_| takes_last_frame(job.model.family(), job.checkpoint.as_deref()));
     match job.model {
-        GenModel::Ltx2Distilled => ltx2_workflow(job, image_name),
+        GenModel::Ltx2Distilled => ltx2_workflow(job, image_name, end_name),
         _ => match job.model.family() {
             GenFamily::Flux => flux_workflow(job),
             GenFamily::ZImage => zimage_workflow(job),
-            GenFamily::Ltx => ltx_workflow(job, image_name),
-            GenFamily::Wan => wan_workflow(job, image_name),
-            GenFamily::MiniMax => minimax_workflow(job, image_name),
+            GenFamily::Ltx => ltx_workflow(job, image_name, end_name),
+            GenFamily::Wan => wan_workflow(job, image_name, end_name),
+            GenFamily::MiniMax => minimax_workflow(job, image_name, end_name),
             GenFamily::Sdxl => sdxl_workflow(job),
             GenFamily::Anima => anima_workflow(job),
             GenFamily::Krea2 => krea2_workflow(job),
@@ -7059,7 +6379,10 @@ fn sdxl_workflow(job: &GenJob) -> serde_json::Value {
 /// unified t2v/i2v graph: `LTXVImgToVideoInplace.bypass` controls whether the
 /// LoadImage source is used (t2v bypasses it but still needs *a* valid image).
 /// Selected LoRAs chain in model-only (nodes 600+) ahead of both CFGGuiders.
-fn ltx2_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
+/// A last frame (`end_name`) is a keyframe guide at the clip's end in both
+/// stages: LTXVAddGuide ahead of each sampler, LTXVCropGuides after it (the
+/// guide rides on the end of the latent and comes off before the next step).
+fn ltx2_workflow(job: &GenJob, image_name: Option<&str>, end_name: Option<&str>) -> serde_json::Value {
     let mut wf: serde_json::Value =
         serde_json::from_str(include_str!("../assets/ltx2_workflow.json")).expect("valid ltx2 template");
     let obj = wf.as_object_mut().unwrap();
@@ -7118,6 +6441,35 @@ fn ltx2_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
     }
     set(obj, "316", "model", model_ref.clone()); // stage 1 (base AV sampling)
     set(obj, "284", "model", model_ref); // stage 2 (upscaled refine)
+
+    if let Some(end) = end_name {
+        let guide = |positive: serde_json::Value, negative: serde_json::Value, latent: serde_json::Value| {
+            json!({"class_type": "LTXVAddGuide", "inputs": {
+                "positive": positive, "negative": negative, "vae": ["318", 2], "latent": latent,
+                "image": ["700", 0], "frame_idx": -1, "strength": 1.0
+            }})
+        };
+        obj.insert("700".into(), json!({"class_type": "LoadImage", "inputs": {"image": end}}));
+        // Stage 1: on the base latent, after the first frame is laid in.
+        obj.insert("701".into(), guide(json!(["306", 0]), json!(["306", 1]), json!(["298", 0])));
+        set(obj, "316", "positive", json!(["701", 0]));
+        set(obj, "316", "negative", json!(["701", 1]));
+        set(obj, "321", "video_latent", json!(["701", 2]));
+        // Between the stages the template's own LTXVCropGuides (286) takes
+        // the guide off again: the upscaler has the latent without it.
+        set(obj, "286", "positive", json!(["701", 0]));
+        set(obj, "286", "negative", json!(["701", 1]));
+        set(obj, "289", "samples", json!(["286", 2]));
+        // Stage 2: on the upscaled latent, and off again before the decode.
+        obj.insert("702".into(), guide(json!(["286", 0]), json!(["286", 1]), json!(["290", 0])));
+        set(obj, "284", "positive", json!(["702", 0]));
+        set(obj, "284", "negative", json!(["702", 1]));
+        set(obj, "280", "video_latent", json!(["702", 2]));
+        obj.insert("703".into(), json!({"class_type": "LTXVCropGuides", "inputs": {
+            "positive": ["702", 0], "negative": ["702", 1], "latent": ["311", 0]
+        }}));
+        set(obj, "317", "samples", json!(["703", 2]));
+    }
     wf
 }
 
@@ -7127,8 +6479,10 @@ fn ltx2_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
 /// from the uploaded image (i2v); LTXVConditioning sets frame rate; LTXVScheduler +
 /// KSamplerSelect drive SamplerCustom. Stage 2 (the key to sharp output):
 /// LTXVLatentUpsampler ×2 + a short refine SamplerCustom, then VAEDecode →
-/// SaveWEBM (.webm). Selected LoRAs chain in model-only.
-fn ltx_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
+/// SaveWEBM (.webm). Selected LoRAs chain in model-only. A last frame
+/// (`end_name`) is a keyframe guide at the clip's end (LTXVAddGuide), taken
+/// off the latent again (LTXVCropGuides) before the upscale.
+fn ltx_workflow(job: &GenJob, image_name: Option<&str>, end_name: Option<&str>) -> serde_json::Value {
     use serde_json::json;
     // LTX constraints: latent length must be 8k+1; width/height multiples of 32.
     let length = (((job.frames - 1).max(8) / 8) * 8) + 1;
@@ -7187,6 +6541,16 @@ fn ltx_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
     obj.insert("7".into(), json!({"class_type": "LTXVConditioning", "inputs": {
         "positive": pos_in, "negative": neg_in, "frame_rate": fps
     }}));
+    // The last frame, as a guide on the end of the latent.
+    let (mut pos, mut neg, mut latent_ref) = (json!(["7", 0]), json!(["7", 1]), latent_ref);
+    if let Some(end) = end_name {
+        obj.insert("30".into(), json!({"class_type": "LoadImage", "inputs": {"image": end}}));
+        obj.insert("31".into(), json!({"class_type": "LTXVAddGuide", "inputs": {
+            "positive": pos, "negative": neg, "vae": vae_ref, "latent": latent_ref,
+            "image": ["30", 0], "frame_idx": -1, "strength": 1.0
+        }}));
+        (pos, neg, latent_ref) = (json!(["31", 0]), json!(["31", 1]), json!(["31", 2]));
+    }
     // Stage 1: sample at the base resolution.
     obj.insert("8".into(), json!({"class_type": "LTXVScheduler", "inputs": {
         "steps": job.steps, "max_shift": 2.05, "base_shift": 0.95, "stretch": true,
@@ -7195,9 +6559,18 @@ fn ltx_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
     obj.insert("9".into(), json!({"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}}));
     obj.insert("11".into(), json!({"class_type": "SamplerCustom", "inputs": {
         "model": model_ref, "add_noise": true, "noise_seed": job.seed, "cfg": job.guidance,
-        "positive": ["7", 0], "negative": ["7", 1], "sampler": ["9", 0], "sigmas": ["8", 0],
+        "positive": pos, "negative": neg, "sampler": ["9", 0], "sigmas": ["8", 0],
         "latent_image": latent_ref
     }}));
+    // (The guide comes off before the upscale: the refine pass keeps what
+    // stage 1 drew of it.)
+    let mut sampled = json!(["11", 0]);
+    if end_name.is_some() {
+        obj.insert("32".into(), json!({"class_type": "LTXVCropGuides", "inputs": {
+            "positive": pos, "negative": neg, "latent": sampled
+        }}));
+        (pos, neg, sampled) = (json!(["32", 0]), json!(["32", 1]), json!(["32", 2]));
+    }
 
     // Stage 2: LTX spatial latent upscaler (×2) + a short refine pass. This is the
     // key to sharp video — single-pass LTX is soft/blurry. The refine pass denoises
@@ -7207,7 +6580,7 @@ fn ltx_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
         "model_name": "ltxv-spatial-upscaler-0.9.7.safetensors"
     }}));
     obj.insert("21".into(), json!({"class_type": "LTXVLatentUpsampler", "inputs": {
-        "samples": ["11", 0], "upscale_model": ["20", 0], "vae": vae_ref
+        "samples": sampled, "upscale_model": ["20", 0], "vae": vae_ref
     }}));
     obj.insert("22".into(), json!({"class_type": "LTXVScheduler", "inputs": {
         "steps": job.steps, "max_shift": 2.05, "base_shift": 0.95, "stretch": true,
@@ -7216,7 +6589,7 @@ fn ltx_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
     obj.insert("23".into(), json!({"class_type": "SplitSigmasDenoise", "inputs": {"sigmas": ["22", 0], "denoise": 0.4}}));
     obj.insert("24".into(), json!({"class_type": "SamplerCustom", "inputs": {
         "model": model_ref, "add_noise": true, "noise_seed": job.seed, "cfg": job.guidance,
-        "positive": ["7", 0], "negative": ["7", 1], "sampler": ["9", 0], "sigmas": ["23", 1],
+        "positive": pos, "negative": neg, "sampler": ["9", 0], "sigmas": ["23", 1],
         "latent_image": ["21", 0]
     }}));
     obj.insert("12".into(), json!({"class_type": "VAEDecode", "inputs": {"samples": ["24", 0], "vae": vae_ref}}));
@@ -7235,7 +6608,7 @@ fn ltx_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
 /// comes from Wan22ImageToVideoLatent — its optional `start_image` makes the SAME
 /// node do text-to-video (omitted) or image-to-video (the uploaded frame). A
 /// single KSampler (uni_pc / simple, 20 steps, cfg 5) → VAEDecode → SaveWEBM.
-fn wan_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
+fn wan_workflow(job: &GenJob, image_name: Option<&str>, end_name: Option<&str>) -> serde_json::Value {
     use serde_json::json;
     // Wan constraints: latent length must be 4k+1; width/height multiples of 32.
     let length = (((job.frames - 1).max(4) / 4) * 4) + 1;
@@ -7248,7 +6621,7 @@ fn wan_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
     // Wan 2.1 VAE and the WanImageToVideo latent node (which folds the start frame
     // into the conditioning) instead of the 5B's wan2.2_vae + Wan22ImageToVideoLatent.
     if let Some(ckpt) = job.checkpoint.as_deref() {
-        return wan14b_workflow(job, image_name, ckpt, width, height, length, fps);
+        return wan14b_workflow(job, image_name, end_name, ckpt, width, height, length, fps);
     }
 
     let mut wf = json!({
@@ -7336,8 +6709,9 @@ fn h3_canvas(width: i32, height: i32) -> (i32, i32) {
 /// image-to-video. No negative prompt and no CFG: a BasicGuider on the prompt
 /// alone, sampled by SamplerCustomAdvanced (res_multistep / simple). The one
 /// latent is decoded twice — pictures and sound — and CreateVideo + SaveVideo
-/// write an .mp4 at the model's 24 fps.
-fn minimax_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value {
+/// write an .mp4 at the model's 24 fps. Its optional `last_frame` (`end_name`)
+/// is the picture the clip ends on, with or without a first one.
+fn minimax_workflow(job: &GenJob, image_name: Option<&str>, end_name: Option<&str>) -> serde_json::Value {
     use serde_json::json;
     let (width, height) = h3_canvas(job.width, job.height);
     let length = h3_length(job.frames);
@@ -7385,6 +6759,10 @@ fn minimax_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value
         obj.insert("6".into(), json!({"class_type": "LoadImage", "inputs": {"image": name}}));
         h3["first_frame"] = json!(["6", 0]);
     }
+    if let Some(end) = end_name {
+        obj.insert("16".into(), json!({"class_type": "LoadImage", "inputs": {"image": end}}));
+        h3["last_frame"] = json!(["16", 0]);
+    }
     obj.insert("5".into(), json!({"class_type": "MiniMaxH3ImageToVideo", "inputs": h3}));
 
     obj.insert("7".into(), json!({"class_type": "RandomNoise", "inputs": {"noise_seed": job.seed}}));
@@ -7413,9 +6791,13 @@ fn minimax_workflow(job: &GenJob, image_name: Option<&str>) -> serde_json::Value
 /// conditioning AND emits the empty latent (so it does both t2v — no start_image —
 /// and i2v), returning [positive, negative, latent]; a single KSampler
 /// (uni_pc / simple) → VAEDecode → SaveWEBM. Model-side LoRAs chain in as for 5B.
+/// With a last frame (`end_name`) the node is WanFirstLastFrameToVideo, which
+/// takes the same things and an `end_image` — with or without a first frame.
+#[allow(clippy::too_many_arguments)]
 fn wan14b_workflow(
     job: &GenJob,
     image_name: Option<&str>,
+    end_name: Option<&str>,
     ckpt: &str,
     width: i32,
     height: i32,
@@ -7463,7 +6845,15 @@ fn wan14b_workflow(
             obj.insert("8".into(), json!({"class_type": "LoadImage", "inputs": {"image": name}}));
             wi2v["start_image"] = json!(["8", 0]);
         }
-    obj.insert("7".into(), json!({"class_type": "WanImageToVideo", "inputs": wi2v}));
+    let node = match end_name {
+        Some(end) => {
+            obj.insert("12".into(), json!({"class_type": "LoadImage", "inputs": {"image": end}}));
+            wi2v["end_image"] = json!(["12", 0]);
+            "WanFirstLastFrameToVideo"
+        }
+        None => "WanImageToVideo",
+    };
+    obj.insert("7".into(), json!({"class_type": node, "inputs": wi2v}));
 
     obj.insert("9".into(), json!({"class_type": "KSampler", "inputs": {
         "model": ["6", 0], "positive": ["7", 0], "negative": ["7", 1], "latent_image": ["7", 2],
@@ -8244,6 +7634,7 @@ mod ltx2_resolution_tests {
             fps: 24,
             i2v,
             src_image: None,
+            end_image: None,
             imported_workflow: None,
             out_dir: None,
             remote: false,
@@ -8261,7 +7652,7 @@ mod ltx2_resolution_tests {
     /// produce a taller-than-wide latent and matching image-resize.
     #[test]
     fn portrait_job_yields_portrait_latent() {
-        let wf = ltx2_workflow(&job(704, 1280, true), Some("example.png"));
+        let wf = ltx2_workflow(&job(704, 1280, true), Some("example.png"), None);
         let (bw, bh) = dims(&wf, "297", "width", "height");
         assert!(bh > bw, "base latent should be portrait, got {bw}x{bh}");
         let (fw, fh) = dims(&wf, "292", "resize_type.width", "resize_type.height");
@@ -8274,9 +7665,236 @@ mod ltx2_resolution_tests {
     /// doesn't regress the (default) landscape render.
     #[test]
     fn landscape_job_matches_native_template() {
-        let wf = ltx2_workflow(&job(1280, 704, false), None);
+        let wf = ltx2_workflow(&job(1280, 704, false), None, None);
         assert_eq!(dims(&wf, "297", "width", "height"), (640, 352));
         assert_eq!(dims(&wf, "292", "resize_type.width", "resize_type.height"), (1280, 704));
+    }
+}
+
+#[cfg(test)]
+mod last_frame_tests {
+    use super::*;
+
+    fn job(model: GenModel, i2v: bool) -> GenJob {
+        GenJob {
+            model,
+            prompt: "a cat walks to the door".into(),
+            steps: 20,
+            guidance: 3.0,
+            width: 1280,
+            height: 704,
+            seed: 1,
+            checkpoint: None,
+            loras: Vec::new(),
+            pos_embeds: String::new(),
+            neg_embeds: String::new(),
+            negative: String::new(),
+            frames: 73,
+            fps: 24,
+            i2v,
+            src_image: None,
+            end_image: None,
+            imported_workflow: None,
+            out_dir: None,
+            remote: false,
+        }
+    }
+
+    /// Every link in a workflow names a node that's in it.
+    fn assert_wired(wf: &serde_json::Value) {
+        let nodes = wf.as_object().unwrap();
+        for (id, node) in nodes {
+            for (key, input) in node["inputs"].as_object().unwrap() {
+                if let Some([from, _]) = input.as_array().map(Vec::as_slice)
+                    && let Some(from) = from.as_str()
+                {
+                    assert!(nodes.contains_key(from), "{id}.{key} is wired to {from}, which isn't there");
+                }
+            }
+        }
+    }
+
+    /// The nodes of a class, by id.
+    fn of_class<'a>(wf: &'a serde_json::Value, class: &str) -> Vec<(&'a str, &'a serde_json::Value)> {
+        wf.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, n)| n["class_type"] == class)
+            .map(|(id, n)| (id.as_str(), &n["inputs"]))
+            .collect()
+    }
+
+    /// The node an input is wired to.
+    fn from<'a>(wf: &'a serde_json::Value, input: &serde_json::Value) -> &'a serde_json::Value {
+        &wf[input[0].as_str().expect("a link")]
+    }
+
+    #[test]
+    fn which_models_end_on_a_picture() {
+        assert!(takes_last_frame(GenFamily::MiniMax, None));
+        assert!(takes_last_frame(GenFamily::Ltx, None));
+        assert!(!takes_last_frame(GenFamily::Wan, None), "the built-in 5B takes a first frame only");
+        assert!(takes_last_frame(GenFamily::Wan, Some("wan2.2_i2v_14B.safetensors")));
+        assert!(!takes_last_frame(GenFamily::Sdxl, None));
+    }
+
+    /// MiniMax H3's node takes the last frame itself, with or without a
+    /// first one.
+    #[test]
+    fn minimax_ends_on_the_last_frame() {
+        let wf = build_workflow(&job(GenModel::MiniMaxH3, false), None, Some("end.png"));
+        assert_wired(&wf);
+        let (_, h3) = of_class(&wf, "MiniMaxH3ImageToVideo")[0];
+        assert!(h3.get("first_frame").is_none());
+        assert_eq!(from(&wf, &h3["last_frame"])["inputs"]["image"], "end.png");
+
+        let wf = build_workflow(&job(GenModel::MiniMaxH3Turbo, true), Some("start.png"), Some("end.png"));
+        assert_wired(&wf);
+        let (_, h3) = of_class(&wf, "MiniMaxH3ImageToVideo")[0];
+        assert_eq!(from(&wf, &h3["first_frame"])["inputs"]["image"], "start.png");
+        assert_eq!(from(&wf, &h3["last_frame"])["inputs"]["image"], "end.png");
+
+        let wf = build_workflow(&job(GenModel::MiniMaxH3, false), None, None);
+        assert!(of_class(&wf, "MiniMaxH3ImageToVideo")[0].1.get("last_frame").is_none());
+    }
+
+    /// Wan's built-in 5B can't end on a picture: one sent with its job is
+    /// left out. A 14B model from the Model list takes it, on the node made
+    /// for first and last frames.
+    #[test]
+    fn wan_ends_on_the_last_frame_with_a_14b_model_only() {
+        let wf = build_workflow(&job(GenModel::WanTi2v5bFast, true), Some("start.png"), Some("end.png"));
+        assert_wired(&wf);
+        assert!(!wf.to_string().contains("end.png"));
+
+        let mut j = job(GenModel::WanTi2v5bFast, true);
+        j.checkpoint = Some("wan2.2_i2v_14B.safetensors".into());
+        let wf = build_workflow(&j, Some("start.png"), Some("end.png"));
+        assert_wired(&wf);
+        assert!(of_class(&wf, "WanImageToVideo").is_empty());
+        let (id, node) = of_class(&wf, "WanFirstLastFrameToVideo")[0];
+        assert_eq!(from(&wf, &node["start_image"])["inputs"]["image"], "start.png");
+        assert_eq!(from(&wf, &node["end_image"])["inputs"]["image"], "end.png");
+        let (_, sampler) = of_class(&wf, "KSampler")[0];
+        assert_eq!(sampler["latent_image"], serde_json::json!([id, 2]));
+
+        // Without one it's the node it was.
+        let wf = build_workflow(&j, Some("start.png"), None);
+        assert!(of_class(&wf, "WanFirstLastFrameToVideo").is_empty());
+        assert_eq!(of_class(&wf, "WanImageToVideo").len(), 1);
+    }
+
+    /// LTX 0.9.6: the last frame is a guide on the end of the latent, there
+    /// for the first pass and off again before the upscale.
+    #[test]
+    fn ltx_guides_the_clip_to_the_last_frame() {
+        for i2v in [false, true] {
+            let wf = build_workflow(&job(GenModel::LtxDistilled, i2v), i2v.then_some("start.png"), Some("end.png"));
+            assert_wired(&wf);
+            let guides = of_class(&wf, "LTXVAddGuide");
+            assert_eq!(guides.len(), 1);
+            let (guide, inputs) = guides[0];
+            assert_eq!(inputs["frame_idx"], -1);
+            assert_eq!(from(&wf, &inputs["image"])["inputs"]["image"], "end.png");
+            // The first pass samples the guided latent with the guided prompts.
+            let first = &wf["11"]["inputs"];
+            assert_eq!(first["positive"], serde_json::json!([guide, 0]));
+            assert_eq!(first["negative"], serde_json::json!([guide, 1]));
+            assert_eq!(first["latent_image"], serde_json::json!([guide, 2]));
+            assert_eq!(wf["8"]["inputs"]["latent"], serde_json::json!([guide, 2]));
+            // Then the guide comes off, and the upscale and the refine pass
+            // have what's left.
+            let (crop, cropped) = of_class(&wf, "LTXVCropGuides")[0];
+            assert_eq!(cropped["latent"], serde_json::json!(["11", 0]));
+            assert_eq!(wf["21"]["inputs"]["samples"], serde_json::json!([crop, 2]));
+            assert_eq!(wf["24"]["inputs"]["positive"], serde_json::json!([crop, 0]));
+            assert_eq!(wf["24"]["inputs"]["negative"], serde_json::json!([crop, 1]));
+        }
+        // Without one the graph is the one it was.
+        let wf = build_workflow(&job(GenModel::LtxDistilled, false), None, None);
+        assert!(of_class(&wf, "LTXVAddGuide").is_empty() && of_class(&wf, "LTXVCropGuides").is_empty());
+        assert_eq!(wf["11"]["inputs"]["positive"], serde_json::json!(["7", 0]));
+        assert_eq!(wf["21"]["inputs"]["samples"], serde_json::json!(["11", 0]));
+    }
+
+    /// LTX-2.3: the guide goes on ahead of each of the template's two
+    /// samplers and comes off after it — before the upscale, and before the
+    /// decode.
+    #[test]
+    fn ltx2_guides_both_stages_to_the_last_frame() {
+        let plain = build_workflow(&job(GenModel::Ltx2Distilled, false), Some("blank.png"), None);
+        assert_wired(&plain);
+        assert!(of_class(&plain, "LTXVAddGuide").is_empty());
+        assert_eq!(plain["317"]["inputs"]["samples"], serde_json::json!(["311", 0]));
+
+        let wf = build_workflow(&job(GenModel::Ltx2Distilled, true), Some("start.png"), Some("end.png"));
+        assert_wired(&wf);
+        let link = |node: &str, key: &str| wf[node]["inputs"][key].clone();
+        assert_eq!(of_class(&wf, "LTXVAddGuide").len(), 2);
+        assert_eq!(of_class(&wf, "LTXVCropGuides").len(), 2);
+        for guide in ["701", "702"] {
+            assert_eq!(from(&wf, &link(guide, "image"))["inputs"]["image"], "end.png");
+            assert_eq!(link(guide, "frame_idx"), -1);
+        }
+        // Stage 1.
+        assert_eq!(link("701", "latent"), serde_json::json!(["298", 0]));
+        assert_eq!(link("316", "positive"), serde_json::json!(["701", 0]));
+        assert_eq!(link("321", "video_latent"), serde_json::json!(["701", 2]));
+        assert_eq!(link("286", "positive"), serde_json::json!(["701", 0]));
+        assert_eq!(link("289", "samples"), serde_json::json!(["286", 2]), "the upscaler has the latent without the guide");
+        // Stage 2.
+        assert_eq!(link("702", "latent"), serde_json::json!(["290", 0]));
+        assert_eq!(link("284", "positive"), serde_json::json!(["702", 0]));
+        assert_eq!(link("280", "video_latent"), serde_json::json!(["702", 2]));
+        assert_eq!(link("703", "latent"), serde_json::json!(["311", 0]));
+        assert_eq!(link("317", "samples"), serde_json::json!(["703", 2]), "and so has the decode");
+        // (The first frame is still the template's own.)
+        assert_eq!(link("322", "image"), "start.png");
+    }
+
+    /// A clip's frames are kept to the lengths its model renders.
+    #[test]
+    fn frames_land_on_the_models_grid() {
+        assert_eq!(GenFamily::Ltx.snap_frames(100), 97);
+        assert_eq!(GenFamily::Wan.snap_frames(50), 49);
+        assert_eq!(GenFamily::MiniMax.snap_frames(100), 107);
+        assert_eq!(GenFamily::MiniMax.snap_frames(0), 39);
+        assert_eq!(GenFamily::MiniMax.snap_frames(9999), 362);
+        for family in GenFamily::VIDEO {
+            let frames = default_frames(family);
+            assert_eq!(family.snap_frames(frames), frames, "{}'s own length is one of them", family.title());
+            // …and the one the workflow would have made of it.
+            let (first, step, last) = family.frame_grid();
+            assert_eq!((last - first) % step, 0);
+        }
+        assert_eq!(h3_length(GenFamily::MiniMax.snap_frames(200)), GenFamily::MiniMax.snap_frames(200));
+    }
+
+    /// A job from before last frames (no `end`) is still one, and a job
+    /// without one is sent as it always was.
+    #[test]
+    fn the_last_frame_is_optional_on_the_wire() {
+        let old = serde_json::json!({
+            "model": "MiniMaxH3", "prompt": "a cat", "steps": 20, "guidance": 1.0, "width": 1344, "height": 768,
+            "seed": 1, "checkpoint": null, "loras": [], "pos_embeds": "", "neg_embeds": "", "negative": "",
+            "frames": 73, "fps": 24, "i2v": false, "src": null
+        });
+        let wire: WireJob = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(wire.end, None);
+        assert_eq!(serde_json::to_value(&wire).unwrap(), old);
+    }
+
+    /// A frame whose picture has been moved or deleted since stops the run
+    /// with a reason, rather than failing inside ComfyUI.
+    #[test]
+    fn a_missing_frame_stops_the_run() {
+        let ctx = egui::Context::default();
+        let mut state = GenerateState::new(GenFamily::MiniMax);
+        state.prompt = "a cat".into();
+        state.last_frame = Some(std::env::temp_dir().join("clarity_no_such_frame_7f3a.png"));
+        start_generate(&mut state, &ctx);
+        assert!(!state.running && state.status_err);
+        assert_eq!(state.status, "The last frame's picture is gone — choose it again");
     }
 }
 
@@ -8340,6 +7958,7 @@ mod tests {
             fps: 24,
             i2v: false,
             src_image: None,
+            end_image: None,
             imported_workflow: None,
             out_dir: None,
             remote: false,
@@ -8353,7 +7972,7 @@ mod tests {
     fn minimax_h3_workflow_follows_the_official_template() {
         let mut j = job(GenModel::MiniMaxH3);
         (j.width, j.height, j.frames, j.fps) = (1344, 768, 73, 30);
-        let wf = build_workflow(&j, None);
+        let wf = build_workflow(&j, None, None);
         let of = |class: &str| -> Vec<&serde_json::Value> {
             wf.as_object().unwrap().values().filter(|n| n["class_type"] == class).collect()
         };
@@ -8414,7 +8033,7 @@ mod tests {
         // Turbo: the Lightning LoRA first, then the user's; its own steps.
         let mut turbo = job(GenModel::MiniMaxH3Turbo);
         turbo.steps = GenModel::MiniMaxH3Turbo.default_steps();
-        let wf = build_workflow(&turbo, None);
+        let wf = build_workflow(&turbo, None, None);
         let sched = &wf.as_object().unwrap().values().find(|n| n["class_type"] == "BasicScheduler").unwrap()["inputs"];
         assert_eq!(sched["steps"], 8);
         let user = linked(&wf, &sched["model"]);
@@ -8426,7 +8045,7 @@ mod tests {
         // Image to video: the uploaded picture is the first frame.
         let mut i2v = job(GenModel::MiniMaxH3);
         i2v.i2v = true;
-        let wf = build_workflow(&i2v, Some("frame.png"));
+        let wf = build_workflow(&i2v, Some("frame.png"), None);
         let h3 = &wf[h3_node(&wf).as_str()]["inputs"];
         let first = linked(&wf, &h3["first_frame"]);
         assert_eq!((&first["class_type"], &first["inputs"]["image"]), (&json!("LoadImage"), &json!("frame.png")));
@@ -8468,9 +8087,9 @@ mod tests {
         // Picked, it loads in place of the built-in transformer — and only
         // that changes.
         let mut j = job(GenModel::MiniMaxH3);
-        let built_in = build_workflow(&j, None);
+        let built_in = build_workflow(&j, None, None);
         j.checkpoint = Some("minimax_h3_fl2va_pruned_w6a8.safetensors".into());
-        let mut picked = build_workflow(&j, None);
+        let mut picked = build_workflow(&j, None, None);
         let unet = h3_loader(&picked);
         assert_eq!(picked[unet.as_str()]["inputs"]["unet_name"], "minimax_h3_fl2va_pruned_w6a8.safetensors");
         picked[unet.as_str()]["inputs"]["unet_name"] = json!(H3_UNET);
@@ -8581,7 +8200,7 @@ mod tests {
         for model in [GenModel::MiniMaxH3, GenModel::MiniMaxH3Turbo] {
             let mut j = job(model);
             (j.width, j.height, j.frames, j.loras) = (352, 352, 5, vec![]);
-            let wf = build_workflow(&j, None);
+            let wf = build_workflow(&j, None, None);
             let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
             let mut resp = agent
                 .post(format!("{url}/prompt"))
@@ -8628,7 +8247,7 @@ mod tests {
         };
         for model in [GenModel::SchnellQ4, GenModel::ZImageFast, GenModel::SdxlBase, GenModel::AnimaBase, GenModel::Krea2Turbo] {
             let j = job(model);
-            let wf = build_workflow(&j, None);
+            let wf = build_workflow(&j, None, None);
             let params = build_params(&j, ImportedOverrides::default());
             let ks = wf.as_object().unwrap().values().find(|n| n["class_type"] == "KSampler").unwrap();
             let inputs = &ks["inputs"];
@@ -8764,7 +8383,9 @@ mod tests {
 // ---------------------------------------------------------------------------
 
 /// A generation job as it travels over Link: the settings of `GenJob`, with
-/// the start image as the call's file (`src`: its name).
+/// the start image as the call's file (`src`: its name) and, after it, the
+/// picture the clip ends on (`end`: its name; a host from before it has no
+/// such field and takes one file at most, so it refuses the job).
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WireJob {
     model: GenModel,
@@ -8783,6 +8404,8 @@ struct WireJob {
     fps: i32,
     i2v: bool,
     src: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    end: Option<String>,
 }
 
 /// What a host has ready to generate with.
@@ -8907,6 +8530,10 @@ pub(crate) fn remote_catalog() -> Result<serde_json::Value, String> {
 /// Host side: run a Link device's job with this PC's ComfyUI and models,
 /// streaming its log and progress, then the result.
 pub(crate) fn remote_run(call: &crate::link::Incoming, ctx: &egui::Context) -> Result<serde_json::Value, String> {
+    // This PC's card is taken: say so, instead of running both out of memory.
+    if crate::train::krea2::training_in_progress() {
+        return Err("This PC is training a LoRA right now — try again when it finishes.".into());
+    }
     use serde_json::json;
     let wire: WireJob = serde_json::from_value(call.body.get("job").cloned().unwrap_or_default())
         .map_err(|_| "Bad generation job".to_string())?;
@@ -8930,23 +8557,34 @@ pub(crate) fn remote_run(call: &crate::link::Incoming, ctx: &egui::Context) -> R
     let dir = crate::link::job_dir("gen");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let job_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // The start image, under its own extension.
-    let src_image = match (&wire.src, call.blobs.first()) {
-        (Some(name), Some((_, path))) if wire.i2v => {
-            let ext = Path::new(name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-                .unwrap_or("png")
-                .to_ascii_lowercase();
-            // Its name in ComfyUI's input folder too: unique to this job.
-            let dest = dir.join(format!("link-{}-{job_name}.{ext}", std::process::id()));
-            std::fs::rename(path, &dest).map_err(|e| e.to_string())?;
-            Some(dest)
-        }
+    // A picture sent with the job, under its own extension. Its name in
+    // ComfyUI's input folder too: unique to this job.
+    let take = |name: &str, path: &Path, which: &str| -> Result<PathBuf, String> {
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let dest = dir.join(format!("link-{}-{job_name}{which}.{ext}", std::process::id()));
+        std::fs::rename(path, &dest).map_err(|e| e.to_string())?;
+        Ok(dest)
+    };
+    // The start image first, then the picture the clip ends on.
+    let mut files = call.blobs.iter();
+    let src_image = match (&wire.src, wire.i2v.then(|| files.next()).flatten()) {
+        (Some(name), Some((_, path))) if wire.i2v => Some(take(name, path, "")?),
         (_, _) if wire.i2v => {
             let _ = std::fs::remove_dir_all(&dir);
             return Err("Image-to-video needs a start image".into());
+        }
+        _ => None,
+    };
+    let end_image = match (&wire.end, files.next()) {
+        (Some(name), Some((_, path))) => Some(take(name, path, "-end")?),
+        (Some(_), None) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("The job's last frame didn't arrive".into());
         }
         _ => None,
     };
@@ -8968,6 +8606,7 @@ pub(crate) fn remote_run(call: &crate::link::Incoming, ctx: &egui::Context) -> R
         fps: wire.fps,
         i2v: wire.i2v,
         src_image,
+        end_image,
         imported_workflow: None,
         out_dir: Some(out),
         remote: true,
@@ -9103,26 +8742,41 @@ fn run_on_host(
         return false;
     }
     let mut blobs = Vec::new();
-    let mut src = None;
-    if job.i2v {
-        let Some(path) = &job.src_image else {
-            send("ERROR: select an image to animate first".into());
-            return false;
-        };
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "start.png".into());
+    // A picture that goes with the job: its name, and the file to send.
+    let mut attach = |path: &Path, fallback: &str, which: &str| -> Option<String> {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| fallback.into());
         let blob = if crate::archive::is_entry(path) {
             match crate::archive::read(path) {
                 Ok(data) => BlobSrc::Bytes { name: name.clone(), data },
                 Err(e) => {
-                    send(format!("ERROR: couldn't read the start image: {e}"));
-                    return false;
+                    send(format!("ERROR: couldn't read the {which}: {e}"));
+                    return None;
                 }
             }
         } else {
-            BlobSrc::File { name: name.clone(), path: path.clone() }
+            BlobSrc::File { name: name.clone(), path: path.to_path_buf() }
         };
         blobs.push(blob);
-        src = Some(name);
+        Some(name)
+    };
+    let mut src = None;
+    if job.i2v {
+        let Some(path) = &job.src_image else {
+            send("ERROR: choose a first frame to animate".into());
+            return false;
+        };
+        src = attach(path, "start.png", "start image");
+        if src.is_none() {
+            return false;
+        }
+    }
+    // (Only for a model that takes one: the host would build without it.)
+    let mut end = None;
+    if let Some(path) = job.end_image.as_ref().filter(|_| takes_last_frame(job.model.family(), job.checkpoint.as_deref())) {
+        end = attach(path, "end.png", "last frame");
+        if end.is_none() {
+            return false;
+        }
     }
     let family = job.model.family();
     let wire = WireJob {
@@ -9142,6 +8796,7 @@ fn run_on_host(
         fps: job.fps,
         i2v: job.i2v,
         src,
+        end,
     };
     send(format!("== Generating on {host}"));
     status(format!("Sending to {host}…"));

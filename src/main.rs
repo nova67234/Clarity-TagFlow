@@ -893,7 +893,7 @@ impl ViewerApp {
                 self.notice = None;
             }
         let fresh: Vec<String> =
-            [self.pending_toast.take(), self.right_state.notice.take(), self.detail_popup.notice.take()]
+            [self.pending_toast.take(), self.right_state.notice.take(), self.detail_popup.notice.take(), self.train.notice.take()]
                 .into_iter()
                 .flatten()
                 .collect();
@@ -1216,7 +1216,6 @@ impl ViewerApp {
                 {
                     // (Text to Image is in the right panel.)
                     self.settings.layout = settings::Layout::Panels;
-                    let current = self.selected.and_then(|i| self.images.get(i)).cloned();
                     let key = self.llm.assistant.scene.model.as_ref().map(|model| model.key);
                     let view = self.right_state.open_text_to_image(key);
                     let model = view.family_title();
@@ -1228,7 +1227,7 @@ impl ViewerApp {
                     if self.settings.ai_assistant_swap && link::remote_chat().is_none() {
                         self.llm.step_aside();
                     }
-                    match view.assistant_generate(&prompt, ctx, current.as_deref()) {
+                    match view.assistant_generate(&prompt, ctx) {
                         Ok(()) => self.llm.assistant_did(assistant::did_generate(model)),
                         Err(why) => self.llm.assistant_could_not(&why),
                     }
@@ -1243,13 +1242,12 @@ impl ViewerApp {
                 #[cfg(not(target_os = "macos"))]
                 {
                     self.settings.layout = settings::Layout::Panels;
-                    let current = self.selected.and_then(|i| self.images.get(i)).cloned();
                     let view = self.right_state.open_text_to_video_mut();
                     let model = view.family_title();
                     if self.settings.ai_assistant_swap && link::remote_chat().is_none() {
                         self.llm.step_aside();
                     }
-                    match view.assistant_generate(&prompt, ctx, current.as_deref()) {
+                    match view.assistant_generate(&prompt, ctx) {
                         Ok(()) => self.llm.assistant_did(assistant::did_generate(model)),
                         Err(why) => self.llm.assistant_could_not(&why),
                     }
@@ -1613,7 +1611,7 @@ impl ViewerApp {
                     let resp = crate::settings::pill_field(
                         ui,
                         f32::INFINITY,
-                        egui::TextEdit::singleline(&mut prompt.password).password(true).hint_text("Password"),
+                        crate::emoji::TextEdit::singleline(&mut prompt.password).password(true).hint_text("Password"),
                     );
                     if !prompt.focused {
                         resp.request_focus();
@@ -2108,6 +2106,54 @@ impl ViewerApp {
         }
 
         self.remove_image_at(idx);
+    }
+
+    /// A tile's right-click menu action (the left browser's and the
+    /// Gallery's) — acts on that tile directly, the current selection stays
+    /// put.
+    fn run_tile_action(&mut self, action: left_browser::TileAction) {
+        match action {
+            left_browser::TileAction::Delete(i) => {
+                if self.settings.confirm_before_delete {
+                    self.pending_tile_delete = self.images.get(i).cloned();
+                    self.tile_delete_skip = false; // fresh checkbox per prompt
+                } else {
+                    self.delete_at(i);
+                }
+            }
+            left_browser::TileAction::Move(i) => self.move_at(i),
+            left_browser::TileAction::Send(i, key) => {
+                if let Some(p) = self.images.get(i).cloned() {
+                    self.link.send(&key, vec![p]);
+                }
+            }
+            left_browser::TileAction::None => {}
+        }
+    }
+
+    /// The pending tile-delete's confirmation modal (same dialog the Details
+    /// panel uses, driven from here so no selection is needed).
+    fn tile_delete_dialog(&mut self, ctx: &egui::Context) {
+        if self.pending_tile_delete.is_none() {
+            return;
+        }
+        match right_details::delete_confirm_dialog(ctx, "left_tile_confirm_delete", &mut self.tile_delete_skip) {
+            Some(true) => {
+                // "Don't ask again" disables (and persists) future prompts.
+                if self.tile_delete_skip {
+                    self.settings.confirm_before_delete = false;
+                }
+                // Re-resolve by path — the index may have shifted while the
+                // dialog was up.
+                if let Some(path) = self.pending_tile_delete.take()
+                    && let Some(i) = self.images.iter().position(|p| *p == path)
+                {
+                    self.delete_at(i);
+                }
+            }
+            Some(false) => self.pending_tile_delete = None,
+            None => {}
+        }
     }
 
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -2655,7 +2701,7 @@ impl eframe::App for ViewerApp {
             // Skip the poster capture for the clip playing in the detail popup,
             // like the browser does for the centre player.
             self.video_thumbs.set_busy(self.detail_popup.playing_video());
-            if let Some(i) = gallery::show(
+            let (clicked, tile_action) = gallery::show(
                 ui,
                 &self.images,
                 &self.filtered,
@@ -2666,12 +2712,16 @@ impl eframe::App for ViewerApp {
                 &mut self.favorites,
                 self.settings.thumbnail_size,
                 self.keep_list_place,
-            ) {
+            );
+            if let Some(i) = clicked {
                 // Select the clicked tile (accent ring + arrow-key anchor) and
                 // open its detail popup.
                 self.selected = Some(i);
                 self.detail_popup.open_for(&self.images[i], ui.ctx());
             }
+            // A tile's right-click menu, as in the left browser.
+            self.run_tile_action(tile_action);
+            self.tile_delete_dialog(ui.ctx());
             // Floating search/filter pill (bottom-right corner, movable).
             if gallery::search_pill(ui.ctx(), &mut self.search, &mut self.settings) {
                 self.update_filtered();
@@ -2698,51 +2748,8 @@ impl eframe::App for ViewerApp {
             self.keep_list_place,
         );
 
-        // A tile's right-click menu action — acts on that tile directly, the
-        // current selection stays put.
-        match tile_action {
-            left_browser::TileAction::Delete(i) => {
-                if self.settings.confirm_before_delete {
-                    self.pending_tile_delete = self.images.get(i).cloned();
-                    self.tile_delete_skip = false; // fresh checkbox per prompt
-                } else {
-                    self.delete_at(i);
-                }
-            }
-            left_browser::TileAction::Move(i) => self.move_at(i),
-            left_browser::TileAction::Send(i, key) => {
-                if let Some(p) = self.images.get(i).cloned() {
-                    self.link.send(&key, vec![p]);
-                }
-            }
-            left_browser::TileAction::None => {}
-        }
-
-        // The pending tile-delete's confirmation modal (same dialog the
-        // Details panel uses, driven from here so no selection is needed).
-        if self.pending_tile_delete.is_some() {
-            match right_details::delete_confirm_dialog(
-                ui.ctx(),
-                "left_tile_confirm_delete",
-                &mut self.tile_delete_skip,
-            ) {
-                Some(true) => {
-                    // "Don't ask again" disables (and persists) future prompts.
-                    if self.tile_delete_skip {
-                        self.settings.confirm_before_delete = false;
-                    }
-                    // Re-resolve by path — the index may have shifted while
-                    // the dialog was up.
-                    if let Some(path) = self.pending_tile_delete.take()
-                        && let Some(i) = self.images.iter().position(|p| *p == path)
-                    {
-                        self.delete_at(i);
-                    }
-                }
-                Some(false) => self.pending_tile_delete = None,
-                None => {}
-            }
-        }
+        self.run_tile_action(tile_action);
+        self.tile_delete_dialog(ui.ctx());
 
         // Recompute the cached indices list if the user typed in the search box or
         // changed the media-type filter in the Filter Settings panel.
@@ -2843,6 +2850,11 @@ impl eframe::App for ViewerApp {
         self.llm.set_memory_enabled(self.settings.ai_memory_enabled);
         self.llm.set_ai_chat_on(self.settings.ai_chat);
         self.train.tick(ui.ctx());
+        // Closing the window while a LoRA trains would end the run: ask first.
+        if ui.ctx().input(|i| i.viewport().close_requested()) && self.train.holds_close() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.train.ask_before_closing();
+        }
         settings::show(
             ui.ctx(),
             &mut self.settings,
@@ -2854,6 +2866,7 @@ impl eframe::App for ViewerApp {
             self.current_folder.as_deref(),
         );
         train::preview_window(ui.ctx(), &mut self.train);
+        train::close_dialog(ui.ctx(), &mut self.train);
         // Files another PC offers over Link.
         link::offer_prompt(ui.ctx(), &mut self.link);
 
@@ -2975,6 +2988,9 @@ impl eframe::App for ViewerApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.right_state.save_pending_edit();
         self.detail_popup.save_edit();
+        // A training run is stopped and given a moment to end its trainer
+        // and write down how far it got.
+        self.train.on_exit();
         // What the AI's memory hasn't read yet waits (encrypted) for the
         // next run.
         self.llm.save_memory_for_later();

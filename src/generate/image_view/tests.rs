@@ -16,6 +16,8 @@ struct View {
     /// app does at startup: they're there from the next one).
     fonts: bool,
     state: GenerateState,
+    /// The file selected in the browser.
+    current: Option<PathBuf>,
     height: f32,
     /// What the view took of its column, last frame.
     used: egui::Rect,
@@ -33,7 +35,7 @@ fn scene(ui: &mut egui::Ui, v: &mut View) {
     v.used = ui
         .scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
             // (Through the generators' own entry, as the right panel calls it.)
-            super::super::show(ui, &mut v.state, None);
+            super::super::show(ui, &mut v.state, v.current.as_deref());
             ui.min_rect()
         })
         .inner;
@@ -47,7 +49,7 @@ fn view(family: GenFamily, height: f32, installed: bool) -> Rig<View> {
     let mut state = GenerateState::new(family);
     state.gen_images.clear();
     state.hf_token.clear();
-    let mut rig = Rig::new(View { fonts: false, state, height, used: egui::Rect::NOTHING }, scene);
+    let mut rig = Rig::new(View { fonts: false, state, current: None, height, used: egui::Rect::NOTHING }, scene);
     rig.screen = egui::vec2(640.0, height + 2.0 * TOP);
     rig.idle();
     rig
@@ -155,7 +157,7 @@ fn the_view_fills_its_card_and_no_more() {
         rig.idle();
         assert_fills(&rig, &format!("with {setting:?} open"));
         let lost = closed - prompt_box(&rig).height();
-        assert!((lost - editor_height(setting)).abs() < 0.01, "{setting:?} took {lost} from the prompt box");
+        assert!((lost - editor_height(setting, GenFamily::Sdxl)).abs() < 0.01, "{setting:?} took {lost} from the prompt box");
         // What the bar grew by is what the open setting's rows take: its
         // last row sits its own half, the space under it and half the
         // segments' height over the middle of the segments.
@@ -164,6 +166,7 @@ fn the_view_fills_its_card_and_no_more() {
             Setting::Steps => topmost(&rig, "28"),
             Setting::Guidance => text(&rig, "7.00"),
             Setting::Seed => topmost(&rig, "Random"),
+            Setting::Length => unreachable!("an image has no length"),
         };
         let over = segments_mid(&rig) - last_row.center().y;
         let wanted = EDITOR_ROW_H / 2.0 + EDITOR_FOOT + (BAR_H - 2.0 * INSET) / 2.0;
@@ -648,14 +651,239 @@ fn the_log_opens_under_its_row() {
     assert!(!shown(&rig, "got prompt"));
 }
 
-/// The video Directors keep the layout they had.
+// --- Text to Video. ---
+
+/// What a video family's settings bar shows as its view opens.
+fn video_segments(family: GenFamily) -> Vec<(&'static str, &'static str)> {
+    match family {
+        GenFamily::Ltx => {
+            vec![("Video", "1280 × 704"), ("Length", "4.0 s"), ("Steps", "20"), ("Guidance", "2.0"), ("Seed", "Random")]
+        }
+        GenFamily::Wan => {
+            vec![("Video", "1280 × 704"), ("Length", "2.0 s"), ("Steps", "20"), ("Guidance", "5.0"), ("Seed", "Random")]
+        }
+        _ => vec![("Video", "1344 × 768"), ("Length", "3.0 s"), ("Steps", "20"), ("Seed", "Random")],
+    }
+}
+
+/// The video Directors have Text to Image's layout, with a video's own
+/// things in it: the frames bar, and the clip's length among the settings.
 #[test]
-fn the_directors_keep_their_layout() {
-    let rig = view(GenFamily::Ltx, 640.0, true);
-    assert!(!shown(&rig, "Text to Image"));
-    text(&rig, "Prompt");
-    text(&rig, "Setup Requirements");
+fn text_to_video_has_the_same_layout() {
+    for (family, short) in [(GenFamily::Ltx, "LTX"), (GenFamily::Wan, "Wan"), (GenFamily::MiniMax, "MiniMax")] {
+        let mut rig = view(family, 720.0, true);
+        assert_fills(&rig, short);
+        text(&rig, "Text to Video");
+        assert!(!shown(&rig, "Text to Image"));
+        // The model bar, with the family by its short name; the frames bar.
+        text(&rig, "Family");
+        text(&rig, short);
+        text(&rig, "Model");
+        let first = text(&rig, "First frame");
+        let last = text(&rig, "Last frame");
+        assert!(first.top() > text(&rig, "Family").bottom() && first.bottom() < prompt_box(&rig).top());
+        assert!((first.top() - last.top()).abs() < 0.01 && last.left() > first.right());
+        // The pill: LoRAs and, where an image family has Embeddings, Enhance.
+        text(&rig, "LoRAs");
+        text(&rig, "Enhance");
+        text(&rig, "Expand prompt");
+        assert!(!shown(&rig, "Embeddings"));
+        // The settings, each whole and clear of the next.
+        let segments = video_segments(family);
+        assert_eq!(settings_of(&rig.state.state).len(), segments.len());
+        let mut end = LEFT;
+        for (name, value) in &segments {
+            let (name, value) = (text(&rig, name), topmost(&rig, value));
+            assert!(name.left() >= end - 0.5 && value.left() >= end - 0.5, "{short}: {name:?} / {value:?} start before {end}");
+            end = name.right().max(value.right());
+        }
+        assert!(end <= LEFT + WIDTH - INSET, "{short}: the settings run out of the bar");
+        if family == GenFamily::MiniMax {
+            assert!(!shown(&rig, "Guidance"), "MiniMax H3 samples without guidance");
+        }
+
+        // Each setting opens over the bar, and the prompt box gives it room.
+        let closed = prompt_box(&rig).height();
+        for setting in settings_of(&rig.state.state) {
+            rig.state.state.open_setting = Some(setting);
+            rig.idle();
+            assert_fills(&rig, &format!("{short} with {setting:?} open"));
+            let lost = closed - prompt_box(&rig).height();
+            assert!((lost - editor_height(setting, family)).abs() < 0.01, "{short}: {setting:?} took {lost}");
+        }
+        rig.state.state.open_setting = None;
+        rig.state.state.show_log = true;
+        rig.state.state.gen_images.push("a.mp4".into());
+        rig.idle();
+        assert_fills(&rig, &format!("{short} with the log open"));
+        text(&rig, "1 video(s) this session — browse them on the left.");
+    }
+}
+
+/// The family list is the Directors', by their short names.
+#[test]
+fn the_video_family_list_has_the_directors() {
+    let mut rig = view(GenFamily::Ltx, 720.0, true);
+    click_text(&mut rig, "Family");
+    assert_eq!(rig.texts("LTX").len(), 2, "in the bar and in the list");
+    text(&rig, "Wan");
+    for image_family in ["SDXL", "Anima", "Krea 2", "Flux", "Z-Image"] {
+        assert!(!shown(&rig, image_family));
+    }
+    click_text(&mut rig, "MiniMax");
+    assert!(rig.state.state.family_switch == Some(GenFamily::MiniMax));
+}
+
+/// Only the settings the chosen model reads are there: LTX-2.3 samples on
+/// its own schedule, so its steps and guidance aren't — and one that was
+/// open closes.
+#[test]
+fn a_models_settings_are_the_ones_it_reads() {
+    let mut rig = view(GenFamily::Ltx, 720.0, true);
+    click_text(&mut rig, "Steps");
+    assert_eq!(rig.state.state.open_setting, Some(Setting::Steps));
+    rig.state.state.model = GenModel::Ltx2Distilled;
+    rig.idle();
+    assert_eq!(rig.state.state.open_setting, None);
+    assert_eq!(settings_of(&rig.state.state), [Setting::Image, Setting::Length, Setting::Seed]);
+    assert!(!shown(&rig, "Steps") && !shown(&rig, "Guidance"));
+    assert_fills(&rig, "with LTX-2.3's three settings");
+    // (With room for it, the size has its shape's icon again: nothing to
+    // check in the text, but the three still fill the bar.)
+    text(&rig, "1280 × 704");
+    text(&rig, "Seed");
+}
+
+/// The Length setting: the frames, on the lengths the model renders, and the
+/// frame rate where the model leaves it open. The segment shows the seconds.
+#[test]
+fn the_length_is_frames_and_a_frame_rate() {
+    let mut rig = view(GenFamily::Ltx, 720.0, true);
+    click_text(&mut rig, "Length");
+    assert_eq!(rig.state.state.open_setting, Some(Setting::Length));
     text(&rig, "Frames");
+    text(&rig, "FPS");
+    type_over(&mut rig, "97", "120");
+    assert_eq!(rig.state.state.frames, 121, "the nearest 8k+1");
+    text(&rig, "5.0 s");
+    type_over(&mut rig, "24", "12");
+    assert_eq!(rig.state.state.fps, 12);
+    text(&rig, "10.1 s");
+    assert_eq!(video::length_hover(&rig.state.state), "121 frames at 12 fps");
+    type_over(&mut rig, "121", "9999");
+    assert_eq!(rig.state.state.frames, 257, "kept to the slider's range");
+
+    // MiniMax H3's frame rate is its own: frames only, on its 17k+5.
+    let mut rig = view(GenFamily::MiniMax, 720.0, true);
+    click_text(&mut rig, "Length");
+    text(&rig, "Frames");
+    assert!(!shown(&rig, "FPS"));
+    type_over(&mut rig, "73", "100");
+    assert_eq!(rig.state.state.frames, 107);
+    text(&rig, "4.5 s");
+    type_over(&mut rig, "107", "9999");
+    assert_eq!(rig.state.state.frames, 362, "fifteen seconds, the longest it was trained for");
+    assert_eq!(video::length_hover(&rig.state.state), "362 frames at 24 fps");
+    assert_fills(&rig, "with MiniMax's length open");
+}
+
+/// A frame is chosen from its half's menu: the picture selected in the
+/// browser (when it's one a frame can be), or one from disk; and removed
+/// there.
+#[test]
+fn a_frame_is_chosen_from_its_menu() {
+    let mut rig = view(GenFamily::MiniMax, 720.0, true);
+    // (Both frames, and the LoRAs.)
+    assert_eq!(rig.texts("None").len(), 3);
+
+    click_text(&mut rig, "First frame");
+    text(&rig, "Choose a picture…");
+    assert!(!shown(&rig, "Use the selected picture"), "nothing is selected");
+    assert!(!shown(&rig, "Remove"), "nothing to remove");
+    video::PICKED_FOR_TEST.set(Some(PathBuf::from("C:/pictures/a cat by the door.png")));
+    click_text(&mut rig, "Choose a picture…");
+    assert_eq!(rig.state.state.first_frame.as_deref(), Some(Path::new("C:/pictures/a cat by the door.png")));
+    text(&rig, "a cat by the door.png");
+    assert!(!shown(&rig, "Choose a picture…"), "the menu closed");
+    assert_eq!(rig.state.state.last_frame, None);
+
+    // The selected file, when it's a picture a frame can be.
+    rig.state.current = Some(PathBuf::from("C:/outputs/clip.mp4"));
+    click_text(&mut rig, "Last frame");
+    assert!(!shown(&rig, "Use the selected picture"), "a video can't be a frame");
+    rig.key(egui::Key::Escape);
+    rig.idle();
+    rig.state.current = Some(PathBuf::from("C:/pictures/the door open.jpg"));
+    click_text(&mut rig, "Last frame");
+    click_text(&mut rig, "Use the selected picture");
+    assert_eq!(rig.state.state.last_frame.as_deref(), Some(Path::new("C:/pictures/the door open.jpg")));
+    text(&rig, "the door open.jpg");
+    assert_fills(&rig, "with both frames");
+
+    click_text(&mut rig, "First frame");
+    click_text(&mut rig, "Remove");
+    assert_eq!(rig.state.state.first_frame, None);
+    assert!(rig.state.state.last_frame.is_some());
+}
+
+/// A long file name is cut short in its half: it widens nothing.
+#[test]
+fn a_long_frame_name_keeps_to_its_half() {
+    let mut rig = view(GenFamily::Ltx, 720.0, true);
+    let name = "a_picture_with_a_file_name_that_goes_on_and_on_and_on_final_v12.png";
+    rig.state.state.first_frame = Some(PathBuf::from("C:/pictures").join(name));
+    rig.idle();
+    assert_fills(&rig, "with a long frame name");
+    let painted = text(&rig, name);
+    assert!(painted.right() < text(&rig, "Last frame").left(), "the name runs into the other half: {painted:?}");
+}
+
+/// A model that can't end on a picture says so where the last frame would
+/// be chosen, rather than taking one it would ignore: Wan's built-in 5B.
+/// A 14B model from the Model list takes one.
+#[test]
+fn the_last_frame_is_only_for_models_that_take_one() {
+    let mut rig = view(GenFamily::Wan, 720.0, true);
+    text(&rig, "Not for this model");
+    // (The first frame's, and the LoRAs'.)
+    assert_eq!(rig.texts("None").len(), 2);
+    let half = text(&rig, "Last frame").center();
+    rig.click(half);
+    rig.idle();
+    assert!(!shown(&rig, "Choose a picture…"), "no menu opens");
+
+    rig.state.state.checkpoint = Some("wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors".into());
+    rig.idle();
+    assert!(!shown(&rig, "Not for this model"));
+    click_text(&mut rig, "Last frame");
+    text(&rig, "Choose a picture…");
+}
+
+/// What Enhance tells the chat model of the video being made: that the
+/// model makes sound, when it does, and that there are frames it can't see.
+#[test]
+fn the_video_brief_follows_the_model_and_the_frames() {
+    let mut state = GenerateState::new(GenFamily::Wan);
+    let brief = video::brief(&state);
+    assert!(brief.contains("the camera") && brief.contains("reply with only the prompt"));
+    assert!(!brief.contains("the sound"), "Wan makes no sound");
+    assert!(!brief.contains("starts from a picture"));
+
+    state.first_frame = Some("a.png".into());
+    state.last_frame = Some("b.png".into());
+    let brief = video::brief(&state);
+    assert!(brief.contains("starts from a picture"));
+    assert!(!brief.contains("ends on a second picture"), "Wan 5B would ignore it");
+
+    let mut state = GenerateState::new(GenFamily::MiniMax);
+    state.last_frame = Some("b.png".into());
+    let brief = video::brief(&state);
+    assert!(brief.contains("the sound") && brief.contains("ends on a second picture"));
+
+    let mut state = GenerateState::new(GenFamily::Ltx);
+    assert!(!video::brief(&state).contains("the sound"), "LTX 0.9.6 is silent");
+    state.model = GenModel::Ltx2Distilled;
+    assert!(video::brief(&state).contains("the sound"));
 }
 
 // --- The model list's tiles. ---
@@ -1560,13 +1788,13 @@ fn the_assistant_generates_only_when_the_view_could() {
     INSTALLED_FOR_TEST.set(Some(false));
     let mut state = GenerateState::new(GenFamily::Krea2);
     state.set_prompt("what the user typed".into());
-    let why = state.assistant_generate("a fox in the snow", &ctx, None).unwrap_err();
+    let why = state.assistant_generate("a fox in the snow", &ctx).unwrap_err();
     assert!(why.contains("isn't set up yet"), "{why}");
     assert!(!state.busy() && state.prompt == "what the user typed");
 
     INSTALLED_FOR_TEST.set(Some(true));
     state.running = true;
-    let why = state.assistant_generate("a fox in the snow", &ctx, None).unwrap_err();
+    let why = state.assistant_generate("a fox in the snow", &ctx).unwrap_err();
     assert_eq!(why, "Krea 2 is busy with another run.");
     assert_eq!(state.prompt, "what the user typed");
     assert_eq!(state.family_title(), "Krea 2");
@@ -1575,7 +1803,7 @@ fn the_assistant_generates_only_when_the_view_could() {
     // on its own.
     state.running = false;
     DOWNLOADED_FOR_TEST.set(Some(false));
-    let why = state.assistant_generate("a fox in the snow", &ctx, None).unwrap_err();
+    let why = state.assistant_generate("a fox in the snow", &ctx).unwrap_err();
     assert_eq!(why, "Krea 2 isn't downloaded yet — run Setup Requirements in its view first.");
     assert!(!state.busy() && state.prompt == "what the user typed");
     INSTALLED_FOR_TEST.set(None);

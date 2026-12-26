@@ -22,8 +22,10 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use super::gpu::{GpuBackend, LocalGpu, PrecisionMode, SamplePreviewMode, VramPlan};
+use super::dataset::{self, DatasetSource};
+use super::gpu::{GpuBackend, LocalGpu, PrecisionMode, SamplePreviewMode, TurboAssets, VramPlan};
 use super::health::PromptRole;
+use super::runs;
 
 /// Public, ungated Comfy-Org Krea 2 weights (shared with ComfyUI's models dir).
 const KREA2_RAW_URL: &str =
@@ -32,6 +34,34 @@ const KREA2_TE_BF16_URL: &str =
     "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/text_encoders/qwen3vl_4b_bf16.safetensors?download=true";
 const KREA2_VAE_URL: &str =
     "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/vae/qwen_image_vae.safetensors?download=true";
+/// The full Turbo model: previews on it are exactly what Generate will draw.
+/// Only usable for previews without block swap (24 GB+ of VRAM).
+const KREA2_TURBO_URL: &str =
+    "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/diffusion_models/krea2_turbo_bf16.safetensors?download=true";
+/// The raw→turbo difference as a rank-64 LoRA: Turbo previews on any card.
+const KREA2_TURBO_LORA_URL: &str =
+    "https://huggingface.co/Comfy-Org/Krea-2/resolve/main/loras/krea2_turbo_lora_rank_64_bf16.safetensors?download=true";
+
+/// Public, ungated Comfy-Org Z-Image (base) weights.
+const ZIMAGE_DIT_URL: &str =
+    "https://huggingface.co/Comfy-Org/z_image/resolve/main/split_files/diffusion_models/z_image_bf16.safetensors?download=true";
+const ZIMAGE_TE_URL: &str =
+    "https://huggingface.co/Comfy-Org/z_image/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors?download=true";
+const ZIMAGE_VAE_URL: &str =
+    "https://huggingface.co/Comfy-Org/z_image/resolve/main/split_files/vae/ae.safetensors?download=true";
+
+/// Download sizes, for the disk-space check before a setup starts.
+const GB: u64 = 1_000_000_000;
+const SIZE_TRAINER_ENV: u64 = 3 * GB;
+const SIZE_KREA2_RAW: u64 = 26_300_000_000;
+const SIZE_KREA2_TURBO: u64 = 26_300_000_000;
+const SIZE_KREA2_TE: u64 = 8_900_000_000;
+const SIZE_KREA2_VAE: u64 = 250_000_000;
+/// Downloaded once and converted: both copies are on disk for a moment.
+const SIZE_KREA2_TURBO_LORA: u64 = 1_000_000_000;
+const SIZE_ZIMAGE_DIT: u64 = 12_400_000_000;
+const SIZE_ZIMAGE_TE: u64 = 8_100_000_000;
+const SIZE_ZIMAGE_VAE: u64 = 340_000_000;
 
 /// The exact `kohya-ss/musubi-tuner` commit this app drives (release v0.3.6).
 /// Every flag in [`build_train_args`], the `steps:` progress line, and the
@@ -58,6 +88,77 @@ pub const ANTI_CRUNCH_EXCLUDE: &str =
 /// Official Krea 2 authors' attention-only target set for long high-detail runs.
 pub const ATTENTION_ONLY_EXCLUDE: &str =
     "exclude_patterns=['.*\\.mlp\\..*','first','last\\.linear','tmlp\\..*','txtmlp\\..*','tproj\\.1','txtfusion\\..*']";
+
+/// Which model a LoRA is trained for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum BaseModel {
+    /// Trained on Krea 2 RAW, used with Krea 2 Turbo.
+    #[default]
+    Krea2,
+    /// Trained on Z-Image (base), used with Z-Image Turbo.
+    ZImage,
+}
+
+impl BaseModel {
+    pub fn label(self) -> &'static str {
+        match self {
+            BaseModel::Krea2 => "Krea 2",
+            BaseModel::ZImage => "Z-Image",
+        }
+    }
+
+    /// The trainer's scripts: cache latents, cache captions, train.
+    fn scripts(self) -> [&'static str; 3] {
+        match self {
+            BaseModel::Krea2 => ["krea2_cache_latents.py", "krea2_cache_text_encoder_outputs.py", "krea2_train_network.py"],
+            BaseModel::ZImage => ["zimage_cache_latents.py", "zimage_cache_text_encoder_outputs.py", "zimage_train_network.py"],
+        }
+    }
+
+    /// The most transformer blocks the trainer can keep off the GPU.
+    fn max_blocks_to_swap(self) -> u8 {
+        match self {
+            BaseModel::Krea2 => 26,
+            BaseModel::ZImage => 28,
+        }
+    }
+}
+
+/// The optimizer a run uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Optimizer {
+    /// AdamW 8-bit on NVIDIA (less VRAM), AdamW elsewhere (bitsandbytes is
+    /// NVIDIA-only).
+    #[default]
+    Auto,
+    AdamW,
+    AdamW8bit,
+    /// Sets its own step size from the gradients; uses the least memory.
+    Adafactor,
+}
+
+impl Optimizer {
+    pub fn label(self) -> &'static str {
+        match self {
+            Optimizer::Auto => "Auto",
+            Optimizer::AdamW => "AdamW",
+            Optimizer::AdamW8bit => "AdamW 8-bit",
+            Optimizer::Adafactor => "Adafactor",
+        }
+    }
+
+    /// What `--optimizer_type` is given on `backend`.
+    fn arg(self, backend: GpuBackend) -> &'static str {
+        match self {
+            Optimizer::Auto if backend == GpuBackend::Cuda => "adamw8bit",
+            Optimizer::Auto | Optimizer::AdamW => "adamw",
+            // Asked for by name on a card it can't run on: the nearest thing.
+            Optimizer::AdamW8bit if backend == GpuBackend::Cuda => "adamw8bit",
+            Optimizer::AdamW8bit => "adamw",
+            Optimizer::Adafactor => "adafactor",
+        }
+    }
+}
 
 /// Training goal presets with community-calibrated Krea 2 defaults.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -148,6 +249,31 @@ pub struct Krea2JobConfig {
     pub prompt_subject: String,
     pub prompt_scene: String,
     pub prompt_control: String,
+    /// Which model the LoRA is for.
+    pub base: BaseModel,
+    /// Draw previews the Turbo way (8 steps) when the files for it are there.
+    pub turbo_previews: bool,
+    /// Save a checkpoint every this many steps; 0 saves one with each preview.
+    pub checkpoint_every: u32,
+    /// How many times each image is seen per epoch.
+    pub repeats: u32,
+    pub batch_size: u32,
+    /// Steps whose gradients are added up before the weights change.
+    pub grad_accum: u32,
+    pub optimizer: Optimizer,
+    /// Share of the LoRA's neurons left out at each step (0 = none).
+    pub network_dropout: f32,
+    pub seed: u32,
+    /// Steps a run this one continues had already trained. Every step this
+    /// run reports (progress, previews, checkpoints) is counted from there.
+    pub step_offset: u32,
+    /// The learning rate this LoRA's first run started at, for a run that
+    /// continues another (0: this is the first, or a run from before this was
+    /// kept). A run's own `learning_rate` is already where its schedule had
+    /// got to, so what comes after is worked out from this one — otherwise
+    /// each run trained on from the last would start lower than it, until
+    /// more training changed nothing.
+    pub first_learning_rate: f32,
 }
 
 impl Default for Krea2JobConfig {
@@ -168,6 +294,17 @@ impl Default for Krea2JobConfig {
             prompt_subject: String::new(),
             prompt_scene: String::new(),
             prompt_control: String::new(),
+            base: BaseModel::Krea2,
+            turbo_previews: true,
+            checkpoint_every: 0,
+            repeats: 1,
+            batch_size: 1,
+            grad_accum: 1,
+            optimizer: Optimizer::Auto,
+            network_dropout: 0.0,
+            seed: 42,
+            step_offset: 0,
+            first_learning_rate: 0.0,
         }
     }
 }
@@ -237,6 +374,84 @@ impl Krea2JobConfig {
             prompt_subject: clean_text(&self.prompt_subject, MAX_PROMPT_CHARS),
             prompt_scene: clean_text(&self.prompt_scene, MAX_PROMPT_CHARS),
             prompt_control: clean_text(&self.prompt_control, MAX_PROMPT_CHARS),
+            base: self.base,
+            turbo_previews: self.turbo_previews,
+            checkpoint_every: if self.checkpoint_every == 0 { 0 } else { self.checkpoint_every.clamp(50, steps) },
+            repeats: self.repeats.clamp(1, 20),
+            batch_size: self.batch_size.clamp(1, 8),
+            grad_accum: self.grad_accum.clamp(1, 16),
+            optimizer: self.optimizer,
+            network_dropout: if self.network_dropout.is_finite() { self.network_dropout.clamp(0.0, 0.5) } else { 0.0 },
+            seed: self.seed,
+            step_offset: self.step_offset.min(MAX_STEPS * 4),
+            first_learning_rate: if self.first_learning_rate.is_finite() { self.first_learning_rate.clamp(0.0, 1e-3) } else { 0.0 },
+        }
+    }
+
+    /// The learning rate this LoRA's first run started at: this run's own,
+    /// unless it continues another. (For one that does and doesn't say — a
+    /// run from before that was kept — the preset's, the likeliest.)
+    pub fn starting_rate(&self) -> f32 {
+        if self.first_learning_rate > 0.0 {
+            self.first_learning_rate
+        } else if self.step_offset > 0 {
+            self.preset.default_lr()
+        } else {
+            self.learning_rate
+        }
+    }
+
+    /// The job that trains this one's finished LoRA for `more` steps more,
+    /// from `done`. Gently — at three tenths of the rate the first run
+    /// started at — since the LoRA is already where its schedule left it;
+    /// and the same again however many times it is asked for.
+    pub fn extended(&self, done: u32, more: u32) -> Krea2JobConfig {
+        let first = self.starting_rate();
+        Krea2JobConfig {
+            steps: more,
+            step_offset: done,
+            learning_rate: (first * 0.3).max(1e-6),
+            first_learning_rate: first,
+            ..self.clone()
+        }
+    }
+
+    /// The job that carries on from `done` steps of this one toward its
+    /// `steps`: the steps that are left, at the learning rate this run's
+    /// cosine schedule had reached by then. `None` when fewer than
+    /// [`MIN_STEPS`] would be left.
+    ///
+    /// (The trainer's own `--resume` restores the optimizer but starts its
+    /// step count — and so its learning-rate schedule and its step limit —
+    /// from zero again, so a run is carried on as a new one that loads the
+    /// checkpoint's weights.)
+    pub fn continued(&self, done: u32) -> Option<Krea2JobConfig> {
+        let total = self.step_offset.saturating_add(self.steps);
+        let left = total.checked_sub(done).filter(|left| *left >= MIN_STEPS)?;
+        // Where this run's own schedule was at `done`.
+        let through = (done.saturating_sub(self.step_offset) as f32 / self.steps.max(1) as f32).clamp(0.0, 1.0);
+        let cosine = 0.5 * (1.0 + (std::f32::consts::PI * through).cos());
+        Some(Krea2JobConfig {
+            steps: left,
+            step_offset: done,
+            // Never so low that the rest of the run learns nothing.
+            learning_rate: (self.learning_rate * cosine.max(0.15)).max(1e-6),
+            first_learning_rate: self.starting_rate(),
+            ..self.clone()
+        })
+    }
+
+    /// The step this run ends at, counting what came before it.
+    pub fn end_step(&self) -> u32 {
+        self.step_offset.saturating_add(self.steps)
+    }
+
+    /// How often a checkpoint is saved.
+    pub fn save_every(&self) -> u32 {
+        let steps = self.steps.max(MIN_STEPS);
+        match self.checkpoint_every {
+            0 => self.preview_every.clamp(50, steps),
+            n => n.clamp(50, steps),
         }
     }
 
@@ -317,10 +532,17 @@ fn clean_text(text: &str, max_chars: usize) -> String {
 /// What files/components are already installed locally for Krea 2 training.
 #[derive(Clone, Debug, Default)]
 pub struct InstallStatus {
+    /// The model these are the files of.
+    pub base: BaseModel,
     pub python: Option<PathBuf>,
     pub musubi_dir: Option<PathBuf>,
+    /// The model that is trained on (Krea 2 RAW, or Z-Image base).
     pub raw_dit: Option<PathBuf>,
+    /// Krea 2 only: the full Turbo model, for previews without block swap.
     pub turbo_dit: Option<PathBuf>,
+    /// Krea 2 only: the Turbo LoRA in the trainer's format, for previews on
+    /// any card.
+    pub turbo_lora: Option<PathBuf>,
     pub text_encoder: Option<PathBuf>,
     pub vae: Option<PathBuf>,
 }
@@ -335,23 +557,72 @@ impl InstallStatus {
     }
 
     pub fn missing_summary(&self) -> Vec<&'static str> {
+        let krea2 = self.base == BaseModel::Krea2;
         let mut m = Vec::new();
         if self.python.is_none() {
             m.push("Training Python environment");
         }
         if self.musubi_dir.is_none() {
-            m.push("Musubi Tuner (Krea 2 engine)");
+            m.push("Musubi Tuner (training engine)");
         }
         if self.raw_dit.is_none() {
-            m.push("Krea 2 RAW model (~26.3 GB)");
+            m.push(if krea2 { "Krea 2 RAW model (~26.3 GB)" } else { "Z-Image base model (~12.3 GB)" });
         }
         if self.text_encoder.is_none() {
-            m.push("Qwen3-VL 4B encoder (~8.9 GB)");
+            m.push(if krea2 { "Qwen3-VL 4B encoder (~8.9 GB)" } else { "Qwen3 4B encoder (~8.0 GB)" });
         }
         if self.vae.is_none() {
-            m.push("Qwen-Image VAE (~243 MB)");
+            m.push(if krea2 { "Qwen-Image VAE (~243 MB)" } else { "Z-Image VAE (~335 MB)" });
         }
         m
+    }
+
+    /// The Turbo files previews can be drawn with.
+    pub fn turbo(&self) -> TurboAssets {
+        TurboAssets { dit: self.turbo_dit.is_some(), lora: self.turbo_lora.is_some() }
+    }
+
+    /// Bytes [`run_setup`] would still download for `plan`.
+    pub fn bytes_to_download(&self, plan: SetupPlan) -> u64 {
+        let krea2 = self.base == BaseModel::Krea2;
+        let mut need = 0;
+        if self.python.is_none() || self.musubi_dir.is_none() {
+            need += SIZE_TRAINER_ENV;
+        }
+        if self.raw_dit.is_none() {
+            need += if krea2 { SIZE_KREA2_RAW } else { SIZE_ZIMAGE_DIT };
+        }
+        if self.text_encoder.is_none() {
+            need += if krea2 { SIZE_KREA2_TE } else { SIZE_ZIMAGE_TE };
+        }
+        if self.vae.is_none() {
+            need += if krea2 { SIZE_KREA2_VAE } else { SIZE_ZIMAGE_VAE };
+        }
+        if krea2 && plan.turbo_lora && self.turbo_lora.is_none() {
+            need += SIZE_KREA2_TURBO_LORA;
+        }
+        if krea2 && plan.turbo_dit && self.turbo_dit.is_none() {
+            need += SIZE_KREA2_TURBO;
+        }
+        need
+    }
+}
+
+/// What a setup run is to get.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SetupPlan {
+    pub base: BaseModel,
+    /// Krea 2: the Turbo LoRA (~470 MB), for fast previews on any card.
+    pub turbo_lora: bool,
+    /// Krea 2: the full Turbo model (~26.3 GB), for cards that train without
+    /// block swap.
+    pub turbo_dit: bool,
+}
+
+impl SetupPlan {
+    /// What training `base` needs, with the small Turbo LoRA for Krea 2.
+    pub fn for_base(base: BaseModel) -> SetupPlan {
+        SetupPlan { base, turbo_lora: base == BaseModel::Krea2, turbo_dit: false }
     }
 }
 
@@ -434,9 +705,21 @@ pub fn musubi_root() -> PathBuf {
 /// Whether `root` holds the pinned trainer commit, scripts included.
 fn musubi_ready(root: &Path) -> bool {
     std::fs::read_to_string(root.join(MUSUBI_REF_FILE)).is_ok_and(|s| s.trim() == MUSUBI_REF)
-        && ["krea2_train_network.py", "krea2_cache_latents.py", "krea2_cache_text_encoder_outputs.py"]
+        && [BaseModel::Krea2, BaseModel::ZImage]
             .iter()
+            .flat_map(|base| base.scripts())
             .all(|name| musubi_script(root, name).is_some())
+}
+
+/// Files only training uses (`<models_root>/training/models`): they would
+/// only clutter Generate's pickers in ComfyUI's folders.
+fn training_models_dir() -> PathBuf {
+    training_root().join("models")
+}
+
+/// The Turbo LoRA converted to the trainer's own key names.
+fn turbo_lora_path() -> PathBuf {
+    training_models_dir().join("krea2_turbo_lora_rank_64.safetensors")
 }
 
 /// Locate the Krea 2 script inside `musubi_root()` (supports both top-level and
@@ -464,24 +747,44 @@ fn find_first_existing(dir: &Path, candidates: &[&str]) -> Option<PathBuf> {
 /// Generate downloads) are a different format its Krea 2 loader doesn't read,
 /// so accepting them here would only move the failure into the training run.
 pub fn inspect_install() -> InstallStatus {
+    inspect_install_for(BaseModel::Krea2)
+}
+
+/// [`inspect_install`] for either model. The trainer and its environment are
+/// the same for both; the weights are each model's own.
+pub fn inspect_install_for(base: BaseModel) -> InstallStatus {
     let env = train_env_dir();
     let musubi = musubi_root();
+    let turbo_lora = turbo_lora_path();
     InstallStatus {
         python: env_ready(&env).then(|| env_python(&env)),
         musubi_dir: musubi_ready(&musubi).then_some(musubi),
-        ..weights_in(&comfy_root().join("ComfyUI").join("models"))
+        turbo_lora: (base == BaseModel::Krea2 && turbo_lora.is_file()).then_some(turbo_lora),
+        ..weights_in(&comfy_root().join("ComfyUI").join("models"), base)
     }
 }
 
-/// The Krea 2 training weights present in a ComfyUI `models` folder.
-fn weights_in(models: &Path) -> InstallStatus {
+/// The training weights for `base` present in a ComfyUI `models` folder.
+fn weights_in(models: &Path, base: BaseModel) -> InstallStatus {
     let diff = models.join("diffusion_models");
-    InstallStatus {
-        raw_dit: find_first_existing(&diff, &["krea2_raw_bf16.safetensors", "raw.safetensors"]),
-        turbo_dit: find_first_existing(&diff, &["krea2_turbo_bf16.safetensors", "turbo.safetensors"]),
-        text_encoder: find_first_existing(&models.join("text_encoders"), &["qwen3vl_4b_bf16.safetensors"]),
-        vae: find_first_existing(&models.join("vae"), &["qwen_image_vae.safetensors"]),
-        ..Default::default()
+    match base {
+        BaseModel::Krea2 => InstallStatus {
+            base,
+            raw_dit: find_first_existing(&diff, &["krea2_raw_bf16.safetensors", "raw.safetensors"]),
+            turbo_dit: find_first_existing(&diff, &["krea2_turbo_bf16.safetensors", "turbo.safetensors"]),
+            text_encoder: find_first_existing(&models.join("text_encoders"), &["qwen3vl_4b_bf16.safetensors"]),
+            vae: find_first_existing(&models.join("vae"), &["qwen_image_vae.safetensors"]),
+            ..Default::default()
+        },
+        // The base model, not the Turbo one Generate draws with: a LoRA
+        // trained on the distilled model undoes its distillation.
+        BaseModel::ZImage => InstallStatus {
+            base,
+            raw_dit: find_first_existing(&diff, &["z_image_bf16.safetensors"]),
+            text_encoder: find_first_existing(&models.join("text_encoders"), &["qwen_3_4b.safetensors"]),
+            vae: find_first_existing(&models.join("vae"), &["ae.safetensors"]),
+            ..Default::default()
+        },
     }
 }
 
@@ -518,24 +821,35 @@ pub(crate) const CANCELLED: &str = "Cancelled";
 /// Nothing is installed into ComfyUI's Python: musubi-tuner pins its own
 /// transformers / diffusers / accelerate / huggingface-hub versions, and
 /// putting those where Text to Image runs could break it.
-pub fn run_setup(cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result<(), String> {
+///
+/// `plan` says for which model, and which of the optional Turbo files for
+/// previews to get as well. Whatever is already there is left as it is, so
+/// this is also how the Turbo files are added to a finished setup.
+pub fn run_setup(plan: SetupPlan, cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let _ = (cancel, emit);
-        Err("Local Krea 2 training needs an NVIDIA or AMD GPU (use Link to train on another PC).".into())
+        let _ = (plan, cancel, emit);
+        Err("Local LoRA training needs an NVIDIA or AMD GPU (use Link to train on another PC).".into())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        setup_steps(cancel, emit)
+        setup_steps(plan, cancel, emit)
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn setup_steps(cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result<(), String> {
+fn setup_steps(plan: SetupPlan, cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result<(), String> {
     let stop_if_cancelled = || if cancel.load(Ordering::SeqCst) { Err(CANCELLED.to_string()) } else { Ok(()) };
     let root = training_root();
     let models = comfy_root().join("ComfyUI").join("models");
     std::fs::create_dir_all(&root).map_err(|e| format!("create training dir: {e}"))?;
+    // Before the first byte: a download that fills the drive 30 GB in helps
+    // nobody. (What a stopped download already fetched counts as still
+    // needed, so this errs on the side of asking for too much room.)
+    let need = inspect_install_for(plan.base).bytes_to_download(plan);
+    if need > 0 {
+        runs::check_free_space(&root, need + 2 * GB, "the training setup")?;
+    }
     for sub in ["diffusion_models", "text_encoders", "vae", "loras"] {
         std::fs::create_dir_all(models.join(sub)).map_err(|e| format!("create models dir: {e}"))?;
     }
@@ -604,39 +918,139 @@ fn setup_steps(cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result
     }
     stop_if_cancelled()?;
 
-    // 3. Krea 2 training weights (ungated Comfy-Org/Krea-2).
-    let status = inspect_install();
-    if status.vae.is_none() {
-        emit(EngineEvent::Stage("Downloading Qwen-Image VAE (~243 MB)…".into()));
-        download_file(KREA2_VAE_URL, &models.join("vae").join("qwen_image_vae.safetensors"), "Qwen-Image VAE", cancel, emit)?;
-    }
-    if status.text_encoder.is_none() {
-        emit(EngineEvent::Stage("Downloading Qwen3-VL 4B encoder (~8.9 GB)…".into()));
-        download_file(
-            KREA2_TE_BF16_URL,
-            &models.join("text_encoders").join("qwen3vl_4b_bf16.safetensors"),
-            "Qwen3-VL 4B",
-            cancel,
-            emit,
-        )?;
-    }
-    if status.raw_dit.is_none() {
-        emit(EngineEvent::Stage("Downloading Krea 2 RAW base model (~26.3 GB)…".into()));
-        download_file(
-            KREA2_RAW_URL,
-            &models.join("diffusion_models").join("krea2_raw_bf16.safetensors"),
-            "Krea 2 RAW",
-            cancel,
-            emit,
-        )?;
+    // 3. The model's training weights (ungated Comfy-Org repositories).
+    let status = inspect_install_for(plan.base);
+    // (url, folder in ComfyUI's models, file name, what to call it, size)
+    let weights: [(bool, &str, &str, &str, &str, &str); 3] = match plan.base {
+        BaseModel::Krea2 => [
+            (status.vae.is_none(), KREA2_VAE_URL, "vae", "qwen_image_vae.safetensors", "Qwen-Image VAE", "~243 MB"),
+            (status.text_encoder.is_none(), KREA2_TE_BF16_URL, "text_encoders", "qwen3vl_4b_bf16.safetensors", "Qwen3-VL 4B encoder", "~8.9 GB"),
+            (status.raw_dit.is_none(), KREA2_RAW_URL, "diffusion_models", "krea2_raw_bf16.safetensors", "Krea 2 RAW base model", "~26.3 GB"),
+        ],
+        BaseModel::ZImage => [
+            (status.vae.is_none(), ZIMAGE_VAE_URL, "vae", "ae.safetensors", "Z-Image VAE", "~335 MB"),
+            (status.text_encoder.is_none(), ZIMAGE_TE_URL, "text_encoders", "qwen_3_4b.safetensors", "Qwen3 4B encoder", "~8.0 GB"),
+            (status.raw_dit.is_none(), ZIMAGE_DIT_URL, "diffusion_models", "z_image_bf16.safetensors", "Z-Image base model", "~12.3 GB"),
+        ],
+    };
+    for (missing, url, folder, file, what, size) in weights {
+        if missing {
+            emit(EngineEvent::Stage(format!("Downloading {what} ({size})…")));
+            download_file(url, &models.join(folder).join(file), what, cancel, emit)?;
+        }
     }
 
-    let after = inspect_install();
+    // 4. Krea 2: the Turbo files previews are drawn with (both optional).
+    if plan.base == BaseModel::Krea2 {
+        if plan.turbo_lora && status.turbo_lora.is_none() {
+            fetch_turbo_lora(&musubi, &env_python(&env), cancel, emit)?;
+        }
+        if plan.turbo_dit && status.turbo_dit.is_none() {
+            emit(EngineEvent::Stage("Downloading Krea 2 Turbo model for previews (~26.3 GB)…".into()));
+            download_file(
+                KREA2_TURBO_URL,
+                &models.join("diffusion_models").join("krea2_turbo_bf16.safetensors"),
+                "Krea 2 Turbo",
+                cancel,
+                emit,
+            )?;
+        }
+    }
+
+    let after = inspect_install_for(plan.base);
     if !after.ready() {
         return Err(format!("Setup finished but still missing: {}", after.missing_summary().join(", ")));
     }
-    emit(EngineEvent::Stage("Krea 2 trainer is ready".into()));
+    emit(EngineEvent::Stage(format!("{} trainer is ready", plan.base.label())));
     Ok(())
+}
+
+/// Download the Turbo LoRA and convert it to the trainer's format.
+///
+/// Comfy-Org publishes it with ComfyUI's key names
+/// (`diffusion_model.blocks.0.attn.gate.lora_down.weight`); the trainer's
+/// `--turbo_lora` reads its own (`lora_unet_blocks_0_attn_gate.…`, with an
+/// `alpha` per module). The trainer's own `convert_lora.py` does exactly that
+/// renaming. A failure here is not a failed setup: previews then run on the
+/// RAW model, as they did before.
+#[cfg(not(target_os = "macos"))]
+fn fetch_turbo_lora(musubi: &Path, python: &Path, cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result<(), String> {
+    let dir = training_models_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create training models dir: {e}"))?;
+    let downloaded = dir.join("krea2_turbo_lora_comfy.safetensors");
+    emit(EngineEvent::Stage("Downloading Krea 2 Turbo LoRA for fast previews (~470 MB)…".into()));
+    download_file(KREA2_TURBO_LORA_URL, &downloaded, "Krea 2 Turbo LoRA", cancel, emit)?;
+
+    emit(EngineEvent::Stage("Converting the Turbo LoRA for the trainer…".into()));
+    let converted = turbo_lora_path();
+    let tmp = crate::net::part_path(&converted);
+    let _ = std::fs::remove_file(&tmp);
+    let result = match musubi_script(musubi, "convert_lora.py") {
+        None => Err("convert_lora.py missing from musubi-tuner".to_string()),
+        Some(script) => run_cmd_logged(
+            musubi,
+            &python.to_string_lossy(),
+            &[
+                &script.to_string_lossy(),
+                "--input",
+                &downloaded.to_string_lossy(),
+                "--output",
+                &tmp.to_string_lossy(),
+                "--target",
+                "default",
+            ],
+            &[("PYTHONPATH", musubi.join("src").to_string_lossy().to_string()), ("PYTHONIOENCODING", "utf-8".into())],
+            cancel,
+            emit,
+        ),
+    };
+    let result = result.and_then(|()| {
+        // A LoRA the trainer would find nothing in is worse than none: it
+        // would draw 8-step previews on a model that needs 24.
+        if !lora_has_trainer_keys(&tmp) {
+            return Err("the converted file isn't in the trainer's format".to_string());
+        }
+        std::fs::rename(&tmp, &converted).map_err(|e| format!("keep the converted Turbo LoRA: {e}"))
+    });
+    let _ = std::fs::remove_file(&tmp);
+    match result {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&downloaded);
+            Ok(())
+        }
+        Err(e) if e == CANCELLED => Err(e),
+        Err(e) => {
+            let _ = std::fs::remove_file(&downloaded);
+            emit(EngineEvent::Log(format!("Couldn't prepare the Turbo LoRA ({e}); previews will use the RAW model.")));
+            Ok(())
+        }
+    }
+}
+
+/// The JSON header of a `.safetensors` file: 8 bytes of length, then that
+/// many bytes of JSON. `None` for anything else.
+fn read_safetensors_header(path: &Path) -> Option<(serde_json::Map<String, serde_json::Value>, u64)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut len = [0u8; 8];
+    file.read_exact(&mut len).ok()?;
+    let len = u64::from_le_bytes(len);
+    // (A LoRA's header is tens of kilobytes; 100 MB is the format's own cap.)
+    if len == 0 || len > 100_000_000 || len + 8 > file.metadata().ok()?.len() {
+        return None;
+    }
+    let mut json = vec![0u8; len as usize];
+    file.read_exact(&mut json).ok()?;
+    match serde_json::from_slice(&json).ok()? {
+        serde_json::Value::Object(map) => Some((map, len)),
+        _ => None,
+    }
+}
+
+/// Whether a LoRA file is in the trainer's own format: modules named
+/// `lora_unet_…`, each with its `lora_down`.
+fn lora_has_trainer_keys(path: &Path) -> bool {
+    read_safetensors_header(path)
+        .is_some_and(|(header, _)| header.keys().any(|k| k.starts_with("lora_unet_") && k.ends_with(".lora_down.weight")))
 }
 
 /// Run by the training environment's Python at the end of setup: fails unless
@@ -733,137 +1147,25 @@ fn only_subdir(dir: &Path) -> Option<PathBuf> {
     dirs.next().is_none().then_some(first)
 }
 
-/// Summary of a scanned training dataset folder.
-#[derive(Clone, Debug, Default)]
-pub struct DatasetScan {
-    pub image_count: usize,
-    pub captioned_count: usize,
-    /// Whether the folder could be read at all.
-    pub readable: bool,
-    /// Every non-empty caption, lower-cased: what [`Self::warning`] looks the
-    /// trigger word up in, so typing in the trigger field never touches the disk.
-    captions: Vec<String>,
-}
-
-impl DatasetScan {
-    /// What to tell the user about this folder for `trigger`, if anything.
-    pub fn warning(&self, trigger: &str) -> Option<String> {
-        let trig = trigger.trim();
-        let trig_low = trig.to_ascii_lowercase();
-        if !self.readable {
-            Some("Folder doesn't exist or can't be read.".into())
-        } else if self.image_count == 0 {
-            Some("No images (.png/.jpg/.webp) found in this folder.".into())
-        } else if self.image_count < 8 {
-            Some("Fewer than 8 images — 15–40 varied photos give much cleaner Krea 2 results.".into())
-        } else if self.captioned_count == 0 {
-            Some("No .txt captions found — fallback trigger captions will be auto-generated, or tag them in Tag Manager first for best quality.".into())
-        } else if !trig_low.is_empty() && !self.captions.iter().any(|c| c.contains(&trig_low)) {
-            Some(format!("Trigger word '{trig}' wasn't found in your .txt captions — it will be prepended automatically during staging."))
-        } else {
-            None
-        }
-    }
-}
-
-const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
-
-fn has_image_ext(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
-}
-
-pub fn is_train_image(path: &Path) -> bool {
-    path.is_file() && has_image_ext(path)
-}
-
-/// Whether a file sent as part of a dataset is one training uses: an image or
-/// a `.txt` caption.
-pub fn is_dataset_file_name(name: &Path) -> bool {
-    has_image_ext(name) || name.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("txt"))
-}
-
-/// Scan `dir` for training images + matching `.txt` captions. Reads every
-/// caption, so call it off the UI thread.
-pub fn scan_dataset(dir: &Path) -> DatasetScan {
-    let mut scan = DatasetScan::default();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return scan;
-    };
-    scan.readable = true;
-    for p in rd.flatten().map(|e| e.path()).filter(|p| is_train_image(p)) {
-        scan.image_count += 1;
-        if let Ok(content) = std::fs::read_to_string(p.with_extension("txt")) {
-            let trimmed = content.trim();
-            if !trimmed.is_empty() {
-                scan.captioned_count += 1;
-                scan.captions.push(trimmed.to_ascii_lowercase());
-            }
-        }
-    }
-    scan
-}
-
-/// Stage a clean per-run dataset folder (copying or hard-linking images and
-/// ensuring every image has a `.txt` caption containing the trigger word)
-/// without modifying the user's original dataset folder!
-fn stage_dataset(source_dir: &Path, staged_dir: &Path, trigger: &str) -> Result<usize, String> {
-    std::fs::create_dir_all(staged_dir).map_err(|e| format!("create staged dataset: {e}"))?;
-    let trig = trigger.trim();
-    let trig_low = trig.to_ascii_lowercase();
-    let mut count = 0usize;
-    let mut files: Vec<PathBuf> = std::fs::read_dir(source_dir)
-        .map_err(|e| format!("read dataset folder: {e}"))?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| is_train_image(p))
-        .collect();
-    files.sort();
-
-    for (idx, src) in files.iter().enumerate() {
-        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
-        let stem = format!("img_{idx:04}");
-        let dst_img = staged_dir.join(format!("{stem}.{ext}"));
-        if std::fs::hard_link(src, &dst_img).is_err() {
-            std::fs::copy(src, &dst_img).map_err(|e| format!("copy {}: {e}", src.display()))?;
-        }
-        let raw_cap = std::fs::read_to_string(src.with_extension("txt")).unwrap_or_default();
-        let trimmed = raw_cap.trim();
-        let final_cap = if trimmed.is_empty() {
-            if trig.is_empty() { "a photograph".to_string() } else { trig.to_string() }
-        } else if !trig.is_empty() && !trimmed.to_ascii_lowercase().contains(&trig_low) {
-            format!("{trig}, {trimmed}")
-        } else {
-            trimmed.to_string()
-        };
-        std::fs::write(staged_dir.join(format!("{stem}.txt")), final_cap)
-            .map_err(|e| format!("write caption: {e}"))?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err("No training images found in the selected folder.".into());
-    }
-    Ok(count)
-}
-
 /// Format a `musubi-tuner` dataset `.toml` for Krea 2 multi-resolution aspect bucketing.
-pub fn build_dataset_toml(image_dir: &Path, cache_dir: &Path, resolution: u32) -> String {
+pub fn build_dataset_toml(image_dir: &Path, cache_dir: &Path, cfg: &Krea2JobConfig) -> String {
     let img_s = toml_escape_path(image_dir);
     let cache_s = toml_escape_path(cache_dir);
-    let res = resolution.clamp(512, 1280);
+    let res = cfg.resolution.clamp(512, 1280);
+    let batch = cfg.batch_size.clamp(1, 8);
+    let repeats = cfg.repeats.clamp(1, 20);
     format!(
         "[general]\n\
          resolution = [{res}, {res}]\n\
          caption_extension = \".txt\"\n\
-         batch_size = 1\n\
+         batch_size = {batch}\n\
          enable_bucket = true\n\
          bucket_no_upscale = false\n\
          \n\
          [[datasets]]\n\
          image_directory = \"{img_s}\"\n\
          cache_directory = \"{cache_s}\"\n\
-         num_repeats = 1\n"
+         num_repeats = {repeats}\n"
     )
 }
 
@@ -871,12 +1173,15 @@ pub fn build_dataset_toml(image_dir: &Path, cache_dir: &Path, resolution: u32) -
 pub fn build_sample_prompts(cfg: &Krea2JobConfig, preview_mode: SamplePreviewMode) -> String {
     let [p0, p1, p2] = cfg.resolved_prompts();
     let res = cfg.resolution.clamp(512, 1024);
-    let flags = match preview_mode {
-        SamplePreviewMode::TurboCached | SamplePreviewMode::TurboStreaming => {
-            format!("--w {res} --h {res} --s 8 --l 1")
-        }
-        SamplePreviewMode::RawCfg => {
+    let flags = match cfg.base {
+        // Turbo (the model itself, or its LoRA on RAW): 8 steps, no CFG.
+        BaseModel::Krea2 if preview_mode.is_turbo() => format!("--w {res} --h {res} --s 8 --l 1"),
+        BaseModel::Krea2 => {
             format!("--w {res} --h {res} --s 24 --l 5.5 --n \"blurry, deformed, low quality, artifacts\"")
+        }
+        // The base model needs CFG (the trainer's own Z-Image example).
+        BaseModel::ZImage => {
+            format!("--w {res} --h {res} --fs 3 --s 20 --l 4 --n \"blurry, deformed, low quality, artifacts\"")
         }
     };
     format!(
@@ -894,11 +1199,37 @@ fn toml_escape_path(p: &Path) -> String {
 /// Output of a finished (or stopped-with-checkpoints) Krea 2 training run.
 #[derive(Clone, Debug)]
 pub struct RunResult {
+    /// The LoRA as the trainer saved it: the finished one, or the latest
+    /// checkpoint of a run that was stopped.
     pub final_lora: Option<PathBuf>,
+    /// The step `final_lora` was saved at, counted from the first run's
+    /// first step.
+    pub final_step: u32,
+    /// `final_lora` in the form ComfyUI loads: the same file for Krea 2, a
+    /// converted copy for Z-Image.
+    pub comfy_lora: Option<PathBuf>,
     pub output_dir: PathBuf,
     /// The run's own folder (holds `output_dir`); see [`discard_run`].
     pub run_dir: PathBuf,
     pub installed_to_comfy: Option<PathBuf>,
+}
+
+/// What a run trains on, beyond the job's numbers.
+#[derive(Clone, Debug, Default)]
+pub struct RunSource {
+    pub dataset: DatasetSource,
+    /// A LoRA to start from: a checkpoint of the run this one continues.
+    pub init_weights: Option<PathBuf>,
+    /// The folder of the run this one continues (its name), for the history.
+    pub continued_from: String,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl RunSource {
+    /// A fresh run on the images in `dir`.
+    pub fn folder(dir: &Path) -> RunSource {
+        RunSource { dataset: DatasetSource::flat(dir), ..Default::default() }
+    }
 }
 
 /// Who a run is for, which decides where its files go and what stays on disk.
@@ -932,11 +1263,42 @@ fn runs_parent(run_for: RunFor) -> PathBuf {
 static TRAINING: AtomicBool = AtomicBool::new(false);
 
 /// Holds [`TRAINING`]; released on drop, so every way out of a run frees it.
-struct TrainingGuard;
+/// Also holds a lock file, so a second copy of the app on this PC can't start
+/// a run on the same GPU either.
+struct TrainingGuard {
+    _across_apps: Option<std::fs::File>,
+}
 
 impl TrainingGuard {
     fn acquire() -> Option<TrainingGuard> {
-        (!TRAINING.swap(true, Ordering::SeqCst)).then_some(TrainingGuard)
+        if TRAINING.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        match Self::lock_across_apps() {
+            Ok(file) => Some(TrainingGuard { _across_apps: file }),
+            Err(()) => {
+                TRAINING.store(false, Ordering::SeqCst);
+                None
+            }
+        }
+    }
+
+    /// `Err` only when another app holds the lock; a lock file that can't be
+    /// made at all doesn't stop a run.
+    fn lock_across_apps() -> Result<Option<std::fs::File>, ()> {
+        if cfg!(test) {
+            return Ok(None);
+        }
+        let root = training_root();
+        let _ = std::fs::create_dir_all(&root);
+        let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join("training.lock")) else {
+            return Ok(None);
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => Err(()),
+            Err(std::fs::TryLockError::Error(_)) => Ok(None),
+        }
     }
 }
 
@@ -952,7 +1314,9 @@ pub fn training_in_progress() -> bool {
 }
 
 /// Delete all but the `keep` most recently changed run folders in `parent`.
-pub(crate) fn prune_runs(parent: &Path, keep: usize, emit: &mut dyn FnMut(EngineEvent)) {
+/// Never one an app is still training in, and never `protect` (the run a new
+/// one is about to continue from).
+pub(crate) fn prune_runs(parent: &Path, keep: usize, protect: Option<&Path>, emit: &mut dyn FnMut(EngineEvent)) {
     let mut runs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(parent)
         .into_iter()
         .flatten()
@@ -962,6 +1326,9 @@ pub(crate) fn prune_runs(parent: &Path, keep: usize, emit: &mut dyn FnMut(Engine
         .collect();
     runs.sort_by_key(|run| std::cmp::Reverse(run.0));
     for (_, old) in runs.into_iter().skip(keep) {
+        if protect == Some(old.as_path()) || runs::in_use(&old) {
+            continue;
+        }
         if std::fs::remove_dir_all(&old).is_ok() {
             let name = old.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             emit(EngineEvent::Log(format!("Removed old training run folder {name}")));
@@ -977,17 +1344,19 @@ pub fn discard_run(run_dir: &Path) {
     }
 }
 
-/// Execute a full Krea 2 LoRA training run on this machine's GPU:
+/// Execute a full LoRA training run on this machine's GPU:
 /// 1. Stage dataset + TOML + fixed-seed sample prompts
-/// 2. Pre-cache latents (Qwen-Image VAE)
-/// 3. Pre-cache text encoder outputs (Qwen3-VL-4B)
-/// 4. Train LoRA on Krea 2 RAW with live progress, live previews, and checkpoint saving
+/// 2. Pre-cache latents (the model's VAE)
+/// 3. Pre-cache text encoder outputs
+/// 4. Train the LoRA with live progress, live previews, and checkpoint saving
 /// 5. For [`RunFor::ThisPc`], copy the resulting LoRA into ComfyUI's `models/loras/` folder
 ///
 /// `cfg` is run through [`Krea2JobConfig::sanitized`] first. One run at a
-/// time: a second call while one is going answers with an error.
+/// time: a second call while one is going answers with an error. The PC is
+/// kept awake for as long as the run takes, and the chat model and an idle
+/// ComfyUI are unloaded first: training is planned for the whole card.
 pub fn run_training(
-    dataset_dir: &Path,
+    source: &RunSource,
     cfg: &Krea2JobConfig,
     gpu: &LocalGpu,
     run_for: RunFor,
@@ -995,29 +1364,174 @@ pub fn run_training(
     emit: &mut dyn FnMut(EngineEvent),
 ) -> Result<RunResult, String> {
     let _busy = TrainingGuard::acquire()
-        .ok_or("Another Krea 2 training run is already using this PC's GPU. Try again when it finishes.")?;
+        .ok_or("Another training run is already using this PC's GPU. Try again when it finishes.")?;
     let cfg = cfg.sanitized();
-    let install = inspect_install();
+    let install = inspect_install_for(cfg.base);
     if !install.ready() {
         return Err(format!(
-            "Krea 2 trainer isn't set up on this PC (missing: {}).",
+            "The {} trainer isn't set up on this PC (missing: {}).",
+            cfg.base.label(),
             install.missing_summary().join(", ")
         ));
     }
 
     let parent = runs_parent(run_for);
+    // The run being continued must outlive the pruning below.
+    let continued = source.init_weights.as_deref().and_then(|w| w.ancestors().find(|a| a.parent() == Some(parent.as_path())));
     match run_for {
         // Room for this run among the kept ones.
-        RunFor::ThisPc => prune_runs(&parent, KEEP_RUNS.saturating_sub(1), emit),
+        RunFor::ThisPc => prune_runs(&parent, KEEP_RUNS.saturating_sub(1), continued, emit),
         // Only one run at a time, so anything here is left over from a run
         // that never got to clean up (the app was closed mid-training).
-        RunFor::LinkPeer => prune_runs(&parent, 0, emit),
+        RunFor::LinkPeer => prune_runs(&parent, 0, continued, emit),
     }
-    let stamp = chrono::Local::now().format("%Y%m%d_%H%M%S");
-    let run_dir = parent.join(format!("{}_{stamp}", cfg.lora_name));
+    // Checkpoints are the bulk of a run: about 14 MB per rank each.
+    let checkpoints = u64::from(cfg.steps / cfg.save_every().max(1)) + 2;
+    let need = checkpoints * u64::from(cfg.rank) * 15_000_000 + 2 * GB;
+    runs::check_free_space(&parent, need, "this run's checkpoints")?;
 
-    let res = train_in(&run_dir, dataset_dir, &cfg, gpu, install, lora_destination(run_for).as_deref(), cancel, emit);
-    tidy_run(&run_dir, res, run_for, &cfg.lora_name)
+    let stamp = chrono::Local::now();
+    let run_dir = parent.join(format!("{}_{}", cfg.lora_name, stamp.format("%Y%m%d_%H%M%S")));
+
+    // The LoRA a stopped run left in ComfyUI's LoRAs folder, which the run
+    // that carries it on is to replace.
+    let partial = match (continued, lora_destination(run_for)) {
+        (Some(dir), Some(loras)) => partial_lora_of(dir, &loras),
+        _ => None,
+    };
+
+    let _awake = runs::KeepAwake::new();
+    free_the_gpu(emit);
+    let mut log = runs::RunLog::start(
+        &run_dir,
+        runs::RunManifest {
+            job: cfg.clone(),
+            dataset_folder: source.dataset.dir.to_string_lossy().into_owned(),
+            include_subfolders: source.dataset.include_subfolders,
+            started: stamp.format("%Y-%m-%d %H:%M").to_string(),
+            ran_on: gpu.label(),
+            continued_from: source.continued_from.clone(),
+            ..Default::default()
+        },
+    );
+    let res = train_in(&run_dir, source, &cfg, gpu, install, lora_destination(run_for).as_deref(), cancel, &mut |ev| {
+        if let EngineEvent::Progress { step, loss, .. } = &ev {
+            log.progress(*step, *loss);
+        }
+        emit(ev)
+    });
+    // The folder may be removed next, and Windows won't with files open in it.
+    log.release();
+    let res = res.map(|mut run| {
+        if let (Some(new), Some(old)) = (&run.installed_to_comfy, &partial)
+            && replace_partial_lora(new, old)
+        {
+            emit(EngineEvent::Log(format!(
+                "Replaced the stopped run's LoRA: {}",
+                old.file_name().unwrap_or_default().to_string_lossy()
+            )));
+            run.installed_to_comfy = Some(old.clone());
+        }
+        run
+    });
+    let res = tidy_run(&run_dir, res, run_for, &cfg.lora_name);
+    match &res {
+        Ok(run) => {
+            let status = if cancel.load(Ordering::SeqCst) { runs::RunStatus::Stopped } else { runs::RunStatus::Finished };
+            log.manifest.last_step = log.manifest.last_step.max(run.final_step);
+            log.finish(status, "", run.installed_to_comfy.as_deref());
+        }
+        Err(e) if e == STOPPED => log.finish(runs::RunStatus::Stopped, "", None),
+        Err(e) => log.finish(runs::RunStatus::Failed, e, None),
+    }
+    res
+}
+
+/// The LoRA the run in `run_dir` put into `loras` when it was stopped (or
+/// broke off) before its end: what a run that carries it on replaces, rather
+/// than leaving a half-trained `name` beside the finished `name_2`. `None`
+/// for a run that finished — its LoRA is a finished one, and stays — and
+/// when the file isn't there any more.
+pub(crate) fn partial_lora_of(run_dir: &Path, loras: &Path) -> Option<PathBuf> {
+    let manifest = runs::RunManifest::load(run_dir).filter(|m| m.status != runs::RunStatus::Finished)?;
+    let name = manifest.installed.last()?;
+    // (A file name out of a file on disk: only ever a LoRA in that folder.)
+    let plain = Path::new(name).file_name().is_some_and(|n| n == name.as_str()) && name.ends_with(".safetensors");
+    let path = loras.join(name);
+    (plain && path.is_file()).then_some(path)
+}
+
+/// Put the LoRA just installed (`new`) in the place of the one it carries on
+/// (`old`). `false`, with both left as they are, when `old` can't be replaced
+/// — ComfyUI has it open while it draws with it.
+pub(crate) fn replace_partial_lora(new: &Path, old: &Path) -> bool {
+    new != old && new.is_file() && old.is_file() && std::fs::rename(new, old).is_ok()
+}
+
+/// How long a training step takes, measured here from when the steps are
+/// reported. The trainer's own figure (tqdm's) averages in the minutes a set
+/// of previews takes: after every one the time left read two or three times
+/// too long, and at the first step — after the Step 0 previews — as hours.
+#[derive(Default)]
+struct StepClock {
+    last: Option<(u32, Instant)>,
+    pace: Option<f32>,
+    /// Previews were drawn since the last step: the wait for the next one
+    /// isn't a step's.
+    previews_since: bool,
+}
+
+impl StepClock {
+    fn previews_drawn(&mut self) {
+        self.previews_since = true;
+    }
+
+    /// `step` was reported at `now`: the seconds a step takes, once one has
+    /// been timed.
+    fn step(&mut self, step: u32, now: Instant) -> Option<f32> {
+        match self.last {
+            Some((prev, at)) if step > prev => {
+                if !self.previews_since {
+                    let per = now.saturating_duration_since(at).as_secs_f32() / (step - prev) as f32;
+                    self.pace = Some(self.pace.map_or(per, |pace| pace * 0.7 + per * 0.3));
+                }
+                self.last = Some((step, now));
+                self.previews_since = false;
+            }
+            // (The wait for the first step isn't a step's either: the model
+            // is still settling onto the card — 45 s before 4.8 s steps.)
+            None => {
+                self.last = Some((step, now));
+                self.previews_since = true;
+            }
+            Some(_) => {}
+        }
+        self.pace
+    }
+}
+
+/// Give the whole graphics card to training: unload the chat model and stop
+/// the ComfyUI this app started, unless it is in the middle of an image. Both
+/// come back by themselves the next time they are used.
+fn free_the_gpu(emit: &mut dyn FnMut(EngineEvent)) {
+    if cfg!(test) {
+        return;
+    }
+    if crate::llm::worker_loaded() {
+        emit(EngineEvent::Log("Unloading the chat model to free the graphics card…".into()));
+        crate::llm::release_shared_worker();
+        crate::llm::wait_for_retired(Duration::from_secs(60));
+    }
+    #[cfg(not(target_os = "macos"))]
+    crate::generate::stop_server_if_ours();
+}
+
+/// The training plan for `base` on a `backend` card with `vram_gb`.
+pub fn plan_for(base: BaseModel, vram_gb: f32, backend: GpuBackend, turbo: TurboAssets) -> VramPlan {
+    match base {
+        BaseModel::Krea2 => super::gpu::plan_for_vram(vram_gb, backend, turbo),
+        BaseModel::ZImage => super::gpu::plan_for_zimage_vram(vram_gb),
+    }
 }
 
 /// Where a finished run's LoRA is installed: ComfyUI's LoRAs folder for this
@@ -1055,7 +1569,7 @@ fn tidy_run(run_dir: &Path, res: Result<RunResult, String>, run_for: RunFor, nam
 #[allow(clippy::too_many_arguments)]
 fn train_in(
     run_dir: &Path,
-    dataset_dir: &Path,
+    source: &RunSource,
     cfg: &Krea2JobConfig,
     gpu: &LocalGpu,
     install: InstallStatus,
@@ -1066,11 +1580,25 @@ fn train_in(
     let (Some(py), Some(musubi), Some(raw_dit), Some(te), Some(vae)) =
         (install.python, install.musubi_dir, install.raw_dit, install.text_encoder, install.vae)
     else {
-        return Err("Krea 2 trainer isn't set up on this PC.".into());
+        return Err("The trainer isn't set up on this PC.".into());
     };
-    let turbo_dit = install.turbo_dit;
+    let (turbo_dit, turbo_lora) = (install.turbo_dit, install.turbo_lora);
+    let turbo = if cfg.turbo_previews && cfg.live_previews {
+        TurboAssets { dit: turbo_dit.is_some(), lora: turbo_lora.is_some() }
+    } else {
+        TurboAssets::NONE
+    };
+    // A LoRA to start from is loaded by the trainer: only a `.safetensors`
+    // (any other extension is unpickled), and only one in its own format.
+    if let Some(init) = &source.init_weights {
+        let safetensors = init.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("safetensors"));
+        if !safetensors || !lora_has_trainer_keys(init) {
+            return Err("The checkpoint to continue from isn't a LoRA this trainer saved.".into());
+        }
+    }
 
-    let plan = super::gpu::plan_for_vram(gpu.vram_total_gb.max(12.0), turbo_dit.is_some());
+    let plan = plan_for(cfg.base, gpu.vram_total_gb.max(12.0), gpu.backend, turbo);
+    let [cache_latents_script, cache_te_script, train_script] = cfg.base.scripts();
     let name = cfg.lora_name.as_str();
     let staged_dir = run_dir.join("dataset");
     let cache_dir = run_dir.join("cache");
@@ -1079,15 +1607,22 @@ fn train_in(
     std::fs::create_dir_all(&output_dir).map_err(|e| format!("create output dir: {e}"))?;
 
     emit(EngineEvent::Stage("Preparing dataset & captions…".into()));
-    let img_count = stage_dataset(dataset_dir, &staged_dir, &cfg.trigger_word)?;
+    let img_count = dataset::stage(&source.dataset, &staged_dir, &cfg.trigger_word, &mut |line| emit(EngineEvent::Log(line)))?;
     emit(EngineEvent::Log(format!(
-        "Staged {img_count} images · {} · {}",
+        "Staged {img_count} images · {} · {} · {}",
         gpu.label(),
-        plan.tier_label
+        plan.tier_label,
+        if cfg.live_previews { plan.preview_mode.label() } else { "no previews" }
     )));
+    if cfg.step_offset > 0 {
+        emit(EngineEvent::Log(format!(
+            "Continuing from step {}: {} more steps at a learning rate of {:.2e}",
+            cfg.step_offset, cfg.steps, cfg.learning_rate
+        )));
+    }
 
     let toml_path = run_dir.join("dataset.toml");
-    std::fs::write(&toml_path, build_dataset_toml(&staged_dir, &cache_dir, cfg.resolution))
+    std::fs::write(&toml_path, build_dataset_toml(&staged_dir, &cache_dir, cfg))
         .map_err(|e| format!("write dataset.toml: {e}"))?;
 
     let prompts_path = run_dir.join("sample_prompts.txt");
@@ -1117,10 +1652,10 @@ fn train_in(
         return Err(STOPPED.into());
     }
 
-    // --- Stage 1: Cache latents (Qwen-Image VAE) ---
-    let cache_latents_py = musubi_script(&musubi, "krea2_cache_latents.py")
-        .ok_or("krea2_cache_latents.py missing from musubi-tuner")?;
-    emit(EngineEvent::Stage("Caching image latents (Qwen-Image VAE)…".into()));
+    // --- Stage 1: Cache latents (the model's VAE) ---
+    let cache_latents_py = musubi_script(&musubi, cache_latents_script)
+        .ok_or_else(|| format!("{cache_latents_script} missing from musubi-tuner"))?;
+    emit(EngineEvent::Stage("Caching image latents…".into()));
     run_cmd_logged(
         &musubi,
         &py_s,
@@ -1137,57 +1672,74 @@ fn train_in(
     )
     .map_err(stopped_or)?;
 
-    // --- Stage 2: Cache text encoder outputs (Qwen3-VL-4B) ---
-    let cache_te_py = musubi_script(&musubi, "krea2_cache_text_encoder_outputs.py")
-        .ok_or("krea2_cache_text_encoder_outputs.py missing from musubi-tuner")?;
+    // --- Stage 2: Cache text encoder outputs ---
+    let cache_te_py = musubi_script(&musubi, cache_te_script)
+        .ok_or_else(|| format!("{cache_te_script} missing from musubi-tuner"))?;
     let te_bs = plan.te_cache_batch_size.to_string();
-    emit(EngineEvent::Stage("Caching captions (Qwen3-VL 4B)…".into()));
-    run_cmd_logged(
-        &musubi,
-        &py_s,
-        &[
-            &cache_te_py.to_string_lossy(),
-            "--dataset_config",
-            &toml_s,
-            "--text_encoder",
-            &te_s,
-            "--batch_size",
-            &te_bs,
-        ],
-        &env_vars,
-        cancel,
-        emit,
-    )
-    .map_err(stopped_or)?;
+    let cache_te_s = cache_te_py.to_string_lossy().to_string();
+    let mut te_args = vec![cache_te_s.as_str(), "--dataset_config", &toml_s, "--text_encoder", &te_s, "--batch_size", &te_bs];
+    if cfg.base == BaseModel::ZImage && plan.precision == PrecisionMode::Fp8Scaled {
+        te_args.push("--fp8_llm");
+    }
+    emit(EngineEvent::Stage("Caching captions (text encoder)…".into()));
+    run_cmd_logged(&musubi, &py_s, &te_args, &env_vars, cancel, emit).map_err(stopped_or)?;
 
-    // --- Stage 3: Train Krea 2 LoRA with live previews ---
-    let train_py = musubi_script(&musubi, "krea2_train_network.py")
-        .ok_or("krea2_train_network.py missing from musubi-tuner")?;
+    // --- Stage 3: Train the LoRA with live previews ---
+    let train_py = musubi_script(&musubi, train_script).ok_or_else(|| format!("{train_script} missing from musubi-tuner"))?;
     let args = build_train_args(
-        &train_py,
         cfg,
         &plan,
         gpu.backend,
-        &dit_s,
-        turbo_dit.as_deref(),
-        &vae_s,
-        &te_s,
-        &toml_s,
-        &out_s,
-        name,
-        &prompts_s,
+        &TrainPaths {
+            train_py: &train_py,
+            dit: &dit_s,
+            turbo_dit: turbo_dit.as_deref(),
+            turbo_lora: turbo_lora.as_deref(),
+            vae: &vae_s,
+            text_encoder: &te_s,
+            dataset_toml: &toml_s,
+            output_dir: &out_s,
+            sample_prompts: &prompts_s,
+            init_weights: source.init_weights.as_deref(),
+        },
     );
 
-    emit(EngineEvent::Stage("Training Krea 2 LoRA…".into()));
+    emit(EngineEvent::Stage(format!("Training {} LoRA…", cfg.base.label())));
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let train_res = run_training_process(&musubi, &py_s, &arg_refs, &env_vars, &output_dir, cfg.steps, cancel, emit);
+    // The checkpoint the trainer saves at the last step is the finished LoRA
+    // a second time — for Krea 2. Z-Image's is kept: over Link the finished
+    // LoRA goes back converted for ComfyUI, and only the checkpoint is a file
+    // the trainer can start from again.
+    let end_is_the_lora = cfg.base == BaseModel::Krea2;
+    let train_res = run_training_process(
+        &musubi,
+        &py_s,
+        &arg_refs,
+        &env_vars,
+        &output_dir,
+        cfg.steps,
+        cfg.step_offset,
+        end_is_the_lora,
+        cancel,
+        emit,
+    );
 
     // The finished LoRA, or — when the user clicked Stop early — the latest
     // checkpoint saved before that.
+    if end_is_the_lora {
+        drop_end_checkpoint(&output_dir, name, cfg.steps);
+    }
     let mut checkpoints = collect_checkpoints(&output_dir, name);
     checkpoints.sort_by_key(|(s, _)| *s);
     let finished = output_dir.join(format!("{name}.safetensors"));
-    let final_lora = finished.is_file().then_some(finished).or_else(|| checkpoints.last().map(|(_, p)| p.clone()));
+    let (final_lora, final_step) = if finished.is_file() {
+        (Some(finished), cfg.end_step())
+    } else {
+        match checkpoints.last() {
+            Some((step, path)) => (Some(path.clone()), cfg.step_offset + step),
+            None => (None, cfg.step_offset),
+        }
+    };
 
     match train_res {
         Ok(()) => {}
@@ -1196,10 +1748,22 @@ fn train_in(
         }
         Err(e) => return Err(e),
     }
+    // What ComfyUI loads: the trainer's own file for Krea 2, a converted
+    // copy for Z-Image.
+    let comfy_lora = match (&final_lora, cfg.base) {
+        (Some(src), BaseModel::ZImage) => {
+            emit(EngineEvent::Stage("Converting the LoRA for ComfyUI…".into()));
+            let dst = run_dir.join("comfy").join(format!("{name}.safetensors"));
+            convert_for_comfy(&musubi, &py, src, &dst, emit)
+                .map_err(|e| format!("Trained the Z-Image LoRA, but couldn't convert it for ComfyUI: {e}"))?;
+            Some(dst)
+        }
+        (lora, _) => lora.clone(),
+    };
     // Only a run that ended the way the user asked puts a LoRA in Generate's
     // list, and only on the PC of the person who asked for it.
-    let installed_to_comfy = match (&final_lora, loras_dir) {
-        (Some(src), Some(dir)) => match install_lora_into(dir, src, name) {
+    let installed_to_comfy = match (&comfy_lora, loras_dir) {
+        (Some(src), Some(dir)) => match install_lora_into(dir, src, name, &lora_metadata(cfg)) {
             Ok(dst) => Some(dst),
             Err(e) => {
                 emit(EngineEvent::Log(format!("Couldn't copy the LoRA into ComfyUI's LoRAs folder: {e}")));
@@ -1208,7 +1772,57 @@ fn train_in(
         },
         _ => None,
     };
-    Ok(RunResult { final_lora, output_dir, run_dir: run_dir.to_path_buf(), installed_to_comfy })
+    Ok(RunResult { final_lora, final_step, comfy_lora, output_dir, run_dir: run_dir.to_path_buf(), installed_to_comfy })
+}
+
+/// Convert a LoRA the trainer saved into the key names ComfyUI reads, with
+/// the trainer's own `convert_lora.py` (needed for Z-Image; Krea 2 LoRAs load
+/// as they are).
+fn convert_for_comfy(musubi: &Path, python: &Path, src: &Path, dst: &Path, emit: &mut dyn FnMut(EngineEvent)) -> Result<(), String> {
+    let script = musubi_script(musubi, "convert_lora.py").ok_or("convert_lora.py missing from musubi-tuner")?;
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create folder: {e}"))?;
+    }
+    let tmp = crate::net::part_path(dst);
+    let never = AtomicBool::new(false);
+    let res = run_cmd_logged(
+        musubi,
+        &python.to_string_lossy(),
+        &[&script.to_string_lossy(), "--input", &src.to_string_lossy(), "--output", &tmp.to_string_lossy(), "--target", "other"],
+        &[("PYTHONPATH", musubi.join("src").to_string_lossy().to_string()), ("PYTHONIOENCODING", "utf-8".into())],
+        &never,
+        emit,
+    )
+    .and_then(|()| std::fs::rename(&tmp, dst).map_err(|e| format!("keep the converted LoRA: {e}")));
+    let _ = std::fs::remove_file(&tmp);
+    res
+}
+
+/// What is written into an installed LoRA's header on top of what the
+/// trainer put there: the trigger word, where Generate (and every other
+/// tool that follows the ModelSpec convention) looks for it.
+fn lora_metadata(cfg: &Krea2JobConfig) -> Vec<(&'static str, String)> {
+    let mut meta = vec![("clarity.preset", cfg.preset.label().to_string())];
+    let trigger = cfg.trigger_word.trim();
+    if !trigger.is_empty() {
+        meta.push(("modelspec.trigger_phrase", trigger.to_string()));
+    }
+    meta
+}
+
+/// The files a training command is given.
+pub struct TrainPaths<'a> {
+    pub train_py: &'a Path,
+    pub dit: &'a str,
+    pub turbo_dit: Option<&'a Path>,
+    pub turbo_lora: Option<&'a Path>,
+    pub vae: &'a str,
+    pub text_encoder: &'a str,
+    pub dataset_toml: &'a str,
+    pub output_dir: &'a str,
+    pub sample_prompts: &'a str,
+    /// A LoRA to start from (a run being continued).
+    pub init_weights: Option<&'a Path>,
 }
 
 /// What a run answers when the user stops it before there is anything to keep.
@@ -1219,7 +1833,7 @@ fn stopped_or(e: String) -> String {
     if e == CANCELLED { STOPPED.into() } else { e }
 }
 
-/// Assemble the exact `python krea2_train_network.py …` arguments for a given
+/// Assemble the exact `python <model>_train_network.py …` arguments for a given
 /// config & VRAM plan (`cfg` already [`Krea2JobConfig::sanitized`]).
 ///
 /// The script is run directly rather than through `accelerate launch`: the
@@ -1227,43 +1841,34 @@ fn stopped_or(e: String) -> String {
 /// script as a *second* process, and stopping the launcher left that one
 /// training on the GPU. `--mixed_precision` goes to the script itself, and
 /// [`train_in`] sets the launcher's `OMP_NUM_THREADS=1`.
-#[allow(clippy::too_many_arguments)]
-pub fn build_train_args(
-    train_py: &Path,
-    cfg: &Krea2JobConfig,
-    plan: &VramPlan,
-    backend: GpuBackend,
-    dit_s: &str,
-    turbo_dit: Option<&Path>,
-    vae_s: &str,
-    te_s: &str,
-    toml_s: &str,
-    out_s: &str,
-    name: &str,
-    prompts_s: &str,
-) -> Vec<String> {
+pub fn build_train_args(cfg: &Krea2JobConfig, plan: &VramPlan, backend: GpuBackend, paths: &TrainPaths) -> Vec<String> {
     let steps = cfg.steps.max(MIN_STEPS);
-    let warmup = ((steps as f32) * 0.08).round().clamp(10.0, 200.0) as u32;
+    let name = cfg.lora_name.as_str();
+    let continuing = paths.init_weights.is_some();
+    // A run that carries on starts where the schedule already was: only a
+    // few steps for the fresh optimizer to settle, not a second warm-up.
+    let warmup = if continuing {
+        (steps / 10).min(20)
+    } else {
+        ((steps as f32) * 0.08).round().clamp(10.0, 200.0) as u32
+    };
     let preview_every = cfg.preview_every.clamp(50, steps);
-    let save_every = preview_every;
 
     let mut args: Vec<String> = vec![
-        train_py.to_string_lossy().to_string(),
+        paths.train_py.to_string_lossy().to_string(),
         "--dit".into(),
-        dit_s.into(),
+        paths.dit.into(),
         "--vae".into(),
-        vae_s.into(),
+        paths.vae.into(),
         "--dataset_config".into(),
-        toml_s.into(),
+        paths.dataset_toml.into(),
         "--sdpa".into(),
         "--mixed_precision".into(),
         "bf16".into(),
-        "--timestep_sampling".into(),
-        "krea2_shift".into(),
         "--weighting_scheme".into(),
         "none".into(),
         "--optimizer_type".into(),
-        if backend == GpuBackend::Cuda { "adamw8bit" } else { "adamw" }.into(),
+        cfg.optimizer.arg(backend).into(),
         "--learning_rate".into(),
         format!("{:.2e}", cfg.learning_rate),
         "--lr_scheduler".into(),
@@ -1272,8 +1877,6 @@ pub fn build_train_args(
         warmup.to_string(),
         "--max_grad_norm".into(),
         "1.0".into(),
-        "--network_module".into(),
-        "networks.lora_krea2".into(),
         "--network_dim".into(),
         cfg.rank.clamp(4, 128).to_string(),
         "--network_alpha".into(),
@@ -1281,24 +1884,64 @@ pub fn build_train_args(
         "--max_train_steps".into(),
         steps.to_string(),
         "--save_every_n_steps".into(),
-        save_every.to_string(),
+        cfg.save_every().to_string(),
         "--seed".into(),
-        "42".into(),
+        cfg.seed.to_string(),
         "--max_data_loader_n_workers".into(),
         "2".into(),
         "--persistent_data_loader_workers".into(),
         "--output_dir".into(),
-        out_s.into(),
+        paths.output_dir.into(),
         "--output_name".into(),
         name.into(),
+        // Written into every file the run saves.
+        "--metadata_title".into(),
+        name.into(),
+        "--training_comment".into(),
+        match cfg.trigger_word.trim() {
+            "" => "Trained with Clarity TagFlow".to_string(),
+            trigger => format!("Trained with Clarity TagFlow; trigger word: {trigger}"),
+        },
     ];
 
-    if cfg.preset == TrainPreset::MaxDetail {
-        args.push("--network_args".into());
-        args.push(ATTENTION_ONLY_EXCLUDE.into());
-    } else if cfg.anti_crunch {
-        args.push("--network_args".into());
-        args.push(ANTI_CRUNCH_EXCLUDE.into());
+    match cfg.base {
+        BaseModel::Krea2 => {
+            args.extend(["--timestep_sampling", "krea2_shift", "--network_module", "networks.lora_krea2"].map(String::from));
+            // (With a LoRA to start from, the modules come from its file and
+            // the trainer ignores these.)
+            if cfg.preset == TrainPreset::MaxDetail {
+                args.push("--network_args".into());
+                args.push(ATTENTION_ONLY_EXCLUDE.into());
+            } else if cfg.anti_crunch {
+                args.push("--network_args".into());
+                args.push(ANTI_CRUNCH_EXCLUDE.into());
+            }
+        }
+        // The trainer's documented starting point for Z-Image.
+        BaseModel::ZImage => args.extend(
+            ["--timestep_sampling", "shift", "--discrete_flow_shift", "2.0", "--network_module", "networks.lora_zimage"]
+                .map(String::from),
+        ),
+    }
+
+    if cfg.optimizer == Optimizer::Adafactor {
+        // Use the learning rate and schedule given here, not Adafactor's own.
+        args.push("--optimizer_args".into());
+        args.extend(["relative_step=False", "scale_parameter=False", "warmup_init=False"].map(String::from));
+    }
+    if cfg.grad_accum > 1 {
+        args.push("--gradient_accumulation_steps".into());
+        args.push(cfg.grad_accum.to_string());
+    }
+    if cfg.network_dropout > 0.0 {
+        args.push("--network_dropout".into());
+        args.push(format!("{:.3}", cfg.network_dropout));
+    }
+    if let Some(init) = paths.init_weights {
+        args.push("--network_weights".into());
+        args.push(init.to_string_lossy().to_string());
+        // Rank and alpha as the file has them, whatever the fields say now.
+        args.push("--dim_from_weights".into());
     }
 
     // No caption dropout: this trainer has no such option (the captions are
@@ -1311,7 +1954,10 @@ pub fn build_train_args(
     }
     if plan.blocks_to_swap > 0 {
         args.push("--blocks_to_swap".into());
-        args.push(plan.blocks_to_swap.to_string());
+        args.push(plan.blocks_to_swap.min(cfg.base.max_blocks_to_swap()).to_string());
+        if plan.stream_swap {
+            args.push("--block_swap_h2d_only".into());
+        }
     }
     if plan.gradient_checkpointing {
         args.push("--gradient_checkpointing".into());
@@ -1320,29 +1966,41 @@ pub fn build_train_args(
         args.push("--gradient_checkpointing_cpu_offload".into());
     }
 
-    if cfg.live_previews {
+    // Z-Image's trainer wants its text encoder named even without previews.
+    if cfg.live_previews || cfg.base == BaseModel::ZImage {
         args.push("--text_encoder".into());
-        args.push(te_s.into());
+        args.push(paths.text_encoder.into());
+        if cfg.base == BaseModel::ZImage && plan.precision == PrecisionMode::Fp8Scaled {
+            args.push("--fp8_llm".into());
+        }
+    }
+    if cfg.live_previews {
         args.push("--sample_prompts".into());
-        args.push(prompts_s.into());
+        args.push(paths.sample_prompts.into());
         args.push("--sample_every_n_steps".into());
         args.push(preview_every.to_string());
-        args.push("--sample_at_first".into());
+        // The untrained baseline — which a run that carries on already has.
+        if !continuing {
+            args.push("--sample_at_first".into());
+        }
 
-        if let Some(turbo) = turbo_dit
-            && plan.blocks_to_swap == 0
-        {
-            match plan.preview_mode {
-                SamplePreviewMode::TurboCached => {
+        if cfg.base == BaseModel::Krea2 {
+            match (plan.preview_mode, paths.turbo_dit, paths.turbo_lora) {
+                // The Turbo model itself can't be swapped in block by block.
+                (SamplePreviewMode::TurboCached, Some(turbo), _) if plan.blocks_to_swap == 0 => {
                     args.push("--turbo_dit".into());
                     args.push(turbo.to_string_lossy().to_string());
                     args.push("--turbo_dit_cache".into());
                 }
-                SamplePreviewMode::TurboStreaming => {
+                (SamplePreviewMode::TurboStreaming, Some(turbo), _) if plan.blocks_to_swap == 0 => {
                     args.push("--turbo_dit".into());
                     args.push(turbo.to_string_lossy().to_string());
                 }
-                SamplePreviewMode::RawCfg => {}
+                (SamplePreviewMode::TurboLora, _, Some(lora)) => {
+                    args.push("--turbo_lora".into());
+                    args.push(lora.to_string_lossy().to_string());
+                }
+                _ => {}
             }
         }
     }
@@ -1351,14 +2009,39 @@ pub fn build_train_args(
 }
 
 /// Copy a trained `.safetensors` LoRA into ComfyUI's `models/loras/` folder so
-/// it immediately appears in Clarity TagFlow's Krea 2 LoRA picker. Never
-/// replaces a LoRA that is already there: a second `mira` becomes `mira_2`.
-/// Returns where it went.
-pub fn install_lora_to_comfy(src: &Path, clean_name: &str) -> Result<PathBuf, String> {
-    install_lora_into(&comfy_loras_dir(), src, clean_name)
+/// it immediately appears in Clarity TagFlow's LoRA picker, with the job's
+/// trigger word written into its header. Never replaces a LoRA that is
+/// already there: a second `mira` becomes `mira_2`. Returns where it went.
+///
+/// `src` must already be in the form ComfyUI loads ([`RunResult::comfy_lora`]).
+pub fn install_lora_to_comfy(src: &Path, cfg: &Krea2JobConfig) -> Result<PathBuf, String> {
+    install_lora_into(&comfy_loras_dir(), src, &cfg.clean_name(), &lora_metadata(cfg))
 }
 
-fn install_lora_into(dir: &Path, src: &Path, clean_name: &str) -> Result<PathBuf, String> {
+/// Install a checkpoint a run saved at `step` as a LoRA of its own
+/// (`<name>_step250`): the way to keep an earlier, less overtrained state. A
+/// Z-Image checkpoint is converted for ComfyUI first, which needs the trainer
+/// on this PC.
+pub fn install_checkpoint(src: &Path, cfg: &Krea2JobConfig, step: u32) -> Result<PathBuf, String> {
+    let name = format!("{}_step{step}", cfg.clean_name());
+    let meta = lora_metadata(cfg);
+    match cfg.base {
+        BaseModel::Krea2 => install_lora_into(&comfy_loras_dir(), src, &name, &meta),
+        BaseModel::ZImage => {
+            let install = inspect_install_for(cfg.base);
+            let (Some(py), Some(musubi)) = (install.python, install.musubi_dir) else {
+                return Err("A Z-Image checkpoint has to be converted for ComfyUI, which needs the trainer set up on this PC.".into());
+            };
+            let converted = training_root().join("convert").join(format!("{name}.safetensors"));
+            let res = convert_for_comfy(&musubi, &py, src, &converted, &mut |_| {})
+                .and_then(|()| install_lora_into(&comfy_loras_dir(), &converted, &name, &meta));
+            let _ = std::fs::remove_file(&converted);
+            res
+        }
+    }
+}
+
+fn install_lora_into(dir: &Path, src: &Path, clean_name: &str, meta: &[(&str, String)]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create loras dir: {e}"))?;
     let mut dst = dir.join(format!("{clean_name}.safetensors"));
     let mut n = 2u32;
@@ -1368,9 +2051,40 @@ fn install_lora_into(dir: &Path, src: &Path, clean_name: &str) -> Result<PathBuf
     }
     // Through a `.part` file, so a half-copied LoRA never shows in the picker.
     let tmp = crate::net::part_path(&dst);
-    std::fs::copy(src, &tmp).map_err(|e| format!("copy LoRA to ComfyUI: {e}"))?;
-    std::fs::rename(&tmp, &dst).map_err(|e| format!("copy LoRA to ComfyUI: {e}"))?;
+    let copied = copy_with_metadata(src, &tmp, meta).and_then(|()| std::fs::rename(&tmp, &dst));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("copy LoRA to ComfyUI: {e}"));
+    }
     Ok(dst)
+}
+
+/// Copy the `.safetensors` file `src` to `dst` with `meta` added to its
+/// header's `__metadata__`. The tensors are copied as they are: their offsets
+/// count from the end of the header, so a longer header moves nothing. A file
+/// whose header can't be read is copied unchanged.
+fn copy_with_metadata(src: &Path, dst: &Path, meta: &[(&str, String)]) -> std::io::Result<()> {
+    let Some((mut header, old_len)) = read_safetensors_header(src).filter(|_| !meta.is_empty()) else {
+        return std::fs::copy(src, dst).map(|_| ());
+    };
+    let entry = header.entry("__metadata__").or_insert_with(|| serde_json::Value::Object(Default::default()));
+    let Some(fields) = entry.as_object_mut() else {
+        return std::fs::copy(src, dst).map(|_| ());
+    };
+    for (key, value) in meta {
+        fields.insert((*key).to_string(), serde_json::Value::String(value.clone()));
+    }
+    let mut json = serde_json::to_vec(&header).map_err(std::io::Error::other)?;
+    // Padded with spaces to a multiple of 8, as the format's own writers do.
+    json.resize(json.len().next_multiple_of(8), b' ');
+
+    let mut input = std::fs::File::open(src)?;
+    std::io::Seek::seek(&mut input, std::io::SeekFrom::Start(8 + old_len))?;
+    let mut output = std::io::BufWriter::new(std::fs::File::create(dst)?);
+    output.write_all(&(json.len() as u64).to_le_bytes())?;
+    output.write_all(&json)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.flush()
 }
 
 /// Parse musubi-tuner's training progress line for `(step, total, loss, secs_per_step)`.
@@ -1380,6 +2094,9 @@ fn install_lora_into(dir: &Path, src: &Path, clean_name: &str) -> Result<PathBuf
 /// loading, caching, and the 8 or 24 denoising steps of each live preview)
 /// has its own `a/b` counter; reading those as progress made the step number
 /// jump to 24/24 whenever a preview was drawn.
+///
+/// The loss is the trainer's `avr_loss`: the average over the last pass
+/// through the images, not this step's own (which it doesn't print).
 ///
 /// Examples:
 /// - `steps:  17%|█▋        | 250/1500 [12:14<1:01:10, 2.94s/it, avr_loss=0.312]`
@@ -1478,6 +2195,15 @@ fn checkpoint_step(path: &Path) -> Option<u32> {
     (!tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit())).then(|| tail.parse::<u32>().ok()).flatten()
 }
 
+/// Remove the checkpoint the trainer saved at the run's last step
+/// (`steps`), once the finished LoRA is beside it: the same weights a second
+/// time — 460 MB of a rank-32 run — and a second "step 1200" in the list.
+fn drop_end_checkpoint(output_dir: &Path, name: &str, steps: u32) {
+    if output_dir.join(format!("{name}.safetensors")).is_file() {
+        let _ = std::fs::remove_file(output_dir.join(format!("{name}-step{steps:08}.safetensors")));
+    }
+}
+
 /// `(step, path)` of every LoRA file this run saved in `output_dir`; the
 /// finished `<name>.safetensors` counts as step 0.
 fn collect_checkpoints(output_dir: &Path, name: &str) -> Vec<(u32, PathBuf)> {
@@ -1508,9 +2234,13 @@ fn run_training_process(
     env_vars: &[(&str, String)],
     output_dir: &Path,
     total_steps: u32,
+    step_offset: u32,
+    end_is_the_lora: bool,
     cancel: &Arc<AtomicBool>,
     emit: &mut dyn FnMut(EngineEvent),
 ) -> Result<(), String> {
+    // The step whose checkpoint isn't one to report (see `scan_new_outputs`).
+    let end_step = end_is_the_lora.then_some(total_steps);
     let mut cmd = Command::new(program);
     cmd.current_dir(cwd)
         .args(args)
@@ -1541,7 +2271,24 @@ fn run_training_process(
     let mut seen_ckpts: HashSet<PathBuf> = HashSet::new();
     let mut last_scan = Instant::now();
     let mut last_step = 0u32;
+    let mut clock = StepClock::default();
     let mut tail_lines: Vec<String> = Vec::new();
+    // A progress line, as the event it is. (The bar is redrawn out of order
+    // now and then — "1/100" and then "0/100" as it starts: a step behind
+    // the last one isn't reported.)
+    let progress = |line: &str, last_step: &mut u32, clock: &mut StepClock| -> Option<Option<EngineEvent>> {
+        let (step, total, loss, _trainers_speed) = parse_progress_line(line)?;
+        if step < *last_step {
+            return Some(None);
+        }
+        *last_step = step;
+        Some(Some(EngineEvent::Progress {
+            step: step_offset + step,
+            total_steps: step_offset + total.max(total_steps),
+            loss,
+            secs_per_step: clock.step(step, Instant::now()),
+        }))
+    };
 
     loop {
         while let Ok(line) = line_rx.try_recv() {
@@ -1549,17 +2296,14 @@ fn run_training_process(
             if trimmed.is_empty() {
                 continue;
             }
-            if let Some((step, total, loss, spd)) = parse_progress_line(trimmed) {
-                last_step = step;
-                emit(EngineEvent::Progress {
-                    step,
-                    total_steps: total.max(total_steps),
-                    loss,
-                    secs_per_step: spd,
-                });
+            if let Some(event) = progress(trimmed, &mut last_step, &mut clock) {
+                if let Some(event) = event {
+                    emit(event);
+                }
             } else {
                 if trimmed.to_ascii_lowercase().contains("generating sample") {
-                    emit(EngineEvent::Stage(format!("Generating live preview (step {last_step})…")));
+                    clock.previews_drawn();
+                    emit(EngineEvent::Stage(format!("Generating live preview (step {})…", step_offset + last_step)));
                 }
                 tail_lines.push(trimmed.to_string());
                 if tail_lines.len() > 40 {
@@ -1571,12 +2315,12 @@ fn run_training_process(
 
         if last_scan.elapsed() >= Duration::from_millis(800) {
             last_scan = Instant::now();
-            scan_new_outputs(&sample_dir, output_dir, last_step, &mut seen_previews, &mut seen_ckpts, emit);
+            scan_new_outputs(&sample_dir, output_dir, last_step, total_steps, end_step, step_offset, &mut seen_previews, &mut seen_ckpts, emit);
         }
 
         if cancel.load(Ordering::SeqCst) {
             kill_tree(&mut child);
-            scan_new_outputs(&sample_dir, output_dir, last_step, &mut seen_previews, &mut seen_ckpts, emit);
+            scan_new_outputs(&sample_dir, output_dir, last_step, total_steps, end_step, step_offset, &mut seen_previews, &mut seen_ckpts, emit);
             return Err(STOPPED.into());
         }
 
@@ -1586,21 +2330,17 @@ fn run_training_process(
                 while let Ok(line) = line_rx.try_recv() {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
-                        if let Some((step, total, loss, spd)) = parse_progress_line(trimmed) {
-                            last_step = step;
-                            emit(EngineEvent::Progress {
-                                step,
-                                total_steps: total.max(total_steps),
-                                loss,
-                                secs_per_step: spd,
-                            });
+                        if let Some(event) = progress(trimmed, &mut last_step, &mut clock) {
+                            if let Some(event) = event {
+                                emit(event);
+                            }
                         } else {
                             tail_lines.push(trimmed.to_string());
                             emit(EngineEvent::Log(trimmed.to_string()));
                         }
                     }
                 }
-                scan_new_outputs(&sample_dir, output_dir, last_step, &mut seen_previews, &mut seen_ckpts, emit);
+                scan_new_outputs(&sample_dir, output_dir, last_step, total_steps, end_step, step_offset, &mut seen_previews, &mut seen_ckpts, emit);
                 if status.success() {
                     return Ok(());
                 }
@@ -1613,10 +2353,33 @@ fn run_training_process(
     }
 }
 
+/// Whether a `.safetensors` file has finished being written: its header parses,
+/// it lists at least one tensor, every `data_offsets` range is valid, and the
+/// file length equals the full end of its tensor data.
+fn safetensors_complete(path: &Path) -> bool {
+    let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else { return false };
+    let Some((header, header_len)) = read_safetensors_header(path) else { return false };
+    let mut tensor_count = 0usize;
+    let Some(end) = header.iter().filter(|(k, _)| *k != "__metadata__").try_fold(0u64, |max_end, (_, v)| {
+        tensor_count += 1;
+        let offsets = v.get("data_offsets")?.as_array()?;
+        let start = offsets.first()?.as_u64()?;
+        let stop = offsets.get(1)?.as_u64()?;
+        (stop >= start).then_some(max_end.max(stop))
+    }) else {
+        return false;
+    };
+    tensor_count > 0 && header_len.checked_add(8).and_then(|n| n.checked_add(end)) == Some(len)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_new_outputs(
     sample_dir: &Path,
     output_dir: &Path,
     last_step: u32,
+    finished_step: u32,
+    end_step: Option<u32>,
+    step_offset: u32,
     seen_previews: &mut HashSet<PathBuf>,
     seen_ckpts: &mut HashSet<PathBuf>,
     emit: &mut dyn FnMut(EngineEvent),
@@ -1637,7 +2400,7 @@ fn scan_new_outputs(
         if std::fs::metadata(&p).is_ok_and(|m| m.len() > 256) && image::image_dimensions(&p).is_ok() {
             seen_previews.insert(p.clone());
             let (step, role) = parse_sample_filename(&p, last_step);
-            emit(EngineEvent::Preview { step, role, path: p });
+            emit(EngineEvent::Preview { step: step_offset + step, role, path: p });
         }
     }
 
@@ -1652,11 +2415,21 @@ fn scan_new_outputs(
         .collect();
     ckpts.sort();
     for p in ckpts {
-        if std::fs::metadata(&p).is_ok_and(|m| m.len() > 1024) {
+        // Wait until the full safetensors payload is on disk (the trainer writes
+        // checkpoints non-atomically, and Link streams each one as soon as it is seen).
+        if safetensors_complete(&p) {
             seen_ckpts.insert(p.clone());
             // The step is in the file's name; the finished LoRA has none.
-            let step = checkpoint_step(&p).unwrap_or(last_step);
-            emit(EngineEvent::Checkpoint { step, path: p });
+            let numbered = checkpoint_step(&p);
+            // (The trainer saves a checkpoint at the run's last step and
+            // then the finished LoRA, the same weights twice: the checkpoint
+            // isn't one to show — or to send over Link — and goes once the
+            // LoRA is there, see `drop_end_checkpoint`.)
+            if numbered.is_some() && numbered == end_step {
+                continue;
+            }
+            let step = numbered.unwrap_or_else(|| finished_step.max(last_step));
+            emit(EngineEvent::Checkpoint { step: step_offset + step, path: p });
         }
     }
 }
@@ -2008,7 +2781,7 @@ pub fn extract_dataset_zip(zip_path: &Path, dest: &Path, max_files: usize, max_b
             continue;
         }
         let Some(name) = entry.enclosed_name().and_then(|rel| rel.file_name().map(PathBuf::from)) else { continue };
-        if !is_dataset_file_name(&name) {
+        if !dataset::is_dataset_file_name(&name) {
             continue;
         }
         files += 1;
@@ -2027,6 +2800,9 @@ pub fn extract_dataset_zip(zip_path: &Path, dest: &Path, max_files: usize, max_b
 }
 
 #[cfg(test)]
+mod real_run;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2038,21 +2814,258 @@ mod tests {
         dir
     }
 
-    fn default_args(cfg: &Krea2JobConfig, vram_gb: f32) -> Vec<String> {
+    /// A step's time is measured from when the steps are reported, and the
+    /// wait across a set of previews isn't a step's. (On a real run tqdm's
+    /// own figure read 438 s/step at step 1, after the Step 0 previews, and
+    /// 15.6 after the next set, for steps of 6.6 s.)
+    #[test]
+    fn a_steps_time_leaves_the_previews_out() {
+        let start = Instant::now();
+        let at = |secs: f32| start + Duration::from_secs_f32(secs);
+        let mut clock = StepClock::default();
+        assert_eq!(clock.step(0, at(0.0)), None);
+        // The Step 0 previews: seven minutes before step 1.
+        clock.previews_drawn();
+        assert_eq!(clock.step(1, at(430.0)), None, "nothing has been timed yet");
+        assert_eq!(clock.step(2, at(436.0)), Some(6.0));
+        // The bar redrawn for the same step, or one behind: nothing changes.
+        assert_eq!(clock.step(2, at(437.0)), Some(6.0));
+        assert_eq!(clock.step(1, at(438.0)), Some(6.0));
+        // A slower step moves it a little, not all the way.
+        let pace = clock.step(3, at(446.0)).unwrap();
+        assert!((pace - 7.2).abs() < 0.01, "{pace}");
+        // Previews again: the next step keeps the time it had.
+        clock.previews_drawn();
+        assert_eq!(clock.step(4, at(900.0)), Some(pace));
+        // Several steps reported at once share the wait.
+        let pace = clock.step(6, at(912.0)).unwrap();
+        assert!((pace - (7.2 * 0.7 + 6.0 * 0.3)).abs() < 0.01, "{pace}");
+
+        // A run with no Step 0 previews (one that carries another on): its
+        // first step, slow while the model settles, isn't timed either.
+        let mut clock = StepClock::default();
+        assert_eq!(clock.step(50, at(0.0)), None);
+        assert_eq!(clock.step(51, at(45.0)), None);
+        assert_eq!(clock.step(52, at(50.0)), Some(5.0));
+    }
+
+    /// The trainer saves a checkpoint at the run's last step and then the
+    /// finished LoRA — the same weights twice. The checkpoint isn't reported
+    /// (to the tab, or over Link) and goes once the LoRA is there.
+    #[test]
+    fn the_last_steps_checkpoint_is_the_finished_lora() {
+        let dir = scratch("end_checkpoint");
+        let out = dir.join("output");
+        std::fs::create_dir_all(&out).unwrap();
+        let file = |name: &str| {
+            let p = out.join(name);
+            safetensors_file(&p, &["k"], None, &[0u8; 4]);
+            p
+        };
+        let (mid, end) = (file("mira-step00000050.safetensors"), file("mira-step00000100.safetensors"));
+        let mut reported = Vec::new();
+        let scan = |end_step: Option<u32>, reported: &mut Vec<(u32, PathBuf)>, seen: &mut HashSet<PathBuf>| {
+            scan_new_outputs(&out.join("sample"), &out, 100, 100, end_step, 500, &mut HashSet::new(), seen, &mut |ev| {
+                if let EngineEvent::Checkpoint { step, path } = ev {
+                    reported.push((step, path));
+                }
+            });
+        };
+        let mut seen = HashSet::new();
+        scan(Some(100), &mut reported, &mut seen);
+        assert_eq!(reported, [(550, mid.clone())]);
+        // (Z-Image's is reported like any other: over Link it is the only
+        // file of that step the trainer can start from again.)
+        let mut all = Vec::new();
+        scan(None, &mut all, &mut HashSet::new());
+        assert_eq!(all, [(550, mid.clone()), (600, end.clone())]);
+        // Stopped before the LoRA was written: the checkpoint is what there is.
+        drop_end_checkpoint(&out, "mira", 100);
+        assert!(end.is_file());
+        // The LoRA: reported at the last step, and the checkpoint goes.
+        let finished = file("mira.safetensors");
+        scan(Some(100), &mut reported, &mut seen);
+        assert_eq!(reported, [(550, mid.clone()), (600, finished.clone())]);
+        drop_end_checkpoint(&out, "mira", 100);
+        assert!(!end.exists() && mid.is_file() && finished.is_file());
+        // (Another LoRA's files are left alone.)
+        let other = file("mira_v2-step00000100.safetensors");
+        drop_end_checkpoint(&out, "mira", 100);
+        assert!(other.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_half_written_checkpoint_is_waited_for_and_final_lora_gets_finished_step() {
+        let dir = scratch("partial_ckpt");
+        let out = dir.join("output");
+        std::fs::create_dir_all(&out).unwrap();
+        let ckpt = out.join("mira-step00000050.safetensors");
+        let finished = out.join("mira.safetensors");
+        safetensors_file(&finished, &["k"], None, &[0u8; 4]);
+        let full = std::fs::read(&finished).unwrap();
+        let _ = std::fs::remove_file(&finished);
+
+        // Truncated file (mid-write): ignored and not added to seen_ckpts.
+        std::fs::write(&ckpt, &full[..full.len() - 2]).unwrap();
+        assert!(!safetensors_complete(&ckpt));
+        let mut seen = HashSet::new();
+        let mut reported = Vec::new();
+        scan_new_outputs(&out.join("sample"), &out, 50, 100, Some(100), 200, &mut HashSet::new(), &mut seen, &mut |ev| {
+            if let EngineEvent::Checkpoint { step, path } = ev {
+                reported.push((step, path));
+            }
+        });
+        assert!(reported.is_empty() && seen.is_empty());
+
+        // Once the remaining bytes land, it is picked up normally.
+        std::fs::write(&ckpt, &full).unwrap();
+        assert!(safetensors_complete(&ckpt));
+        // Finished LoRA appearing before the final tqdm line (last_step = 99) still reports step 200 + 100 = 300.
+        std::fs::write(&finished, &full).unwrap();
+        scan_new_outputs(&out.join("sample"), &out, 99, 100, Some(100), 200, &mut HashSet::new(), &mut seen, &mut |ev| {
+            if let EngineEvent::Checkpoint { step, path } = ev {
+                reported.push((step, path));
+            }
+        });
+        assert_eq!(reported, [(250, ckpt), (300, finished)]);
+
+        // A file with no tensors (only __metadata__) or invalid offsets is rejected.
+        let empty = out.join("empty.safetensors");
+        safetensors_file(&empty, &[], Some(&[("a", "b")]), &[]);
+        assert!(!safetensors_complete(&empty));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// run's went, rather than a `name_2` beside a half-trained `name`. A
+    /// finished run's LoRA is never replaced.
+    #[test]
+    fn a_continued_run_replaces_the_stopped_runs_lora() {
+        let dir = scratch("replace_partial");
+        let (loras, runs_dir) = (dir.join("loras"), dir.join("runs"));
+        std::fs::create_dir_all(&loras).unwrap();
+        let run = |name: &str, status: runs::RunStatus, installed: &[&str]| {
+            let run_dir = runs_dir.join(name);
+            std::fs::create_dir_all(&run_dir).unwrap();
+            let manifest = runs::RunManifest { status, installed: installed.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+            manifest.save(&run_dir).unwrap();
+            run_dir
+        };
+        std::fs::write(loras.join("mira.safetensors"), b"half").unwrap();
+        let stopped = run("mira_1", runs::RunStatus::Stopped, &["mira.safetensors"]);
+        assert_eq!(partial_lora_of(&stopped, &loras), Some(loras.join("mira.safetensors")));
+        for status in [runs::RunStatus::Interrupted, runs::RunStatus::Failed] {
+            assert!(partial_lora_of(&run("mira_2", status, &["mira.safetensors"]), &loras).is_some());
+        }
+        // Not a finished run's, not one that installed nothing, not a file
+        // that has gone, and never a path out of the folder.
+        assert_eq!(partial_lora_of(&run("mira_3", runs::RunStatus::Finished, &["mira.safetensors"]), &loras), None);
+        assert_eq!(partial_lora_of(&run("mira_4", runs::RunStatus::Stopped, &[]), &loras), None);
+        assert_eq!(partial_lora_of(&run("mira_5", runs::RunStatus::Stopped, &["gone.safetensors"]), &loras), None);
+        std::fs::write(dir.join("outside.safetensors"), b"x").unwrap();
+        std::fs::write(loras.join("notes.txt"), b"x").unwrap();
+        for name in ["../outside.safetensors", "notes.txt"] {
+            assert_eq!(partial_lora_of(&run("mira_6", runs::RunStatus::Stopped, &[name]), &loras), None, "{name}");
+        }
+        assert_eq!(partial_lora_of(&runs_dir.join("no_such_run"), &loras), None);
+
+        // The continued run's LoRA was installed beside it, as `mira_2`.
+        let new = install_lora_into(&loras, &{
+            let src = dir.join("finished.safetensors");
+            std::fs::write(&src, b"finished").unwrap();
+            src
+        }, "mira", &[])
+        .unwrap();
+        assert_eq!(new, loras.join("mira_2.safetensors"));
+        let old = loras.join("mira.safetensors");
+        assert!(replace_partial_lora(&new, &old));
+        assert_eq!(std::fs::read(&old).unwrap(), b"finished");
+        assert!(!new.exists());
+        // Nothing to do when it went to the same place, or either is missing.
+        assert!(!replace_partial_lora(&old, &old));
+        assert!(!replace_partial_lora(&new, &old));
+        assert_eq!(std::fs::read(&old).unwrap(), b"finished");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// However many times a LoRA is trained on, each time starts from the
+    /// rate its first run started at — not from wherever the run before had
+    /// got down to, which left a third run at a twelfth of it.
+    #[test]
+    fn training_on_keeps_to_the_first_runs_learning_rate() {
+        let first = Krea2JobConfig { steps: 1000, learning_rate: 8e-5, ..Default::default() };
+        assert_eq!(first.starting_rate(), 8e-5);
+        // Stopped half way and carried on: down the schedule, and it says
+        // where the schedule started.
+        let second = first.continued(500).unwrap();
+        assert!((second.learning_rate - 4e-5).abs() < 1e-9, "{}", second.learning_rate);
+        assert_eq!((second.first_learning_rate, second.starting_rate()), (8e-5, 8e-5));
+        // Finished, and trained further: three tenths of the first rate…
+        let third = second.extended(1000, 500);
+        assert_eq!((third.steps, third.step_offset, third.end_step()), (500, 1000, 1500));
+        assert!((third.learning_rate - 2.4e-5).abs() < 1e-9, "{}", third.learning_rate);
+        // …and the same again the next time, and the time after.
+        let fourth = third.extended(1500, 500).extended(2000, 500);
+        assert_eq!((fourth.learning_rate, fourth.starting_rate(), fourth.end_step()), (third.learning_rate, 8e-5, 2500));
+        // It survives the checks every job goes through, and a broken one
+        // doesn't.
+        assert_eq!(third.sanitized().first_learning_rate, 8e-5);
+        assert_eq!(Krea2JobConfig { first_learning_rate: f32::NAN, ..first.clone() }.sanitized().first_learning_rate, 0.0);
+        assert_eq!(Krea2JobConfig { first_learning_rate: 5.0, ..first.clone() }.sanitized().first_learning_rate, 1e-3);
+        // A continued run from before this was kept: the preset's rate.
+        let old: Krea2JobConfig = serde_json::from_str(r#"{"preset":"Style","steps":500,"learning_rate":0.00004,"step_offset":500}"#).unwrap();
+        assert_eq!((old.first_learning_rate, old.starting_rate()), (0.0, TrainPreset::Style.default_lr()));
+        assert!((old.extended(1000, 500).learning_rate - 2.4e-5).abs() < 1e-9);
+    }
+
+    /// The command for `cfg` on an NVIDIA card with `vram_gb`, with the given
+    /// Turbo files installed and, perhaps, a checkpoint to carry on from.
+    fn args_with(cfg: &Krea2JobConfig, vram_gb: f32, turbo: TurboAssets, init: Option<&Path>) -> Vec<String> {
+        let cfg = Krea2JobConfig { lora_name: "demo".into(), ..cfg.clone() };
         build_train_args(
-            Path::new("krea2_train_network.py"),
-            cfg,
-            &super::super::gpu::plan_for_vram(vram_gb, true),
+            &cfg,
+            &plan_for(cfg.base, vram_gb, GpuBackend::Cuda, turbo),
             GpuBackend::Cuda,
-            "raw.safetensors",
-            Some(Path::new("turbo.safetensors")),
-            "vae.safetensors",
-            "te.safetensors",
-            "ds.toml",
-            "out",
-            "demo",
-            "prompts.txt",
+            &TrainPaths {
+                train_py: Path::new("krea2_train_network.py"),
+                dit: "raw.safetensors",
+                turbo_dit: turbo.dit.then_some(Path::new("turbo.safetensors")),
+                turbo_lora: turbo.lora.then_some(Path::new("turbo_lora.safetensors")),
+                vae: "vae.safetensors",
+                text_encoder: "te.safetensors",
+                dataset_toml: "ds.toml",
+                output_dir: "out",
+                sample_prompts: "prompts.txt",
+                init_weights: init,
+            },
         )
+    }
+
+    fn default_args(cfg: &Krea2JobConfig, vram_gb: f32) -> Vec<String> {
+        args_with(cfg, vram_gb, TurboAssets { dit: true, lora: false }, None)
+    }
+
+    /// The value given after `flag`.
+    fn value_of<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+        args.iter().position(|a| a == flag).and_then(|at| args.get(at + 1)).map(String::as_str)
+    }
+
+    /// A small file in the safetensors layout: a header naming `keys` (and
+    /// `metadata`, when given), then `data`.
+    fn safetensors_file(path: &Path, keys: &[&str], metadata: Option<&[(&str, &str)]>, data: &[u8]) {
+        let mut header = serde_json::Map::new();
+        if let Some(metadata) = metadata {
+            let fields: serde_json::Map<String, serde_json::Value> =
+                metadata.iter().map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_string()))).collect();
+            header.insert("__metadata__".into(), serde_json::Value::Object(fields));
+        }
+        for key in keys {
+            header.insert(key.to_string(), serde_json::json!({ "dtype": "F32", "shape": [1], "data_offsets": [0, 4] }));
+        }
+        let json = serde_json::to_vec(&header).unwrap();
+        let mut bytes = (json.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&json);
+        bytes.extend_from_slice(data);
+        std::fs::write(path, bytes).unwrap();
     }
 
     #[test]
@@ -2164,9 +3177,161 @@ mod tests {
         let args16 = default_args(&cfg, 16.0);
         assert!(args16.contains(&"--blocks_to_swap".to_string()));
         assert!(!args16.contains(&"--turbo_dit".to_string()));
+        // The swapped blocks are streamed — where there are any.
+        assert!(args16.contains(&"--block_swap_h2d_only".to_string()));
+        assert!(!args24.contains(&"--block_swap_h2d_only".to_string()));
 
         // Not an option of the pinned trainer: it refused the whole run.
         assert!(!args16.contains(&"--caption_dropout_rate".to_string()));
+    }
+
+    #[test]
+    fn the_turbo_lora_draws_turbo_previews_where_the_turbo_model_cant() {
+        let cfg = Krea2JobConfig::default();
+        let lora = TurboAssets { dit: false, lora: true };
+        // 16 GB trains with block swap: the LoRA, never the full model.
+        let args16 = args_with(&cfg, 16.0, TurboAssets { dit: true, lora: true }, None);
+        assert!(args16.contains(&"--blocks_to_swap".to_string()));
+        assert_eq!(value_of(&args16, "--turbo_lora"), Some("turbo_lora.safetensors"));
+        assert!(!args16.contains(&"--turbo_dit".to_string()));
+        // Without block swap the full model wins when it is there…
+        let args24 = args_with(&cfg, 24.0, TurboAssets { dit: true, lora: true }, None);
+        assert!(args24.contains(&"--turbo_dit".to_string()) && !args24.contains(&"--turbo_lora".to_string()));
+        // …and the LoRA serves when it isn't.
+        assert_eq!(value_of(&args_with(&cfg, 24.0, lora, None), "--turbo_lora"), Some("turbo_lora.safetensors"));
+        // The trainer refuses both at once, on every tier.
+        for vram in [12.0, 16.0, 24.0, 48.0] {
+            let args = args_with(&cfg, vram, TurboAssets { dit: true, lora: true }, None);
+            assert!(!(args.contains(&"--turbo_dit".to_string()) && args.contains(&"--turbo_lora".to_string())), "{vram}");
+        }
+        // Neither file, or previews off: neither option.
+        for args in [
+            args_with(&cfg, 16.0, TurboAssets::NONE, None),
+            args_with(&Krea2JobConfig { live_previews: false, ..cfg.clone() }, 16.0, lora, None),
+        ] {
+            assert!(!args.iter().any(|a| a.starts_with("--turbo")), "{args:?}");
+        }
+
+        // The prompts are drawn the way the model they run on needs.
+        let turbo = build_sample_prompts(&cfg, SamplePreviewMode::TurboLora);
+        assert!(turbo.contains("--s 8 --l 1") && !turbo.contains("--n "), "{turbo}");
+        let raw = build_sample_prompts(&cfg, SamplePreviewMode::RawCfg);
+        assert!(raw.contains("--s 24 --l 5.5") && raw.contains("--n "), "{raw}");
+    }
+
+    #[test]
+    fn a_run_that_carries_on_loads_the_checkpoint_and_skips_the_baseline() {
+        let first = Krea2JobConfig { steps: 1500, learning_rate: 1e-4, ..Default::default() };
+        // Half way: half the cosine, the other half of the steps.
+        let next = first.continued(750).unwrap();
+        assert_eq!((next.steps, next.step_offset, next.end_step()), (750, 750, 1500));
+        assert!((next.learning_rate - 5e-5).abs() < 1e-7, "{}", next.learning_rate);
+        // Near the end the rate has a floor, and too few steps left is no run.
+        let late = first.continued(1400).unwrap();
+        assert_eq!(late.steps, 100);
+        assert!((late.learning_rate - 1.5e-5).abs() < 1e-7, "{}", late.learning_rate);
+        assert!(first.continued(1451).is_none());
+        assert!(first.continued(1500).is_none() && first.continued(9000).is_none());
+        // A raised total gives more steps; a run that already carried on counts from its own start.
+        let longer = Krea2JobConfig { steps: 2000, ..first.clone() }.continued(1500).unwrap();
+        assert_eq!((longer.steps, longer.step_offset), (500, 1500));
+        let again = next.continued(1000).unwrap();
+        assert_eq!((again.steps, again.step_offset, again.end_step()), (500, 1000, 1500));
+        assert!(again.learning_rate < next.learning_rate);
+        // What it carries on with survives the checks every job goes through.
+        assert_eq!(next.sanitized().step_offset, 750);
+
+        let init = Path::new("runs/demo_1/output/demo-step00000750.safetensors");
+        let args = args_with(&next, 16.0, TurboAssets::NONE, Some(init));
+        assert_eq!(value_of(&args, "--network_weights"), Some(init.to_string_lossy().as_ref()));
+        assert!(args.contains(&"--dim_from_weights".to_string()));
+        assert_eq!(value_of(&args, "--max_train_steps"), Some("750"));
+        assert_eq!(value_of(&args, "--lr_warmup_steps"), Some("20"));
+        // The untrained baseline was drawn by the first run.
+        assert!(!args.contains(&"--sample_at_first".to_string()));
+        assert!(args.contains(&"--sample_prompts".to_string()));
+        // The trainer's own resume starts its count and schedule from zero.
+        assert!(!args.contains(&"--resume".to_string()));
+
+        // A fresh run: none of that.
+        let fresh = args_with(&first, 16.0, TurboAssets::NONE, None);
+        assert!(!fresh.contains(&"--network_weights".to_string()) && !fresh.contains(&"--dim_from_weights".to_string()));
+        assert!(fresh.contains(&"--sample_at_first".to_string()));
+        assert_eq!(value_of(&fresh, "--lr_warmup_steps"), Some("120"));
+    }
+
+    #[test]
+    fn the_advanced_settings_reach_the_trainer() {
+        let plain = default_args(&Krea2JobConfig::default(), 24.0);
+        assert_eq!(value_of(&plain, "--seed"), Some("42"));
+        assert_eq!(value_of(&plain, "--optimizer_type"), Some("adamw8bit"));
+        assert_eq!(value_of(&plain, "--save_every_n_steps"), Some("250"));
+        for absent in ["--gradient_accumulation_steps", "--network_dropout", "--optimizer_args"] {
+            assert!(!plain.contains(&absent.to_string()), "{absent}");
+        }
+        assert_eq!(value_of(&plain, "--metadata_title"), Some("demo"));
+        assert_eq!(value_of(&plain, "--training_comment"), Some("Trained with Clarity TagFlow; trigger word: sks"));
+
+        let cfg = Krea2JobConfig {
+            seed: 7,
+            grad_accum: 4,
+            network_dropout: 0.1,
+            optimizer: Optimizer::Adafactor,
+            checkpoint_every: 100,
+            batch_size: 2,
+            repeats: 3,
+            trigger_word: String::new(),
+            ..Default::default()
+        };
+        let args = default_args(&cfg, 24.0);
+        assert_eq!(value_of(&args, "--seed"), Some("7"));
+        assert_eq!(value_of(&args, "--gradient_accumulation_steps"), Some("4"));
+        assert_eq!(value_of(&args, "--network_dropout"), Some("0.100"));
+        assert_eq!(value_of(&args, "--optimizer_type"), Some("adafactor"));
+        assert_eq!(value_of(&args, "--optimizer_args"), Some("relative_step=False"));
+        // Checkpoints on their own interval; previews keep theirs.
+        assert_eq!(value_of(&args, "--save_every_n_steps"), Some("100"));
+        assert_eq!(value_of(&args, "--sample_every_n_steps"), Some("250"));
+        assert_eq!(value_of(&args, "--training_comment"), Some("Trained with Clarity TagFlow"));
+        let toml = build_dataset_toml(Path::new("C:\\run\\dataset"), Path::new("/run/cache"), &cfg);
+        assert!(toml.contains("batch_size = 2\n") && toml.contains("num_repeats = 3\n"), "{toml}");
+        assert!(toml.contains("image_directory = \"C:/run/dataset\""), "{toml}");
+
+        // 8-bit AdamW is NVIDIA's: asked for on AMD, the run still starts.
+        assert_eq!(Optimizer::AdamW8bit.arg(GpuBackend::Rocm), "adamw");
+        assert_eq!(Optimizer::Auto.arg(GpuBackend::Rocm), "adamw");
+        assert_eq!(Optimizer::AdamW.arg(GpuBackend::Cuda), "adamw");
+    }
+
+    #[test]
+    fn a_z_image_run_uses_its_own_scripts_and_options() {
+        let cfg = Krea2JobConfig { base: BaseModel::ZImage, ..Default::default() };
+        let args = args_with(&cfg, 16.0, TurboAssets { dit: true, lora: true }, None);
+        assert_eq!(value_of(&args, "--network_module"), Some("networks.lora_zimage"));
+        assert_eq!(value_of(&args, "--timestep_sampling"), Some("shift"));
+        assert_eq!(value_of(&args, "--discrete_flow_shift"), Some("2.0"));
+        // Nothing of Krea 2's: its shift, its module names, its Turbo files.
+        for krea in ["krea2_shift", "networks.lora_krea2", "--network_args", "--turbo_dit", "--turbo_lora"] {
+            assert!(!args.contains(&krea.to_string()), "{krea}");
+        }
+        assert!(args.contains(&"--fp8_llm".to_string()));
+        // Its trainer wants the text encoder even when nothing is drawn.
+        let quiet = args_with(&Krea2JobConfig { live_previews: false, ..cfg.clone() }, 24.0, TurboAssets::NONE, None);
+        assert_eq!(value_of(&quiet, "--text_encoder"), Some("te.safetensors"));
+        assert!(!quiet.contains(&"--sample_prompts".to_string()) && !quiet.contains(&"--fp8_base".to_string()));
+        // Block swap stays within what each model has.
+        for (base, most) in [(BaseModel::Krea2, 26), (BaseModel::ZImage, 28)] {
+            for vram in [12.0, 16.0, 24.0, 48.0] {
+                assert!(plan_for(base, vram, GpuBackend::Cuda, TurboAssets::NONE).blocks_to_swap <= most);
+            }
+        }
+        // The base model is drawn with CFG.
+        let prompts = build_sample_prompts(&cfg, SamplePreviewMode::RawCfg);
+        assert!(prompts.contains("--s 20 --l 4") && prompts.contains("--n "), "{prompts}");
+        assert_eq!(BaseModel::ZImage.scripts()[2], "zimage_train_network.py");
+        // A job saved before there was a choice is a Krea 2 job.
+        let old: Krea2JobConfig = serde_json::from_str(r#"{"lora_name":"mira","steps":900}"#).unwrap();
+        assert_eq!((old.base, old.steps, old.seed, old.repeats, old.turbo_previews), (BaseModel::Krea2, 900, 42, 1, true));
     }
 
     #[test]
@@ -2199,9 +3364,20 @@ mod tests {
             preview_every: 1,
             prompt_subject: "# a portrait --n nothing --i C:\\secret.png\r\nsecond line --w 99999".into(),
             prompt_scene: "x".repeat(5000),
+            checkpoint_every: 3,
+            repeats: 0,
+            batch_size: 4000,
+            grad_accum: 0,
+            network_dropout: f32::NAN,
+            step_offset: u32::MAX,
             ..Default::default()
         };
         let job = wild.sanitized();
+        assert_eq!((job.checkpoint_every, job.repeats, job.batch_size, job.grad_accum), (50, 1, 8, 1));
+        assert_eq!(job.network_dropout, 0.0);
+        // Far enough to carry any run on, never enough to overflow a step count.
+        assert!(job.step_offset.checked_add(job.steps).is_some());
+        assert_eq!(Krea2JobConfig { network_dropout: 7.0, ..Default::default() }.sanitized().network_dropout, 0.5);
         assert_eq!(job.lora_name, "______evil_name");
         assert_eq!(job.steps, MAX_STEPS);
         assert_eq!(job.learning_rate, TrainPreset::Character.default_lr());
@@ -2258,13 +3434,14 @@ mod tests {
         std::fs::write(&src, b"first").unwrap();
         let loras = dir.join("loras");
 
-        let a = install_lora_into(&loras, &src, "mira").unwrap();
+        let a = install_lora_into(&loras, &src, "mira", &[]).unwrap();
         assert_eq!(a, loras.join("mira.safetensors"));
         std::fs::write(&src, b"second").unwrap();
-        let b = install_lora_into(&loras, &src, "mira").unwrap();
+        let b = install_lora_into(&loras, &src, "mira", &[]).unwrap();
         assert_eq!(b, loras.join("mira_2.safetensors"));
         std::fs::write(&src, b"third").unwrap();
-        let c = install_lora_into(&loras, &src, "mira").unwrap();
+        // Not a safetensors file at all: copied as it is, whatever is to be added.
+        let c = install_lora_into(&loras, &src, "mira", &[("modelspec.trigger_phrase", "mira".into())]).unwrap();
         assert_eq!(c, loras.join("mira_3.safetensors"));
 
         assert_eq!(std::fs::read(&a).unwrap(), b"first");
@@ -2276,25 +3453,47 @@ mod tests {
     }
 
     #[test]
-    fn typing_a_trigger_word_reads_the_scan_not_the_disk() {
-        let dir = scratch("scan");
-        for i in 0..9 {
-            std::fs::write(dir.join(format!("p{i}.png")), b"img").unwrap();
-            if i < 6 {
-                std::fs::write(dir.join(format!("p{i}.txt")), "Mira_Char smiling, portrait").unwrap();
-            }
-        }
-        std::fs::write(dir.join("notes.txt"), "not a caption").unwrap();
-        let scan = scan_dataset(&dir);
-        assert_eq!((scan.image_count, scan.captioned_count), (9, 6));
-        // The folder can go away: the answers come from what was read.
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(scan.warning("mira_char"), None);
-        assert_eq!(scan.warning(""), None);
-        assert!(scan.warning("ohwx").unwrap().contains("'ohwx'"));
+    fn an_installed_lora_carries_its_trigger_word() {
+        let dir = scratch("metadata");
+        let src = dir.join("demo.safetensors");
+        let data: Vec<u8> = (0..=255u8).cycle().take(5000).collect();
+        let keys = ["lora_unet_blocks_0_attn_wq.lora_down.weight", "lora_unet_blocks_0_attn_wq.alpha"];
+        safetensors_file(&src, &keys, Some(&[("modelspec.title", "demo"), ("ss_steps", "1500")]), &data);
+        assert!(lora_has_trainer_keys(&src));
 
-        let gone = scan_dataset(&dir);
-        assert!(gone.warning("x").unwrap().contains("can't be read"));
+        let cfg = Krea2JobConfig { lora_name: "demo".into(), trigger_word: " mira ".into(), preset: TrainPreset::Style, ..Default::default() };
+        let installed = install_lora_into(&dir.join("loras"), &src, "demo", &lora_metadata(&cfg)).unwrap();
+        let (header, len) = read_safetensors_header(&installed).unwrap();
+        let meta = header["__metadata__"].as_object().unwrap();
+        // Where Generate looks for it, beside what the trainer wrote.
+        assert_eq!(meta["modelspec.trigger_phrase"], "mira");
+        assert_eq!(meta["clarity.preset"], "Style");
+        assert_eq!((meta["modelspec.title"].as_str(), meta["ss_steps"].as_str()), (Some("demo"), Some("1500")));
+        // Every tensor entry as it was, and the tensors themselves untouched.
+        for key in keys {
+            assert_eq!(header[key]["data_offsets"], serde_json::json!([0, 4]), "{key}");
+        }
+        assert_eq!(len % 8, 0);
+        let bytes = std::fs::read(&installed).unwrap();
+        assert_eq!(&bytes[8 + len as usize..], &data[..]);
+        // The run's own file wasn't changed.
+        assert!(!read_safetensors_header(&src).unwrap().0["__metadata__"].as_object().unwrap().contains_key("modelspec.trigger_phrase"));
+
+        // No trigger word: none written. No metadata block yet: one is made.
+        assert!(!lora_metadata(&Krea2JobConfig { trigger_word: "  ".into(), ..Default::default() }).iter().any(|(k, _)| *k == "modelspec.trigger_phrase"));
+        let bare = dir.join("bare.safetensors");
+        safetensors_file(&bare, &["diffusion_model.blocks.0.attn.wq.lora_A.weight"], None, &data);
+        // (ComfyUI's key names: not what the trainer can start from.)
+        assert!(!lora_has_trainer_keys(&bare));
+        let installed = install_lora_into(&dir.join("loras"), &bare, "bare", &lora_metadata(&cfg)).unwrap();
+        assert_eq!(read_safetensors_header(&installed).unwrap().0["__metadata__"]["modelspec.trigger_phrase"], "mira");
+
+        // Files that only look the part.
+        let cut_short = dir.join("short.safetensors");
+        std::fs::write(&cut_short, 4000u64.to_le_bytes()).unwrap();
+        assert!(read_safetensors_header(&cut_short).is_none() && !lora_has_trainer_keys(&cut_short));
+        assert!(read_safetensors_header(&dir.join("missing.safetensors")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn zip_of(path: &Path, files: &[(&str, &[u8])]) {
@@ -2372,20 +3571,28 @@ mod tests {
         std::fs::write(dir.join("a_file.txt"), b"not a run").unwrap();
 
         let mut logged = Vec::new();
-        prune_runs(&dir, 2, &mut |ev| {
+        // The run a new one carries on from stays, however old it is.
+        let oldest = dir.join("oldest");
+        prune_runs(&dir, 2, Some(&oldest), &mut |ev| {
             if let EngineEvent::Log(l) = ev {
                 logged.push(l);
             }
         });
         assert!(dir.join("newest").is_dir() && dir.join("newer").is_dir());
-        assert!(!dir.join("older").exists() && !dir.join("oldest").exists());
+        assert!(!dir.join("older").exists() && oldest.is_dir());
         assert!(dir.join("a_file.txt").is_file());
-        assert_eq!(logged.len(), 2);
+        assert_eq!(logged.len(), 1);
 
-        prune_runs(&dir, 0, &mut |_| {});
-        assert!(!dir.join("newest").exists() && !dir.join("newer").exists());
+        // Nor is a run an app is still training in ever removed.
+        let live = runs::RunLog::start(&dir.join("newer"), runs::RunManifest::default());
+        prune_runs(&dir, 0, None, &mut |_| {});
+        assert!(!dir.join("newest").exists() && !oldest.exists());
+        assert!(dir.join("newer").is_dir());
+        drop(live);
+        prune_runs(&dir, 0, None, &mut |_| {});
+        assert!(!dir.join("newer").exists());
         // A folder that isn't there is nothing to do.
-        prune_runs(&dir.join("missing"), 0, &mut |_| {});
+        prune_runs(&dir.join("missing"), 0, None, &mut |_| {});
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2445,7 +3652,7 @@ mod tests {
         let musubi = dir.join("musubi-tuner");
         let scripts = musubi.join("src").join("musubi_tuner");
         std::fs::create_dir_all(&scripts).unwrap();
-        for f in ["krea2_train_network.py", "krea2_cache_latents.py", "krea2_cache_text_encoder_outputs.py"] {
+        for f in [BaseModel::Krea2, BaseModel::ZImage].iter().flat_map(|base| base.scripts()) {
             std::fs::write(scripts.join(f), b"").unwrap();
         }
         // A copy from before the download was pinned has no mark: fetched again.
@@ -2470,22 +3677,45 @@ mod tests {
         put("diffusion_models", "krea2_raw_fp8_scaled.safetensors");
         put("text_encoders", "qwen3vl_4b_fp8_scaled.safetensors");
         put("vae", "qwen_image_vae.safetensors");
-        let found = weights_in(&models);
+        let found = weights_in(&models, BaseModel::Krea2);
         assert_eq!((found.raw_dit, found.turbo_dit, found.text_encoder), (None, None, None));
         assert!(found.vae.is_some());
         // So setup still fetches the bf16 ones training needs.
-        assert!(InstallStatus { python: Some("py".into()), musubi_dir: Some("m".into()), ..weights_in(&models) }
-            .missing_summary()
-            .iter()
-            .any(|m| m.contains("RAW")));
+        let missing = InstallStatus { python: Some("py".into()), musubi_dir: Some("m".into()), ..weights_in(&models, BaseModel::Krea2) };
+        assert!(missing.missing_summary().iter().any(|m| m.contains("RAW")));
+        // And knows how much that is, with and without the Turbo files.
+        let plain = SetupPlan { base: BaseModel::Krea2, turbo_lora: false, turbo_dit: false };
+        assert_eq!(missing.bytes_to_download(plain), SIZE_KREA2_RAW + SIZE_KREA2_TE);
+        assert_eq!(missing.bytes_to_download(SetupPlan::for_base(BaseModel::Krea2)), SIZE_KREA2_RAW + SIZE_KREA2_TE + SIZE_KREA2_TURBO_LORA);
+        assert_eq!(
+            missing.bytes_to_download(SetupPlan { turbo_dit: true, ..plain }),
+            SIZE_KREA2_RAW + SIZE_KREA2_TE + SIZE_KREA2_TURBO
+        );
 
         put("diffusion_models", "krea2_raw_bf16.safetensors");
         put("text_encoders", "qwen3vl_4b_bf16.safetensors");
-        let found = weights_in(&models);
+        let found = weights_in(&models, BaseModel::Krea2);
         assert!(found.raw_dit.as_ref().is_some_and(|p| p.ends_with("krea2_raw_bf16.safetensors")));
         assert!(found.text_encoder.as_ref().is_some_and(|p| p.ends_with("qwen3vl_4b_bf16.safetensors")));
         assert_eq!(found.turbo_dit, None);
-        assert!(InstallStatus { python: Some("py".into()), musubi_dir: Some("m".into()), ..found }.ready());
+        let ready = InstallStatus { python: Some("py".into()), musubi_dir: Some("m".into()), ..found };
+        assert!(ready.ready());
+        assert_eq!(ready.bytes_to_download(plain), 0);
+        // Turbo previews are an extra, never part of being ready.
+        assert_eq!(ready.turbo(), TurboAssets::NONE);
+
+        // Z-Image is its own set of files: Krea 2's don't count for it, nor
+        // the Turbo model Generate draws with.
+        put("diffusion_models", "z_image_turbo_bf16.safetensors");
+        let z = weights_in(&models, BaseModel::ZImage);
+        assert_eq!((z.raw_dit.clone(), z.text_encoder.clone(), z.vae.clone()), (None, None, None));
+        assert!(z.missing_summary().iter().any(|m| m.contains("Z-Image base model")));
+        assert_eq!(z.bytes_to_download(SetupPlan::for_base(BaseModel::ZImage)), SIZE_TRAINER_ENV + SIZE_ZIMAGE_DIT + SIZE_ZIMAGE_TE + SIZE_ZIMAGE_VAE);
+        put("diffusion_models", "z_image_bf16.safetensors");
+        put("text_encoders", "qwen_3_4b.safetensors");
+        put("vae", "ae.safetensors");
+        let z = weights_in(&models, BaseModel::ZImage);
+        assert!(InstallStatus { python: Some("py".into()), musubi_dir: Some("m".into()), ..z }.ready());
         let _ = std::fs::remove_dir_all(&models);
     }
 
@@ -2553,15 +3783,18 @@ mod tests {
         // A dataset: two images, one captioned without the trigger word.
         let dataset = dir.join("my photos");
         std::fs::create_dir_all(&dataset).unwrap();
-        std::fs::write(dataset.join("b.png"), b"img-b").unwrap();
-        std::fs::write(dataset.join("a.JPG"), b"img-a").unwrap();
+        // (Real pictures: a file that isn't one is left out of a run.)
+        image::RgbImage::from_pixel(8, 8, image::Rgb([10, 200, 10])).save(dataset.join("b.png")).unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([200, 10, 10]))
+            .save_with_format(dataset.join("a.JPG"), image::ImageFormat::Jpeg)
+            .unwrap();
         std::fs::write(dataset.join("a.txt"), "a woman smiling\n").unwrap();
         std::fs::write(dataset.join("notes.md"), "not part of it").unwrap();
         // An "installed" trainer.
         let musubi = dir.join("musubi-tuner");
         let scripts = musubi.join("src").join("musubi_tuner");
         std::fs::create_dir_all(&scripts).unwrap();
-        for f in ["krea2_train_network.py", "krea2_cache_latents.py", "krea2_cache_text_encoder_outputs.py"] {
+        for f in [BaseModel::Krea2, BaseModel::ZImage].iter().flat_map(|base| base.scripts()) {
             std::fs::write(scripts.join(f), b"").unwrap();
         }
         let weight = |name: &str| {
@@ -2595,13 +3828,16 @@ exit 0
         .unwrap();
         std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
         let install = || InstallStatus {
+            base: BaseModel::Krea2,
             python: Some(python.clone()),
             musubi_dir: Some(musubi.clone()),
             raw_dit: Some(weight("raw.safetensors")),
             turbo_dit: None,
+            turbo_lora: None,
             text_encoder: Some(weight("te.safetensors")),
             vae: Some(weight("vae.safetensors")),
         };
+        let source = RunSource::folder(&dataset);
         let gpu = LocalGpu { name: Some("Test GPU".into()), vram_total_gb: 11.99, vram_free_gb: 11.0, backend: GpuBackend::Cuda };
         let cfg = Krea2JobConfig { lora_name: "demo".into(), trigger_word: "mira".into(), steps: 50, ..Default::default() }.sanitized();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2610,7 +3846,7 @@ exit 0
         // This PC's own run.
         let run_dir = dir.join("runs").join("demo_1");
         let mut progress = Vec::new();
-        let res = train_in(&run_dir, &dataset, &cfg, &gpu, install(), Some(&loras), &cancel, &mut |ev| {
+        let res = train_in(&run_dir, &source, &cfg, &gpu, install(), Some(&loras), &cancel, &mut |ev| {
             if let EngineEvent::Progress { step, total_steps, .. } = ev {
                 progress.push((step, total_steps));
             }
@@ -2618,7 +3854,7 @@ exit 0
         // The images were staged under plain names, each with a caption that
         // carries the trigger word; the user's own folder was left alone.
         let staged = run_dir.join("dataset");
-        assert_eq!(std::fs::read(staged.join("img_0000.jpg")).unwrap(), b"img-a");
+        assert_eq!(std::fs::read(staged.join("img_0000.jpg")).unwrap(), std::fs::read(dataset.join("a.JPG")).unwrap());
         assert_eq!(std::fs::read_to_string(staged.join("img_0000.txt")).unwrap(), "mira, a woman smiling");
         assert_eq!(std::fs::read_to_string(staged.join("img_0001.txt")).unwrap(), "mira");
         assert_eq!(std::fs::read_to_string(dataset.join("a.txt")).unwrap(), "a woman smiling\n");
@@ -2628,11 +3864,16 @@ exit 0
         assert_eq!(progress, vec![(50, 50)]);
         // The finished file is the LoRA (not the step checkpoint), installed once.
         assert_eq!(run.final_lora.as_deref(), Some(run_dir.join("output").join("demo.safetensors").as_path()));
+        // For Krea 2 that same file is what ComfyUI loads; it ended at the run's last step.
+        assert_eq!((run.comfy_lora.clone(), run.final_step), (run.final_lora.clone(), 50));
         assert_eq!(run.installed_to_comfy.as_deref(), Some(loras.join("demo.safetensors").as_path()));
         assert_eq!(std::fs::metadata(loras.join("demo.safetensors")).unwrap().len(), 8192);
-        // Tidied: the copy of the images and the caches are gone, the output stays.
+        // Tidied: the copy of the images and the caches are gone, the output
+        // stays — without the checkpoint of the last step, which is the
+        // finished LoRA a second time.
         assert!(!run_dir.join("dataset").exists() && !run_dir.join("cache").exists());
-        assert!(run_dir.join("output").join("demo-step00000050.safetensors").is_file());
+        assert!(run_dir.join("output").join("demo.safetensors").is_file());
+        assert!(!run_dir.join("output").join("demo-step00000050.safetensors").exists());
 
         // How the stand-in was called: latents, captions, then the trainer —
         // the script itself as the first argument each time.
@@ -2649,12 +3890,40 @@ exit 0
 
         // The same job for a Link peer: trained, but nothing added to this PC's LoRAs.
         let peer_dir = dir.join("link_runs").join("demo_2");
-        let res = train_in(&peer_dir, &dataset, &cfg, &gpu, install(), lora_destination(RunFor::LinkPeer).as_deref(), &cancel, &mut |_| {});
+        let res = train_in(&peer_dir, &source, &cfg, &gpu, install(), lora_destination(RunFor::LinkPeer).as_deref(), &cancel, &mut |_| {});
         let run = tidy_run(&peer_dir, res, RunFor::LinkPeer, &cfg.lora_name).unwrap();
         assert!(run.final_lora.is_some());
         assert_eq!(run.installed_to_comfy, None);
         assert_eq!(std::fs::read_dir(&loras).unwrap().count(), 1);
         assert_eq!(lora_destination(RunFor::ThisPc), Some(comfy_loras_dir()));
+
+        // Carrying a run on: only from a LoRA the trainer itself saved, and
+        // every step counted from where the first run stopped.
+        let next = cfg.continued(0).map(|job| Krea2JobConfig { step_offset: 500, ..job }).unwrap();
+        let not_a_lora = RunSource { init_weights: Some(run_dir.join("output").join("demo.safetensors")), ..source.clone() };
+        let err = train_in(&dir.join("runs").join("demo_3"), &not_a_lora, &next, &gpu, install(), None, &cancel, &mut |_| {}).unwrap_err();
+        assert!(err.contains("isn't a LoRA this trainer saved"), "{err}");
+        let pickle = dir.join("weights.pt");
+        std::fs::write(&pickle, b"not loaded").unwrap();
+        let err = train_in(&dir.join("runs").join("demo_3"), &RunSource { init_weights: Some(pickle), ..source.clone() }, &next, &gpu, install(), None, &cancel, &mut |_| {})
+            .unwrap_err();
+        assert!(err.contains("isn't a LoRA this trainer saved"), "{err}");
+        let checkpoint = dir.join("demo-step00000500.safetensors");
+        safetensors_file(&checkpoint, &["lora_unet_blocks_0_attn_wq.lora_down.weight"], None, &[0; 16]);
+        let carried = RunSource { init_weights: Some(checkpoint.clone()), ..source.clone() };
+        let mut progress = Vec::new();
+        let run = train_in(&dir.join("runs").join("demo_3"), &carried, &next, &gpu, install(), None, &cancel, &mut |ev| {
+            if let EngineEvent::Progress { step, total_steps, .. } = ev {
+                progress.push((step, total_steps));
+            }
+        })
+        .unwrap();
+        assert_eq!(progress, vec![(550, 550)]);
+        assert_eq!(run.final_step, 550);
+        let log = std::fs::read_to_string(dir.join("python.log")).unwrap();
+        let last = log.lines().last().unwrap();
+        assert!(last.contains(&format!("--network_weights {} --dim_from_weights", checkpoint.display())), "{last}");
+        assert!(!last.contains("--sample_at_first"), "{last}");
 
         // A run that fails: a Link peer's leaves nothing at all; this PC's own
         // keeps the checkpoints it had saved and says where.
@@ -2685,10 +3954,12 @@ exit 0
         let dir = scratch("watch");
         let out = dir.join("output");
         std::fs::create_dir_all(&out).unwrap();
-        // A real (small) picture for the stand-in to "render".
+        // A real (small) picture and safetensors file for the stand-in to "render".
         let png = dir.join("picture.png");
         image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, 128])).save(&png).unwrap();
         assert!(std::fs::metadata(&png).unwrap().len() > 256);
+        let ckpt = dir.join("ckpt.safetensors");
+        safetensors_file(&ckpt, &["k"], None, &[0u8; 4]);
 
         let script = r#"
 set -e
@@ -2700,14 +3971,18 @@ cp "$PNG" "$OUT/sample/demo_e000000_01_20261205120001_1337.png"
 cp "$PNG" "$OUT/sample/demo_e000000_02_20261205120002_777.png"
 printf 'steps:   0%%|          | 0/100 [00:00<?, ?it/s]\r'
 printf 'steps:  50%%|#####     | 50/100 [00:25<00:25,  2.00it/s, avr_loss=0.125]\r'
-head -c 4096 /dev/zero > "$OUT/demo-step00000050.safetensors"
+cp "$CKPT" "$OUT/demo-step00000050.safetensors"
 printf 'Denoising steps: 100%%|##########| 24/24 [00:01<00:00, 20.0it/s]\r'
 cp "$PNG" "$OUT/sample/demo_000050_00_20261205120100_42.png"
 sleep 300 &
 echo "pid $!"
 wait
 "#;
-        let env = [("OUT", out.to_string_lossy().to_string()), ("PNG", png.to_string_lossy().to_string())];
+        let env = [
+            ("OUT", out.to_string_lossy().to_string()),
+            ("PNG", png.to_string_lossy().to_string()),
+            ("CKPT", ckpt.to_string_lossy().to_string()),
+        ];
         let cancel = Arc::new(AtomicBool::new(false));
         let mut progress = Vec::new();
         let mut previews = Vec::new();
@@ -2715,7 +3990,7 @@ wait
         let mut worker: Option<u32> = None;
         let mut stages = Vec::new();
         let started = Instant::now();
-        let res = run_training_process(&dir, "sh", &["-c", script], &env, &out, 100, &cancel, &mut |ev| {
+        let res = run_training_process(&dir, "sh", &["-c", script], &env, &out, 100, 0, true, &cancel, &mut |ev| {
             match ev {
                 EngineEvent::Progress { step, total_steps, loss, .. } => progress.push((step, total_steps, loss)),
                 EngineEvent::Preview { step, role, .. } => previews.push((step, role)),

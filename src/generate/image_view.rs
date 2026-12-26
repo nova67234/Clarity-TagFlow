@@ -9,7 +9,11 @@
 //!   and the seed, each opening over the bar, one at a time;
 //! - how many images this session made, and the log.
 //!
-//! The video Directors keep the layout in [`super::show_inner`].
+//! Text to Video — the video Directors (LTX, Wan and MiniMax) — is the same
+//! column with a video's own things in it ([`video`]): a frames bar under the
+//! model bar (the picture the clip starts from and the one it ends on), the
+//! clip's length among the settings, and only the settings the chosen model
+//! reads.
 
 use super::*;
 use crate::settings::hairline;
@@ -18,13 +22,37 @@ use crate::tag_manager::{HEADER_H, at, bold, chip_fill, faint, medium, semibold,
 /// The settings of the bar under the prompt box.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Setting {
+    /// The picture's shape and size (a video's too).
     Image,
+    /// A video's length: its frames and its frame rate.
+    Length,
     Steps,
     Guidance,
     Seed,
 }
 
+/// An image family's settings.
 const SETTINGS: [Setting; 4] = [Setting::Image, Setting::Steps, Setting::Guidance, Setting::Seed];
+
+/// The settings the bar has for what's chosen: an image's, or a video's —
+/// its length too, and of the steps and the guidance only what its model
+/// reads (LTX-2.3 samples on its own fixed schedule, MiniMax H3 without
+/// guidance).
+pub(super) fn settings_of(state: &GenerateState) -> Vec<Setting> {
+    if !state.family.is_video() {
+        return SETTINGS.to_vec();
+    }
+    let fixed_schedule = state.model == GenModel::Ltx2Distilled && state.checkpoint.is_none();
+    let mut settings = vec![Setting::Image, Setting::Length];
+    if !fixed_schedule {
+        settings.push(Setting::Steps);
+        if state.family.has_guidance() {
+            settings.push(Setting::Guidance);
+        }
+    }
+    settings.push(Setting::Seed);
+    settings
+}
 
 /// The families, as the family list has them.
 const FAMILIES: [GenFamily; 5] =
@@ -57,31 +85,42 @@ const SHAPES_H: f32 = 62.0;
 const SHAPES_GAP: f32 = 8.0;
 const EDITOR_FOOT: f32 = 10.0 + 1.0 + 5.0;
 
-/// How much taller the settings bar is with `setting` open.
-fn editor_height(setting: Setting) -> f32 {
+/// How much taller the settings bar is with `setting` open, in `family`'s
+/// view (a video's length is its frames and, where the model leaves it
+/// open, its frame rate).
+fn editor_height(setting: Setting, family: GenFamily) -> f32 {
     let rows = match setting {
         Setting::Image => SHAPES_H + SHAPES_GAP + EDITOR_ROW_H,
-        Setting::Steps | Setting::Guidance | Setting::Seed => EDITOR_ROW_H,
+        Setting::Length if family.fixed_fps().is_none() => 2.0 * EDITOR_ROW_H,
+        Setting::Length | Setting::Steps | Setting::Guidance | Setting::Seed => EDITOR_ROW_H,
     };
     EDITOR_TOP - INSET + rows + EDITOR_FOOT
 }
 
-/// The view, in what's left of the right panel's card.
-pub(super) fn show(ui: &mut egui::Ui, state: &mut GenerateState) {
+/// The view, in what's left of the right panel's card. `current_image`: the
+/// file selected in the browser, which a video's frames can be taken from.
+pub(super) fn show(ui: &mut egui::Ui, state: &mut GenerateState, current_image: Option<&Path>) {
     sync_remote(state, ui.ctx());
     drain_runner(state, ui.ctx());
     popups(ui.ctx(), state);
 
+    // (A setting the model just chosen doesn't read closes.)
+    let settings = settings_of(state);
+    if state.open_setting.is_some_and(|open| !settings.contains(&open)) {
+        state.open_setting = None;
+    }
+    let video = state.family.is_video();
     // What's under the prompt box is settled before any of it is drawn: a
     // click in one row mustn't change another's height in the frame they
     // were measured for.
     let open = state.open_setting;
     let session = !state.gen_images.is_empty();
     let log = state.show_log;
-    let above = HEADER_H + GAP + BAR_H + GAP;
+    let above = HEADER_H + GAP + BAR_H + GAP + if video { BAR_H + GAP } else { 0.0 };
+    let family_kind = state.family;
     let below = GAP
         + BAR_H
-        + open.map_or(0.0, editor_height)
+        + open.map_or(0.0, |open| editor_height(open, family_kind))
         + if session { SESSION_GAP + SESSION_H } else { 0.0 }
         + GAP
         + LOG_ROW_H
@@ -97,9 +136,13 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GenerateState) {
         ui.add_space(GAP);
         model_bar(ui, state);
         ui.add_space(GAP);
+        if video {
+            video::frames_bar(ui, state, current_image);
+            ui.add_space(GAP);
+        }
         prompt_box(ui, state, prompt_h);
         ui.add_space(GAP);
-        settings_bar(ui, state, open);
+        settings_bar(ui, state, &settings, open);
         if session {
             ui.add_space(SESSION_GAP);
             session_line(ui, state);
@@ -177,7 +220,8 @@ fn header(ui: &mut egui::Ui, state: &mut GenerateState) {
     } else {
         crate::ai_orb::OrbState::Idle
     });
-    let gear = view_header(ui, &mut state.orb, orb_color, "Text to Image", &status, color, "Setup", state.show_setup);
+    let title = if state.family.is_video() { "Text to Video" } else { "Text to Image" };
+    let gear = view_header(ui, &mut state.orb, orb_color, title, &status, color, "Setup", state.show_setup);
     if (needs_setup || needs_token(state)) && ui.is_rect_visible(gear.rect) {
         // On the button's shoulder, ringed in the panel's colour so it reads
         // as a dot on the button rather than a bite out of it.
@@ -266,7 +310,7 @@ fn local_card(ui: &mut egui::Ui, state: &mut GenerateState) -> bool {
             });
         });
         ui.add_space(6.0);
-        let field = egui::TextEdit::singleline(&mut state.hf_token).password(true);
+        let field = crate::emoji::TextEdit::singleline(&mut state.hf_token).password(true);
         // Kept as it's typed rather than when the box loses focus: the card
         // can close (its button does it) without being drawn again, and the
         // box would never see its focus go.
@@ -359,9 +403,13 @@ fn model_bar(ui: &mut egui::Ui, state: &mut GenerateState) {
         anchor
     };
 
+    // (Text to Video's are the Directors, by their short names.)
+    let video = state.family.is_video();
+    let families: &[GenFamily] = if video { &GenFamily::VIDEO } else { &FAMILIES };
+    let named = |family: GenFamily| if video { family.short() } else { family.title() };
     let id = egui::Id::new(("t2i_family", state.family.title()));
     let open = egui::Popup::is_id_open(ui.ctx(), id);
-    let resp = picker(ui, family, id, "Family", state.family.title(), None, open);
+    let resp = picker(ui, family, id, "Family", named(state.family), None, open);
     egui::Popup::menu(&from_bar(resp))
         .id(id)
         .align(egui::RectAlign::BOTTOM_START)
@@ -371,9 +419,9 @@ fn model_bar(ui: &mut egui::Ui, state: &mut GenerateState) {
         .show(|ui| {
             ui.set_width(FAMILY_LIST_W);
             ui.spacing_mut().item_spacing.y = 3.0;
-            for family in FAMILIES {
+            for &family in families {
                 let chosen = state.family == family;
-                if crate::settings::dropdown_option(ui, family.title(), None, None, chosen).clicked() {
+                if crate::settings::dropdown_option(ui, named(family), None, None, chosen).clicked() {
                     if !chosen {
                         // (The right panel shows that family's own tab.)
                         state.family_switch = Some(family);
@@ -439,7 +487,7 @@ pub(super) fn short_label(label: &str, family: &str) -> (String, Option<String>)
 /// where there's room for all of it after that, a quieter `note`. A value
 /// too long for the picker is cut short where the chevron begins; whatever
 /// isn't shown is on hover. The chevron turns while the list `id` is open.
-fn picker(
+pub(super) fn picker(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     id: egui::Id,
@@ -457,6 +505,8 @@ fn picker(
         if hot {
             ui.painter().rect_filled(rect, rect.height() / 2.0, TEXT().gamma_multiply(0.05));
         }
+        // Ringed while its list is open, as the Settings dropdowns are.
+        crate::settings::paint_open_ring(ui.painter(), rect, rect.height() / 2.0, turn);
         let left = rect.left() + 14.0;
         let room = (rect.right() - 30.0 - left).max(0.0);
         let line = |note: Option<&str>| {
@@ -540,8 +590,14 @@ fn prompt_box(ui: &mut egui::Ui, state: &mut GenerateState, height: f32) {
             let rows = ((text.height() / row_h).floor() as usize).max(2);
             // (The hint is set in the box's face too: left to itself it takes
             // the app's body text.)
-            let hint = RichText::new("a cinematic photo of…").font(font.clone()).color(faint());
-            let out = egui::TextEdit::multiline(&mut state.prompt)
+            // (Video models read long prompts best, and want the motion.)
+            let hint = if state.family.is_video() {
+                "Describe the scene and how it moves, in a few sentences…"
+            } else {
+                "a cinematic photo of…"
+            };
+            let hint = RichText::new(hint).font(font.clone()).color(faint());
+            let out = crate::emoji::TextEdit::multiline(&mut state.prompt)
                 .font(font)
                 // Explicit: the Light theme's widget text is white (for its
                 // blue buttons).
@@ -560,8 +616,8 @@ fn prompt_box(ui: &mut egui::Ui, state: &mut GenerateState, height: f32) {
     let button = egui::vec2(28.0, 28.0);
     let plus = egui::Rect::from_center_size(egui::pos2(footer.left() + 14.0, footer.center().y), button);
     let send = egui::Rect::from_center_size(egui::pos2(footer.right() - 14.0, footer.center().y), button);
-    add_menu(&mut at(ui, plus), state, false);
-    if send_or_stop(&mut at(ui, send), state, None) == SendClick::NotSetUp {
+    add_menu(&mut at(ui, plus), state);
+    if send_or_stop(&mut at(ui, send), state) == SendClick::NotSetUp {
         // Its hover says to run Setup Requirements first: a click shows
         // where that is.
         state.show_setup = true;
@@ -600,12 +656,13 @@ fn import_note(state: &GenerateState, drag_over: bool) -> Option<(String, Color3
     }
 }
 
-/// The settings bar: one sunk pill of four segments — the image's shape
-/// and size, the steps, the guidance and the seed — each with its value
-/// under its name. A click on one opens it over the segments (`open`: the
-/// one that is), and the bar is that much taller.
-fn settings_bar(ui: &mut egui::Ui, state: &mut GenerateState, open: Option<Setting>) {
-    let height = BAR_H + open.map_or(0.0, editor_height);
+/// The settings bar: one sunk pill of segments (`settings`) — the image's
+/// shape and size, the steps, the guidance and the seed, and a video's
+/// length — each with its value under its name. A click on one opens it over
+/// the segments (`open`: the one that is), and the bar is that much taller.
+fn settings_bar(ui: &mut egui::Ui, state: &mut GenerateState, settings: &[Setting], open: Option<Setting>) {
+    let family = state.family;
+    let height = BAR_H + open.map_or(0.0, |open| editor_height(open, family));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
     ui.painter().rect(rect, BAR_H / 2.0, well(), egui::Stroke::new(1.0_f32, hairline()), egui::StrokeKind::Inside);
     let row = egui::Rect::from_min_max(
@@ -626,6 +683,7 @@ fn settings_bar(ui: &mut egui::Ui, state: &mut GenerateState, open: Option<Setti
         ui.spacing_mut().item_spacing.y = 0.0;
         match setting {
             Setting::Image => image_editor(&mut ui, state),
+            Setting::Length => video::length_editor(&mut ui, state),
             Setting::Steps => {
                 let default = state.model.default_steps() as f64;
                 slider_row(&mut ui, None, PillSlider::new(&mut state.steps, 1..=50).default_value(default));
@@ -638,16 +696,26 @@ fn settings_bar(ui: &mut egui::Ui, state: &mut GenerateState, open: Option<Setti
         }
     }
 
-    // The segments: the first is wider, for the image's size.
-    const WEIGHTS: [f32; 4] = [1.7, 1.0, 1.0, 1.0];
+    // The segments: the first is wider, for the image's size — and with
+    // five of them (a video's) the steps, whose number is short, give way.
+    let crowded = settings.len() > 4;
+    let weight = |setting: Setting| match setting {
+        Setting::Image if crowded => 1.5,
+        Setting::Image => 1.7,
+        Setting::Length if crowded => 0.95,
+        Setting::Steps if crowded => 0.75,
+        Setting::Seed if crowded => 1.05,
+        _ => 1.0,
+    };
     // Between two: a hairline with 2 either side.
     const BETWEEN: f32 = 5.0;
-    let unit = (row.width() - BETWEEN * 3.0) / WEIGHTS.iter().sum::<f32>();
+    let between = BETWEEN * (settings.len() as f32 - 1.0);
+    let unit = (row.width() - between) / settings.iter().map(|s| weight(*s)).sum::<f32>();
     let mut left = row.left();
-    for (i, setting) in SETTINGS.into_iter().enumerate() {
-        let segment_rect = egui::Rect::from_min_size(egui::pos2(left, row.top()), egui::vec2(unit * WEIGHTS[i], row.height()));
+    for (i, &setting) in settings.iter().enumerate() {
+        let segment_rect = egui::Rect::from_min_size(egui::pos2(left, row.top()), egui::vec2(unit * weight(setting), row.height()));
         // (No line beside the open one: its pill is the edge.)
-        if i > 0 && open != Some(setting) && open != Some(SETTINGS[i - 1]) {
+        if i > 0 && open != Some(setting) && open != Some(settings[i - 1]) {
             let x = left - BETWEEN / 2.0;
             ui.painter().line_segment(
                 [egui::pos2(x, row.top() + 10.0), egui::pos2(x, row.bottom() - 10.0)],
@@ -683,7 +751,11 @@ fn guidance_text(cfg: f32) -> String {
 /// raised pill while it's the `open` one.
 fn segment(ui: &mut egui::Ui, state: &GenerateState, rect: egui::Rect, setting: Setting, open: bool) -> egui::Response {
     let (name, value, tip) = match setting {
+        Setting::Image if state.family.is_video() => {
+            ("Video", format!("{} × {}", state.width, state.height), "Shape and size")
+        }
         Setting::Image => ("Image", format!("{} × {}", state.width, state.height), "Shape and size"),
+        Setting::Length => ("Length", video::length_text(state), "Length"),
         Setting::Steps => ("Steps", state.steps.to_string(), "Steps"),
         Setting::Guidance => ("Guidance", guidance_text(state.cfg), "Guidance (CFG)"),
         Setting::Seed if state.randomize_seed => ("Seed", "Random".to_string(), "Seed"),
@@ -694,6 +766,7 @@ fn segment(ui: &mut egui::Ui, state: &GenerateState, rect: egui::Rect, setting: 
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, format!("{tip}: {value}"))
     });
+    let ring = ui.ctx().animate_bool(id.with("ring"), open);
     if !ui.is_rect_visible(rect) {
         return resp;
     }
@@ -703,8 +776,13 @@ fn segment(ui: &mut egui::Ui, state: &GenerateState, rect: egui::Rect, setting: 
     } else if hot {
         ui.painter().rect_filled(rect, rect.height() / 2.0, TEXT().gamma_multiply(0.05));
     }
-    // The image's value starts with its shape.
-    let icon = (setting == Setting::Image).then(|| shapes()[aspect_idx(state.width, state.height)].0.clone());
+    // The open one is ringed, as an open Settings dropdown is.
+    crate::settings::paint_open_ring(ui.painter(), rect, rect.height() / 2.0, ring);
+    // The image's value starts with its shape, where there's room for both
+    // (a video's five segments leave its size none).
+    let whole = ui.painter().layout_no_wrap(value.clone(), bold(13.0), TEXT()).size().x;
+    let icon = (setting == Setting::Image && whole + 18.0 + 6.0 <= rect.width() - 12.0)
+        .then(|| shapes()[aspect_idx(state.width, state.height)].0.clone());
     let (icon_w, icon_gap) = if icon.is_some() { (18.0, 6.0) } else { (0.0, 0.0) };
     let room = (rect.width() - 12.0 - icon_w - icon_gap).max(0.0);
     let name_ink = if open { MUTED() } else { faint() };
@@ -716,6 +794,9 @@ fn segment(ui: &mut egui::Ui, state: &GenerateState, rect: egui::Rect, setting: 
     });
     if text.elided {
         resp = resp.on_hover_text(format!("{tip}: {value}"));
+    } else if setting == Setting::Length {
+        // (The seconds it shows, as the frames they are.)
+        resp = resp.on_hover_text(video::length_hover(state));
     } else if setting != Setting::Steps && setting != Setting::Seed {
         resp = resp.on_hover_text(tip);
     }
@@ -797,7 +878,7 @@ fn shape_tile(
 
 /// A row of an open setting holding `slider` — its pill, then its track
 /// across what's left — after `label`, if it has one.
-fn slider_row(ui: &mut egui::Ui, label: Option<&str>, slider: PillSlider<'_>) {
+pub(super) fn slider_row(ui: &mut egui::Ui, label: Option<&str>, slider: PillSlider<'_>) {
     let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), EDITOR_ROW_H), egui::Sense::hover());
     let mut ui = at(ui, row);
     ui.spacing_mut().item_spacing.x = 12.0;
@@ -855,7 +936,8 @@ fn seed_field(ui: &mut egui::Ui, seed: &mut i64) {
 /// browser and the centre viewer while this view is open.
 fn session_line(ui: &mut egui::Ui, state: &GenerateState) {
     let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), SESSION_H), egui::Sense::hover());
-    let text = format!("{} image(s) this session — browse them on the left.", state.gen_images.len());
+    let noun = if state.family.is_video() { "video" } else { "image" };
+    let text = format!("{} {noun}(s) this session — browse them on the left.", state.gen_images.len());
     at(ui, row).add(egui::Label::new(RichText::new(text).font(medium(11.5)).color(MUTED())).truncate());
 }
 
@@ -963,6 +1045,7 @@ fn console(ui: &mut egui::Ui, state: &GenerateState) {
 mod enhance;
 pub(super) mod extras;
 pub(super) mod models;
+mod video;
 
 #[cfg(test)]
 mod tests;

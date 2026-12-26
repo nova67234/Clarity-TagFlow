@@ -104,7 +104,7 @@ pub fn show(
 
                             // The text field consumes exactly the remaining space to the left
                             let resp = ui.add(
-                                egui::TextEdit::singleline(search)
+                                crate::emoji::TextEdit::singleline(search)
                                     .hint_text("Search tag…")
                                     .frame(egui::Frame::NONE)
                                     .margin(Margin::same(0))
@@ -344,45 +344,58 @@ fn thumbnail_list(
                     *selected = Some(i);
                 }
 
-                // Right-click menu: act on THIS tile without having to select
-                // it first — favorite, move to output, delete. Same look as
-                // the viewer's menu, trimmed to list-keeping actions.
-                use crate::zoom::{menu_frame, menu_item, menu_item_danger, menu_sep};
-                egui::Popup::context_menu(&resp).frame(menu_frame()).show(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    let (fav_icon, fav_label) = if is_favorite {
-                        (egui::include_image!("../icons/heart_minus.svg"), "Remove Favorite")
-                    } else {
-                        (egui::include_image!("../icons/heart_plus.svg"), "Favorite")
-                    };
-                    if menu_item(ui, fav_icon, fav_label) {
-                        favorites.toggle(&images[i]);
-                        ui.close();
-                    }
-                    // Link: send it to the other PC.
-                    for (key, name) in crate::link::send_targets_now() {
-                        if menu_item(ui, egui::include_image!("../icons/send.svg"), &format!("Send to {name}")) {
-                            action = TileAction::Send(i, key);
-                            ui.close();
-                        }
-                    }
-                    // Zip entries are view-only — nothing ever moves out of or
-                    // is deleted from an archive, so those rows don't appear.
-                    if !crate::archive::is_entry(&images[i]) {
-                        menu_sep(ui);
-                        if menu_item(ui, egui::include_image!("../icons/folderup.svg"), "Move to Output") {
-                            action = TileAction::Move(i);
-                            ui.close();
-                        }
-                        if menu_item_danger(ui, egui::include_image!("../icons/delete.svg"), "Delete") {
-                            action = TileAction::Delete(i);
-                            ui.close();
-                        }
-                    }
-                });
+                tile_menu(&resp, &images[i], i, is_favorite, favorites, &mut action);
             }
         });
     action
+}
+
+/// A tile's right-click menu (here and in the Gallery): act on THAT tile
+/// (`path`, the `i`th of the list) without having to select it first —
+/// favorite, send over Link, move to output, delete. Same look as the
+/// viewer's menu, trimmed to list-keeping actions. What it asks of the app is
+/// left in `action`.
+pub(crate) fn tile_menu(
+    resp: &egui::Response,
+    path: &Path,
+    i: usize,
+    is_favorite: bool,
+    favorites: &mut crate::favorites::Favorites,
+    action: &mut TileAction,
+) {
+    use crate::zoom::{menu_frame, menu_item, menu_item_danger, menu_sep};
+    egui::Popup::context_menu(resp).frame(menu_frame()).show(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        let (fav_icon, fav_label) = if is_favorite {
+            (egui::include_image!("../icons/heart_minus.svg"), "Remove Favorite")
+        } else {
+            (egui::include_image!("../icons/heart_plus.svg"), "Favorite")
+        };
+        if menu_item(ui, fav_icon, fav_label) {
+            favorites.toggle(path);
+            ui.close();
+        }
+        // Link: send it to the other PC.
+        for (key, name) in crate::link::send_targets_now() {
+            if menu_item(ui, egui::include_image!("../icons/send.svg"), &format!("Send to {name}")) {
+                *action = TileAction::Send(i, key);
+                ui.close();
+            }
+        }
+        // Zip entries are view-only — nothing ever moves out of or is deleted
+        // from an archive, so those rows don't appear.
+        if !crate::archive::is_entry(path) {
+            menu_sep(ui);
+            if menu_item(ui, egui::include_image!("../icons/folderup.svg"), "Move to Output") {
+                *action = TileAction::Move(i);
+                ui.close();
+            }
+            if menu_item_danger(ui, egui::include_image!("../icons/delete.svg"), "Delete") {
+                *action = TileAction::Delete(i);
+                ui.close();
+            }
+        }
+    });
 }
 
 /// The browser's scroll anchor: a tile on screen (the selected one, else the

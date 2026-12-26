@@ -527,7 +527,8 @@ impl Handler for HostHandler {
                     None => return Err("Unknown generator".into()),
                     _ => {}
                 }
-                if blobs.len() > 1 || blobs.iter().any(|b| b.size > GEN_FILE_MAX) {
+                // A video's first frame and the picture it ends on.
+                if blobs.len() > 2 || blobs.iter().any(|b| b.size > GEN_FILE_MAX) {
                     return Err("That start image is too large to send".into());
                 }
                 Ok(temp)
@@ -540,8 +541,10 @@ impl Handler for HostHandler {
                 if crate::train::krea2::training_in_progress() {
                     return Err("This host is already training a LoRA. Try again when it finishes.".into());
                 }
-                if blobs.len() > 1 {
-                    return Err("A training job sends one dataset archive, not several files".into());
+                // The dataset archive and, for a run that carries on from a
+                // checkpoint, that checkpoint.
+                if blobs.len() > 2 {
+                    return Err("A training job sends a dataset archive and at most one checkpoint".into());
                 }
                 if blobs.iter().any(|b| b.size > TRAIN_FILE_MAX) {
                     return Err("That training dataset archive is too large to send (2 GB max)".into());

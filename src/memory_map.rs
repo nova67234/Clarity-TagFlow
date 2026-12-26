@@ -862,7 +862,7 @@ impl MapState {
             crate::settings::pill_field(
                 ui,
                 236.0,
-                egui::TextEdit::singleline(&mut self.search).hint_text("Search titles, details, or topics…"),
+                crate::emoji::TextEdit::singleline(&mut self.search).hint_text("Search titles, details, or topics…"),
             );
             if !self.search.is_empty() && crate::settings::clear_button(ui, "Clear search").clicked() {
                 self.search.clear();
@@ -1485,9 +1485,9 @@ impl MapState {
         };
         caption(ui, "EDIT MEMORY");
         field_label(ui, "Title");
-        crate::settings::pill_field(ui, f32::INFINITY, egui::TextEdit::singleline(&mut self.draft_title));
+        crate::settings::pill_field(ui, f32::INFINITY, crate::emoji::TextEdit::singleline(&mut self.draft_title));
         field_label(ui, "Details");
-        crate::settings::well_box(ui, egui::TextEdit::multiline(&mut self.draft_text).desired_rows(6));
+        crate::settings::well_box(ui, crate::emoji::TextEdit::multiline(&mut self.draft_text).desired_rows(6));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
@@ -1565,19 +1565,19 @@ impl MapState {
             crate::settings::pill_field(
                 ui,
                 f32::INFINITY,
-                egui::TextEdit::singleline(&mut self.draft_new_topic).hint_text("Topic name, e.g. a project"),
+                crate::emoji::TextEdit::singleline(&mut self.draft_new_topic).hint_text("Topic name, e.g. a project"),
             );
         }
         field_label(ui, "Title");
         crate::settings::pill_field(
             ui,
             f32::INFINITY,
-            egui::TextEdit::singleline(&mut self.draft_title).hint_text("A short headline"),
+            crate::emoji::TextEdit::singleline(&mut self.draft_title).hint_text("A short headline"),
         );
         field_label(ui, "Details");
         crate::settings::well_box(
             ui,
-            egui::TextEdit::multiline(&mut self.draft_text).hint_text("What should the AI remember?").desired_rows(5),
+            crate::emoji::TextEdit::multiline(&mut self.draft_text).hint_text("What should the AI remember?").desired_rows(5),
         );
         ui.add_space(8.0);
         let topic = if new_topic { self.draft_new_topic.trim().to_string() } else { self.draft_topic.clone() };

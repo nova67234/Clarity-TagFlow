@@ -1288,7 +1288,7 @@ pub fn show(
                                                     // the box height into a row count.
                                                     let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
                                                     let fill_rows = (inner_h / row_h).floor().max(4.0) as usize;
-                                                    let mut text_edit = egui::TextEdit::multiline(&mut display_text)
+                                                    let mut text_edit = crate::emoji::TextEdit::multiline(&mut display_text)
                                                         .desired_width(f32::INFINITY)
                                                         .font(egui::TextStyle::Monospace)
                                                         .frame(egui::Frame::NONE) // the Frame above is the box
@@ -1313,7 +1313,7 @@ pub fn show(
                                                         highlight_app_stamp(ui, buf.as_str(), meta_color, wrap)
                                                     };
                                                     let mut read_only = display_text.as_str();
-                                                    let mut text_edit = egui::TextEdit::multiline(&mut read_only)
+                                                    let mut text_edit = crate::emoji::TextEdit::multiline(&mut read_only)
                                                         .desired_width(f32::INFINITY)
                                                         .font(egui::TextStyle::Monospace)
                                                         .frame(egui::Frame::NONE) // the Frame above is the box

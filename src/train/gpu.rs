@@ -79,17 +79,53 @@ pub enum PrecisionMode {
 ///
 /// Per `kohya-ss/musubi-tuner`'s Krea 2 docs, `--turbo_dit` cannot be combined
 /// with `--blocks_to_swap` (Turbo swaps base weights in-place). When block swap
-/// is 0 (24 GB+ VRAM) and Turbo weights are installed, previews run on Turbo
-/// (8 steps, CFG 1, mu 1.15) for fast, true-to-inference results; otherwise
-/// previews run cleanly on the RAW DiT with CFG 5.5.
+/// is 0 (24 GB+ VRAM) and the full Turbo weights are installed, previews run
+/// on Turbo itself. Everywhere else they run through the Turbo LoRA
+/// (`--turbo_lora`: the raw→turbo difference applied on top of RAW only while
+/// a preview is drawn), which block swap doesn't mind. Either way a preview is
+/// 8 steps without CFG — what Generate will draw with the finished LoRA.
+/// Without any Turbo file, previews fall back to the RAW model with CFG 5.5:
+/// 24 steps, each one two passes, so about six times the work.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SamplePreviewMode {
     /// `--turbo_dit` + `--turbo_dit_cache` (40 GB+ VRAM, instant Turbo preview).
     TurboCached,
     /// `--turbo_dit` streaming from disk (24–39 GB VRAM, true Turbo preview).
     TurboStreaming,
+    /// `--turbo_lora` on top of RAW (any VRAM, works with `--blocks_to_swap`).
+    TurboLora,
     /// Sample directly on RAW DiT (CFG 5.5, 24 steps) — safe with `--blocks_to_swap`.
     RawCfg,
+}
+
+impl SamplePreviewMode {
+    /// Whether previews are drawn the Turbo way (8 steps, no CFG).
+    pub fn is_turbo(self) -> bool {
+        self != SamplePreviewMode::RawCfg
+    }
+
+    /// What the previews are drawn with, for the tab.
+    pub fn label(self) -> &'static str {
+        match self {
+            SamplePreviewMode::TurboCached | SamplePreviewMode::TurboStreaming => "Turbo previews",
+            SamplePreviewMode::TurboLora => "Turbo previews (LoRA)",
+            SamplePreviewMode::RawCfg => "RAW previews (slow)",
+        }
+    }
+}
+
+/// Which Turbo files are installed, and whether the job wants Turbo previews.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct TurboAssets {
+    /// The full Turbo model (`krea2_turbo_bf16.safetensors`, 26 GB).
+    pub dit: bool,
+    /// The raw→turbo LoRA, in the trainer's own format.
+    pub lora: bool,
+}
+
+impl TurboAssets {
+    /// Neither: previews on the RAW model.
+    pub const NONE: TurboAssets = TurboAssets { dit: false, lora: false };
 }
 
 /// Automatic memory/speed plan derived from the target GPU's VRAM.
@@ -97,6 +133,10 @@ pub enum SamplePreviewMode {
 pub struct VramPlan {
     pub precision: PrecisionMode,
     pub blocks_to_swap: u8,
+    /// Stream the swapped blocks to the card without copying each one back
+    /// (`--block_swap_h2d_only`): they never change while a LoRA is trained.
+    /// The trainer has it for NVIDIA cards only.
+    pub stream_swap: bool,
     pub gradient_checkpointing: bool,
     pub cpu_offload_checkpointing: bool,
     pub preview_mode: SamplePreviewMode,
@@ -104,35 +144,66 @@ pub struct VramPlan {
     pub tier_label: &'static str,
 }
 
+/// A training plan for Z-Image (a 6-billion-parameter model, 12 GB in bf16 —
+/// less than half of Krea 2). Previews run on the base model itself, with CFG.
+///
+/// These tiers follow the trainer's memory notes for Z-Image; unlike the
+/// Krea 2 ones they have not been measured on real cards, so each leans
+/// toward the slower, safer setting.
+pub fn plan_for_zimage_vram(vram_gb: f32) -> VramPlan {
+    let (precision, blocks_to_swap, cpu_offload_checkpointing, te_cache_batch_size, tier_label) = if vram_gb >= 23.0 {
+        (PrecisionMode::Bf16, 0, false, 8, "24 GB class (BF16 · no block swap)")
+    } else if vram_gb >= 15.5 {
+        (PrecisionMode::Fp8Scaled, 0, false, 4, "16 GB class (FP8 scaled · no block swap)")
+    } else {
+        (PrecisionMode::Fp8Scaled, 12, true, 2, "12 GB class (FP8 scaled · 12-block swap)")
+    };
+    VramPlan {
+        precision,
+        blocks_to_swap,
+        // (Not tried with this model on a real card yet.)
+        stream_swap: false,
+        gradient_checkpointing: true,
+        cpu_offload_checkpointing,
+        preview_mode: SamplePreviewMode::RawCfg,
+        te_cache_batch_size,
+        tier_label,
+    }
+}
+
 /// Choose the highest-quality, OOM-safe Krea 2 training plan for `vram_gb`.
-pub fn plan_for_vram(vram_gb: f32, has_turbo_weights: bool) -> VramPlan {
+///
+/// Streamed block swap keeps two buffers on the card for the blocks passing
+/// through, so with it two blocks more are swapped: the same number is on the
+/// card at any moment either way. Measured on a 16 GB RTX 5080 Laptop at 1024
+/// px, rank 32: 11.0 s a step instead of 11.3, the same losses, and the same
+/// memory (14.5 GB training, 15.4 while a 1024 px preview is drawn). Swapping
+/// 24 gave no more room there. The 12 GB plan hasn't been tried with it.
+pub fn plan_for_vram(vram_gb: f32, backend: GpuBackend, turbo: TurboAssets) -> VramPlan {
+    let stream_swap = backend == GpuBackend::Cuda;
+    // With block swap only the LoRA can stand in for Turbo.
+    let swapped_preview = if turbo.lora { SamplePreviewMode::TurboLora } else { SamplePreviewMode::RawCfg };
     if vram_gb >= 40.0 {
         VramPlan {
             precision: PrecisionMode::Bf16,
             blocks_to_swap: 0,
+            stream_swap: false,
             gradient_checkpointing: true,
             cpu_offload_checkpointing: false,
-            preview_mode: if has_turbo_weights {
-                SamplePreviewMode::TurboCached
-            } else {
-                SamplePreviewMode::RawCfg
-            },
+            preview_mode: if turbo.dit { SamplePreviewMode::TurboCached } else { swapped_preview },
             te_cache_batch_size: 4,
-            tier_label: "High VRAM (BF16 · no offload · Turbo previews)",
+            tier_label: "High VRAM (BF16 · no offload)",
         }
     } else if vram_gb >= 23.0 {
         VramPlan {
             precision: PrecisionMode::Fp8Scaled,
             blocks_to_swap: 0,
+            stream_swap: false,
             gradient_checkpointing: true,
             cpu_offload_checkpointing: false,
-            preview_mode: if has_turbo_weights {
-                SamplePreviewMode::TurboStreaming
-            } else {
-                SamplePreviewMode::RawCfg
-            },
+            preview_mode: if turbo.dit { SamplePreviewMode::TurboStreaming } else { swapped_preview },
             te_cache_batch_size: 2,
-            tier_label: "24 GB class (FP8 scaled · no block swap · Turbo previews)",
+            tier_label: "24 GB class (FP8 scaled · no block swap)",
         }
     } else if vram_gb >= 15.5 {
         VramPlan {
@@ -141,20 +212,26 @@ pub fn plan_for_vram(vram_gb: f32, has_turbo_weights: bool) -> VramPlan {
             // live preview took the card to its last megabyte, and the app's
             // own window (drawn by the same GPU) crashed in the graphics
             // driver — taking the training run with it.
-            blocks_to_swap: 18,
+            blocks_to_swap: if stream_swap { 20 } else { 18 },
+            stream_swap,
             gradient_checkpointing: true,
             cpu_offload_checkpointing: false,
-            preview_mode: SamplePreviewMode::RawCfg,
+            preview_mode: swapped_preview,
             te_cache_batch_size: 1,
-            tier_label: "16 GB class (FP8 scaled · 18-block CPU swap)",
+            tier_label: if stream_swap {
+                "16 GB class (FP8 scaled · 20-block CPU swap)"
+            } else {
+                "16 GB class (FP8 scaled · 18-block CPU swap)"
+            },
         }
     } else {
         VramPlan {
             precision: PrecisionMode::Fp8Scaled,
             blocks_to_swap: 22,
+            stream_swap: false,
             gradient_checkpointing: true,
             cpu_offload_checkpointing: true,
-            preview_mode: SamplePreviewMode::RawCfg,
+            preview_mode: swapped_preview,
             te_cache_batch_size: 1,
             tier_label: "12 GB class (FP8 scaled · 22-block CPU swap + CPU grad ckpt)",
         }
@@ -391,7 +468,7 @@ NVIDIA GeForce RTX 5090, 32768, 30720
         assert!(gpu.vram_total_gb < 12.0);
         assert!(gpu.can_train_krea2());
         // The plan for it is the 12 GB one, not a smaller card's.
-        assert_eq!(plan_for_vram(gpu.vram_total_gb, false).blocks_to_swap, 22);
+        assert_eq!(plan_for_vram(gpu.vram_total_gb, GpuBackend::Cuda, TurboAssets::NONE).blocks_to_swap, 22);
         // A 10 GB card still can't.
         let small = parse_nvidia_smi_csv("NVIDIA GeForce RTX 3080, 10240, 9800\n").unwrap();
         assert!(!small.can_train_krea2());
@@ -399,25 +476,62 @@ NVIDIA GeForce RTX 5090, 32768, 30720
 
     #[test]
     fn vram_planner_picks_safe_tiers_and_turbo_only_without_block_swap() {
-        let p48 = plan_for_vram(48.0, true);
+        let dit = TurboAssets { dit: true, lora: false };
+        let p48 = plan_for_vram(48.0, GpuBackend::Cuda, dit);
         assert_eq!(p48.precision, PrecisionMode::Bf16);
         assert_eq!(p48.blocks_to_swap, 0);
         assert_eq!(p48.preview_mode, SamplePreviewMode::TurboCached);
 
-        let p24 = plan_for_vram(24.0, true);
+        let p24 = plan_for_vram(24.0, GpuBackend::Cuda, dit);
         assert_eq!(p24.precision, PrecisionMode::Fp8Scaled);
         assert_eq!(p24.blocks_to_swap, 0);
         assert_eq!(p24.preview_mode, SamplePreviewMode::TurboStreaming);
 
-        let p16 = plan_for_vram(16.0, true);
+        let p16 = plan_for_vram(16.0, GpuBackend::Cuda, dit);
         assert_eq!(p16.precision, PrecisionMode::Fp8Scaled);
-        assert_eq!(p16.blocks_to_swap, 18);
+        assert_eq!(p16.blocks_to_swap, 20);
         // Turbo DiT is incompatible with --blocks_to_swap in musubi-tuner.
         assert_eq!(p16.preview_mode, SamplePreviewMode::RawCfg);
 
-        let p12 = plan_for_vram(12.0, true);
+        let p12 = plan_for_vram(12.0, GpuBackend::Cuda, dit);
         assert_eq!(p12.blocks_to_swap, 22);
         assert!(p12.cpu_offload_checkpointing);
         assert_eq!(p12.preview_mode, SamplePreviewMode::RawCfg);
+    }
+
+    #[test]
+    fn a_16_gb_nvidia_card_streams_its_swapped_blocks() {
+        let plan = |vram, backend| plan_for_vram(vram, backend, TurboAssets::NONE);
+        let (nvidia, amd) = (plan(16.0, GpuBackend::Cuda), plan(16.0, GpuBackend::Rocm));
+        assert_eq!((nvidia.blocks_to_swap, nvidia.stream_swap), (20, true));
+        assert_eq!((amd.blocks_to_swap, amd.stream_swap), (18, false));
+        for p in [nvidia, amd] {
+            assert!(p.tier_label.contains(&format!("{}-block", p.blocks_to_swap)), "{}", p.tier_label);
+        }
+        // The trainer refuses to stream without it.
+        assert!(nvidia.gradient_checkpointing);
+        for vram in [12.0, 24.0, 48.0] {
+            assert!(!plan(vram, GpuBackend::Cuda).stream_swap, "{vram} GB");
+        }
+    }
+
+    #[test]
+    fn the_turbo_lora_gives_every_tier_turbo_previews() {
+        let lora = TurboAssets { dit: false, lora: true };
+        for vram in [12.0, 16.0, 24.0, 48.0] {
+            let plan = plan_for_vram(vram, GpuBackend::Cuda, lora);
+            assert_eq!(plan.preview_mode, SamplePreviewMode::TurboLora, "{vram} GB");
+            assert!(plan.preview_mode.is_turbo());
+        }
+        // The full Turbo model wins where it can be used: without block swap.
+        let both = TurboAssets { dit: true, lora: true };
+        assert_eq!(plan_for_vram(24.0, GpuBackend::Cuda, both).preview_mode, SamplePreviewMode::TurboStreaming);
+        assert_eq!(plan_for_vram(16.0, GpuBackend::Cuda, both).preview_mode, SamplePreviewMode::TurboLora);
+        // And with neither file, no tier claims Turbo previews.
+        for vram in [12.0, 16.0, 24.0, 48.0] {
+            let plan = plan_for_vram(vram, GpuBackend::Cuda, TurboAssets::NONE);
+            assert_eq!(plan.preview_mode, SamplePreviewMode::RawCfg, "{vram} GB");
+            assert!(!plan.tier_label.contains("Turbo"), "{}", plan.tier_label);
+        }
     }
 }

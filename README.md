@@ -29,6 +29,14 @@ Browse and tag thousands of images, auto-tag them with built-in AI models, read 
 
 ### 🤖 AI tools
 - **Image generation** — Flux (schnell/dev) and **Z-Image Turbo** with LoRA support, driven by a self-installing ComfyUI backend. Click *Setup Requirements* and it downloads everything.
+- **LoRA training** — train your own **Krea 2** LoRAs (and, experimentally, Z-Image) in *Settings → AI Training*:
+  - one-click trainer setup, with a free-space check before the big downloads;
+  - live previews beside Step 0 and a plain-words health verdict while it trains;
+  - every checkpoint kept — save an earlier one as its own LoRA, continue a stopped run, or train a finished one further;
+  - past runs listed after a restart, with their previews and loss curve;
+  - captions written for you by the built-in chat model (saved as `.caption` files; your `.txt` tags are never touched);
+  - AVIF / HEIC / RAW images and subfolders accepted, with warnings about tiny, unreadable or duplicate images;
+  - a PC without enough VRAM hands the run to a paired **Link** PC, which streams previews and checkpoints back.
 - **Background removal** — one-click subject cutouts (BiRefNet).
 - **Pixal3D** — turn a single image into a textured **3D model** (GLB), with an interactive orbit/zoom viewer and Apple-style spatial depth parallax.
 - **Prompt spell-check** — squiggles and right-click suggestions in the prompt boxes.
@@ -54,6 +62,7 @@ Grab the latest version from the **[Releases page](https://github.com/nova67234/
 ### Requirements
 - **Just run it** — no Java, no Python, no runtimes to install.
 - 🎬 **Video playback** (Windows): uses your installed [VLC](https://www.videolan.org/); the app offers an install link if it's missing.
+- 🏋️ **LoRA training**: a graphics card with **12 GB of VRAM or more** (or a paired Link PC that has one) and roughly **40 GB of free disk** for the trainer and the Krea 2 models, which *Set up* downloads for you.
 - 🤖 **Image generation & Pixal3D**: need an **NVIDIA GPU**. The built-in *Setup Requirements* button downloads everything else automatically (Pixal3D additionally needs the CUDA Toolkit + MSVC Build Tools to compile its GPU plugin once).
 
 ---

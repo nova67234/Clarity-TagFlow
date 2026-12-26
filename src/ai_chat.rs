@@ -651,7 +651,7 @@ fn conversation(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut crate::set
                             .auto_shrink([false, true])
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
-                                let out = egui::TextEdit::multiline(&mut llm.draft)
+                                let out = crate::emoji::TextEdit::multiline(&mut llm.draft)
                                     .desired_rows(1)
                                     .frame(egui::Frame::NONE)
                                     .font(egui::FontId::proportional(15.0))
@@ -975,7 +975,7 @@ fn message(ui: &mut egui::Ui, llm: &mut LlmState, index: usize, streaming: bool)
                     .show(ui, |ui| {
                         ui.set_width(max_w);
                         let resp = ui.add(
-                            egui::TextEdit::multiline(&mut llm.edit_draft)
+                            crate::emoji::TextEdit::multiline(&mut llm.edit_draft)
                                 .desired_rows(2)
                                 .frame(egui::Frame::NONE)
                                 .font(egui::FontId::proportional(14.0))

@@ -36,6 +36,7 @@
 | 🎨 Themes (Dark · Light · Glass · Space · Aurora) | — | ✅ |
 | 🤖 **LLM captioning** | ✅ | 🚧 *Coming soon* |
 | 🪄 **Image generation** (Flux · Z-Image Turbo + LoRA) | ✅ | ✅ *(self-installing ComfyUI backend)* |
+| 🏋️ **LoRA training** (Krea 2 · Z-Image experimental) — live previews, checkpoints, continue a run, Link hand-off | — | ✅ *(Settings → AI Training)* |
 
 > ✅ available · 🚧 planned · ❌ not present · — not applicable / N-A
 

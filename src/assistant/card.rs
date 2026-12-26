@@ -689,7 +689,7 @@ fn composer(
         let field = row
             .with_layout(Layout::left_to_right(Align::Center), |row| {
                 row.add(
-                    egui::TextEdit::singleline(&mut state.draft)
+                    crate::emoji::TextEdit::singleline(&mut state.draft)
                         .hint_text(hint)
                         .frame(egui::Frame::NONE)
                         .margin(egui::Margin::ZERO)

@@ -1,10 +1,11 @@
-//! Krea 2's half of the text box's pill, where the other families have
-//! Embeddings: Enhance. Krea 2 reads its prompt with a language model
-//! (Qwen3-VL), so there are no textual-inversion embeddings for it — what it
-//! wants instead is a long, concrete prompt. A click has the chat model
-//! (Settings → AI Model) rewrite what's in the text box as one, with the
-//! brief the AI Chat's Krea 2 prompt writer uses (src/krea_prompt.rs); the
-//! words arrive in the box as they're written. A click while it writes
+//! Krea 2's half of the text box's pill, and the video models', where the
+//! other families have Embeddings: Enhance. Krea 2 reads its prompt with a
+//! language model (Qwen3-VL), and so do the video models, so there are no
+//! textual-inversion embeddings for them — what they want instead is a long,
+//! concrete prompt. A click has the chat model (Settings → AI Model) rewrite
+//! what's in the text box as one: for Krea 2 with the brief the AI Chat's
+//! Krea 2 prompt writer uses (src/krea_prompt.rs), for a video with
+//! [`super::video::brief`]; the words arrive in the box as they're written. A click while it writes
 //! stops it and puts the old words back; once it's done, a click undoes it
 //! (until the prompt is edited).
 
@@ -14,6 +15,8 @@ use super::*;
 pub(super) fn half(ui: &mut egui::Ui, rect: egui::Rect, state: &mut GenerateState) {
     take_in(state);
 
+    let video = state.family.is_video();
+    let kind = if video { "video" } else { "Krea 2" };
     let idea = state.prompt.trim().to_string();
     let writing = state.enhance.is_some();
     let undo = !writing && state.enhance_undo.is_some();
@@ -25,7 +28,14 @@ pub(super) fn half(ui: &mut egui::Ui, rect: egui::Rect, state: &mut GenerateStat
     } else if let Some(why) = &state.enhance_err {
         ("Try again".to_string(), why.clone())
     } else if idea.is_empty() {
-        ("Expand prompt".to_string(), "Type an idea first: the chat model writes it out as a full Krea 2 prompt".to_string())
+        ("Expand prompt".to_string(), format!("Type an idea first: the chat model writes it out as a full {kind} prompt"))
+    } else if video {
+        (
+            "Expand prompt".to_string(),
+            "The chat model (Settings → AI Model) rewrites your words as a full video prompt: the scene, how it \
+             moves and what the camera does"
+                .to_string(),
+        )
     } else {
         (
             "Expand prompt".to_string(),
@@ -119,17 +129,24 @@ fn start(state: &mut GenerateState, ctx: &egui::Context, idea: String) {
         thinking: crate::llm::ThinkLevel::Off,
         ..Default::default()
     };
+    let video = state.family.is_video();
+    let kind = if video { "video" } else { "Krea 2" };
     let ask = format!(
-        "Write this out as a Krea 2 prompt. Keep everything it asks for, and add the concrete detail it leaves \
+        "Write this out as a {kind} prompt. Keep everything it asks for, and add the concrete detail it leaves \
          out:\n\n{idea}"
     );
+    let (brief, ack) = if video {
+        (super::video::brief(state), super::video::ACK)
+    } else {
+        (crate::krea_prompt::brief(false, false), crate::krea_prompt::ACK)
+    };
     // The chat model is about to load, and on a graphics card the two share
     // an idle image model has it: that steps aside first.
     #[cfg(not(target_os = "macos"))]
     crate::llm::image_model_steps_aside(
         crate::generate::amd_takes_turns() && !crate::llm::worker_loaded() && !state.running,
     );
-    match crate::llm::ask_once(ctx, crate::krea_prompt::brief(false, false), crate::krea_prompt::ACK, ask, params) {
+    match crate::llm::ask_once(ctx, brief, ack, ask, params) {
         Ok(job) => {
             state.enhance_undo = Some((state.prompt.clone(), String::new()));
             state.enhance = Some(job);
