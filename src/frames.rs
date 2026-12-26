@@ -475,12 +475,10 @@ fn command(tool: &Path) -> Command {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
         cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
         crate::pixal3d::ensure_kill_on_exit_job();
-        crate::pixal3d::kill_on_parent_exit(&mut cmd);
     }
+    #[cfg(target_os = "linux")]
+    crate::pixal3d::kill_on_parent_exit(&mut cmd);
     cmd
 }
 
