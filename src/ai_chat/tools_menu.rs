@@ -10,6 +10,7 @@ use eframe::egui;
 
 use super::{ChatMode, icon_button, mode_on, set_mode};
 use crate::llm::LlmState;
+use crate::roleplay::advanced::has_the_krea_switch;
 use crate::settings::Settings;
 use crate::theme::*;
 
@@ -160,6 +161,7 @@ fn shown(menu: Menu, tool: Tool, llm: &LlmState, settings: &Settings) -> Shown {
             "Read replies aloud",
             "Read every reply aloud the moment it finishes — click any reply's listen icon to stop.",
         ),
+        Tool::Krea if has_the_krea_switch(llm) => for_the_character(llm, settings),
         Tool::Krea => Shown::plain(
             mode_on(llm, settings, ChatMode::Krea),
             "Prompt generator",
@@ -181,7 +183,7 @@ fn shown(menu: Menu, tool: Tool, llm: &LlmState, settings: &Settings) -> Shown {
                  text, jewelry) aren't missed. It takes several times longer to read one."
             } else {
                 "Show the AI the newest picture whole plus a few close-up sections, so small details (eyes, \
-                 hands, text, jewelry) aren't missed. Replies start slower. Always on with Krea 2 prompts."
+                 hands, text, jewelry) aren't missed. Replies start slower. Always on for the Krea 2 prompt generator."
             };
             let mut s = Shown::plain(settings.ai_detailed_vision || held, "Close-up crop analysis", about);
             if held {
@@ -194,6 +196,47 @@ fn shown(menu: Menu, tool: Tool, llm: &LlmState, settings: &Settings) -> Shown {
         }
         Tool::WebResearch => super::web_research::tool_card(llm, settings),
     }
+}
+
+/// The Krea 2 card with role play's Advanced mode on: the switch gives Krea 2
+/// to the character (src/roleplay/advanced.rs), which makes pictures with it
+/// when asked. Off until the user flips it.
+fn for_the_character(llm: &LlmState, settings: &Settings) -> Shown {
+    let on = mode_on(llm, settings, ChatMode::Krea);
+    let mut s = if on {
+        Shown::plain(
+            true,
+            "Your character uses it",
+            "Your character writes the prompts and makes the pictures itself, right in the chat: just ask for one. \
+             Switch it off and it only talks.",
+        )
+    } else {
+        Shown::plain(
+            false,
+            "Pictures by your character",
+            "Switch this on to let your character make pictures: ask for one in the chat, and it writes the prompt \
+             and Krea 2 makes it. To write prompts without a character, turn Role playing off.",
+        )
+    };
+    // What Advanced mode rests for (`begin_generation`, src/llm.rs).
+    let rests = if super::web_research::active(settings) {
+        Some(("Paused by Web research", "while Web research is on. Turn that off"))
+    } else if !llm.chats[llm.active_chat].docs().is_empty() {
+        Some(("Paused by this chat's PDF", "in a chat with a PDF. Start a new chat"))
+    } else {
+        None
+    };
+    if let Some((line, when)) = rests.filter(|_| on) {
+        s.line = line.to_string();
+        s.about = format!("Your character makes pictures itself, but not {when} to ask for one.");
+    } else if let Some(why) = &llm.advanced.no_pictures {
+        s.problem = Some(why.clone());
+        if on {
+            s.ink = Ink::Warn;
+            s.line = "Can't make pictures yet".to_string();
+        }
+    }
+    s
 }
 
 /// Flip `tool`'s switch.
@@ -506,4 +549,143 @@ fn badge(ui: &mut egui::Ui, b: Badge) {
     p.rect_filled(rect, egui::CornerRadius::same(9), fill);
     p.rect_stroke(rect, egui::CornerRadius::same(9), egui::Stroke::new(1.0_f32, rim), egui::StrokeKind::Inside);
     p.galley(rect.center() - galley.size() / 2.0, galley, ink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::roleplay::app_settings::PictureSettings;
+    use crate::slider::rig::Rig;
+
+    struct Scene {
+        llm: LlmState,
+        settings: Settings,
+        fonts: bool,
+    }
+
+    fn scene(ui: &mut egui::Ui, s: &mut Scene) {
+        if !s.fonts {
+            // The app's bold face (main.rs loads it), here a stand-in; the
+            // new fonts are there from the next frame.
+            let mut fonts = egui::FontDefinitions::default();
+            let plain = fonts.families[&egui::FontFamily::Proportional].clone();
+            fonts.families.insert(crate::settings::bold(12.0).family, plain);
+            ui.ctx().set_fonts(fonts);
+            s.fonts = true;
+            return;
+        }
+        contents(ui, Menu::Chat, &mut s.llm, &mut s.settings);
+    }
+
+    /// The menu with role play on, and its Advanced mode as given.
+    fn menu(advanced: bool) -> Rig<Scene> {
+        let mut llm = LlmState::default();
+        llm.roleplay = crate::roleplay::RoleplayState { enabled: true, advanced, ..Default::default() };
+        llm.advanced.picture_settings = Some(PictureSettings { size: 1024, steps: 8 });
+        let mut rig = Rig::new(Scene { llm, settings: Settings::default(), fonts: false }, scene);
+        rig.screen = egui::vec2(800.0, 800.0);
+        rig.idle();
+        rig
+    }
+
+    fn krea(rig: &Rig<Scene>) -> Shown {
+        shown(Menu::Chat, Tool::Krea, &rig.state.llm, &rig.state.settings)
+    }
+
+    /// A click on the Krea 2 card's switch.
+    fn flip_krea(rig: &mut Rig<Scene>) {
+        let name = rig.texts("Krea 2 prompts").into_iter().min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+        rig.click(egui::pos2(name.left() + 142.0, name.center().y));
+        rig.idle();
+    }
+
+    /// The Role playing card's switch.
+    fn flip_role_play(rig: &mut Rig<Scene>) {
+        let name = rig.texts("Role playing").into_iter().min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+        rig.click(egui::pos2(name.left() + 142.0, name.center().y));
+        rig.idle();
+    }
+
+    /// Whether each is on: role play, and Krea 2 as the menu shows it.
+    fn both(rig: &Rig<Scene>) -> (bool, bool) {
+        (rig.state.llm.roleplay.enabled, krea(rig).on)
+    }
+
+    /// Advanced mode: the two go together, and only the user turns Krea 2
+    /// on — flipping Role playing leaves it the way it was.
+    #[test]
+    fn krea_2_is_its_own_switch_in_advanced_mode() {
+        let mut rig = menu(true);
+        rig.state.llm.roleplay.enabled = false;
+        rig.idle();
+        assert_eq!(both(&rig), (false, false));
+        flip_role_play(&mut rig);
+        assert_eq!(both(&rig), (true, false), "not with role play");
+        assert!(krea(&rig).usable && !rig.state.llm.roleplay.pictures);
+
+        // On, in the same chat, and still role play.
+        let chat = rig.state.llm.chats[rig.state.llm.active_chat].id;
+        flip_krea(&mut rig);
+        assert_eq!(both(&rig), (true, true));
+        assert!(rig.state.llm.roleplay.pictures && !rig.state.settings.ai_krea_prompts, "the character's, not the prompt writer's");
+        assert_eq!(rig.state.llm.chats[rig.state.llm.active_chat].id, chat);
+        assert!(crate::roleplay::RoleplayState::load().pictures, "kept for the next start");
+        flip_krea(&mut rig);
+        assert_eq!(both(&rig), (true, false));
+
+        // Left on, it's on with role play off (the prompt writer) and on.
+        flip_krea(&mut rig);
+        flip_role_play(&mut rig);
+        assert_eq!(both(&rig), (false, true));
+        assert!(rig.state.settings.ai_krea_prompts && !rig.state.llm.roleplay.pictures);
+        flip_role_play(&mut rig);
+        assert_eq!(both(&rig), (true, true));
+        assert!(!rig.state.settings.ai_krea_prompts && rig.state.llm.roleplay.pictures);
+
+        // Tag images takes the place of both.
+        set(Tool::TagImages, &mut rig.state.llm, &mut rig.state.settings, true);
+        assert_eq!(both(&rig), (false, false));
+        flip_role_play(&mut rig);
+        assert_eq!(both(&rig), (true, false));
+        let _ = std::fs::remove_file(crate::roleplay::test_store_path());
+    }
+
+    /// The card says why there are no pictures, and keeps its switch.
+    #[test]
+    fn krea_2_says_why_the_character_cant() {
+        let mut rig = menu(true);
+        // Not set up yet: said before it's switched on, too.
+        rig.state.llm.advanced.no_pictures = Some("Krea 2 isn't downloaded yet.".into());
+        let s = krea(&rig);
+        assert!(!s.on && s.usable && s.ink == Ink::Muted);
+        assert_eq!(s.problem.as_deref(), Some("Krea 2 isn't downloaded yet."));
+        rig.state.llm.roleplay.pictures = true;
+        let s = krea(&rig);
+        assert!(s.on && s.usable && s.ink == Ink::Warn && s.problem.is_some());
+        // Web research: Advanced mode rests.
+        rig.state.settings.ai_web_research = true;
+        let s = krea(&rig);
+        assert!(s.on && s.usable && s.line == "Paused by Web research");
+        rig.state.settings.ai_web_research = false;
+
+        // A build that makes no pictures, and role play off: the prompt
+        // writer's own card.
+        let had = rig.state.llm.advanced.picture_settings.take();
+        assert!(!krea(&rig).on && krea(&rig).line == "Prompt generator");
+        rig.state.llm.advanced.picture_settings = had;
+        rig.state.llm.roleplay.enabled = false;
+        assert!(!krea(&rig).on && krea(&rig).line == "Prompt generator");
+    }
+
+    /// Without it, the two are still one at a time.
+    #[test]
+    fn krea_2_takes_plain_role_plays_place() {
+        let mut rig = menu(false);
+        assert!(krea(&rig).usable && !krea(&rig).on);
+        flip_krea(&mut rig);
+        assert_eq!(both(&rig), (false, true));
+        flip_role_play(&mut rig);
+        assert_eq!(both(&rig), (true, false));
+        let _ = std::fs::remove_file(crate::roleplay::test_store_path());
+    }
 }

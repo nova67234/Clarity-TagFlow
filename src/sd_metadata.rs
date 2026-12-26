@@ -817,6 +817,8 @@ pub struct DroppedMeta {
     /// Civitai resources the image was generated with (checkpoint + LoRAs, by
     /// version id) — used to auto-download the missing model files.
     pub civitai: Vec<CivitaiRef>,
+    /// The fields of the `Steps: …` line, in its order (`Sampler`, `Model`…).
+    pub settings: Vec<(String, String)>,
 }
 
 impl DroppedMeta {
@@ -882,6 +884,10 @@ pub fn read_generation(path: &Path) -> Option<DroppedMeta> {
     // Image-Saver node into the `parameters` block; independent of prompt-fill.
     if let Some(p) = map.get("parameters") {
         out.civitai = parse_civitai_resources(p);
+        // (The last such line: a prompt may have one of its own.)
+        if let Some(i) = p.rfind("\nSteps: ") {
+            out.settings = parse_params(&p[i + 1..]);
+        }
     }
 
     if out.is_empty() {

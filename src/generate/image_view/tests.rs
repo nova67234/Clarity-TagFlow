@@ -1810,6 +1810,69 @@ fn the_assistant_generates_only_when_the_view_could() {
     DOWNLOADED_FOR_TEST.set(None);
 }
 
+/// The character's picture (role play's Advanced mode) is refused as the
+/// assistant's is, and leaves the view as the user has it. The size it may
+/// set is the view's own, in the shape the view has.
+#[test]
+fn a_characters_picture_leaves_the_view_alone() {
+    use crate::roleplay::advanced::Shape;
+    use crate::roleplay::app_settings::PictureSettings;
+    let ctx = egui::Context::default();
+    let mut state = GenerateState::new(GenFamily::Krea2);
+    state.set_prompt("what the user typed".into());
+    state.imported_workflow = Some("{}".into());
+    let view = |s: &GenerateState| (s.prompt.clone(), s.width, s.height, s.imported_workflow.clone(), s.running);
+    let before = view(&state);
+    INSTALLED_FOR_TEST.set(Some(true));
+    DOWNLOADED_FOR_TEST.set(Some(false));
+    assert!(state.character_picture("a fox", Shape::Portrait, &ctx).unwrap_err().contains("isn't downloaded yet"));
+    assert_eq!(view(&state), before);
+    INSTALLED_FOR_TEST.set(None);
+    DOWNLOADED_FOR_TEST.set(None);
+
+    (state.width, state.height) = aspect_dims(GenFamily::Krea2, 2, 1024);
+    state.set_picture_settings(PictureSettings { size: 1536, steps: 12 });
+    assert_eq!((state.width, state.height), aspect_dims(GenFamily::Krea2, 2, 1536));
+    assert_eq!(state.picture_settings(), PictureSettings { size: 1536, steps: 12 });
+}
+
+/// One real picture, the way role play's Advanced mode makes them: on this
+/// PC's ComfyUI, in the shape asked for, with the view left alone. (Needs
+/// Krea 2 set up; the picture is moved to the temp folder.)
+#[test]
+#[ignore]
+fn a_characters_picture_is_really_made() {
+    use crate::roleplay::advanced::Shape;
+    let ctx = egui::Context::default();
+    let mut state = GenerateState::new(GenFamily::Krea2);
+    state.set_prompt("what the user typed".into());
+    assert_eq!(state.no_pictures(&ctx), None);
+    let prompt = "A young woman with short auburn hair and bright green eyes stands at the edge of a calm lake at \
+                  sunrise. She wears a paint-stained denim jacket and holds a small brush, one hand resting on a wooden \
+                  easel. Soft golden light falls through the pine trees behind her, and mist drifts over the water. \
+                  The picture is a richly coloured oil painting.";
+    state.character_picture(prompt, Shape::Portrait, &ctx).unwrap();
+    assert_eq!(state.current_prompt(), "what the user typed");
+    let started = std::time::Instant::now();
+    let mut said = String::new();
+    while state.busy() {
+        assert!(started.elapsed().as_secs() < 300, "still {}", state.status());
+        state.take_in(&ctx);
+        if state.status() != said {
+            said = state.status().to_string();
+            println!("{:>4} s  {said}", started.elapsed().as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let made = state.run_output().unwrap_or_else(|| panic!("no picture: {}\n{}", state.status(), state.log.join("\n")));
+    let (w, h) = image::image_dimensions(made).unwrap();
+    assert_eq!((w as i32, h as i32), aspect_dims(GenFamily::Krea2, 2, state.size));
+    let kept = std::env::temp_dir().join("ctf_character_picture.png");
+    std::fs::copy(made, &kept).unwrap();
+    std::fs::remove_file(made).unwrap();
+    println!("{} ({w} x {h})", kept.display());
+}
+
 /// A model as the work assistant chooses among them: ready once Text to
 /// Image is set up and the model downloaded; SDXL and Anima take tags. The
 /// runs started with it are counted, and handed over once.

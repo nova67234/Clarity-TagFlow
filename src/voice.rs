@@ -1232,9 +1232,7 @@ fn is_cjk(c: char) -> bool {
 
 /// Join two runs of text with a space, unless both sides are CJK.
 fn join(cur: &mut String, part: &str) {
-    if !cur.is_empty()
-        && !(cur.ends_with(is_cjk) && part.starts_with(is_cjk))
-    {
+    if !cur.is_empty() && (!cur.ends_with(is_cjk) || !part.starts_with(is_cjk)) {
         cur.push(' ');
     }
     cur.push_str(part);

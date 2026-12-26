@@ -1043,6 +1043,8 @@ fn console(ui: &mut egui::Ui, state: &GenerateState) {
 }
 
 mod enhance;
+/// How a picture was made, over the picture itself.
+pub(super) mod made;
 pub(super) mod extras;
 pub(super) mod models;
 mod video;

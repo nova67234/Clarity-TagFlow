@@ -1268,6 +1268,9 @@ pub struct ChatMsg {
     /// A reply that is a Krea 2 prompt (src/krea_prompt.rs): the chat offers
     /// to take it to Text to Image.
     pub krea_prompt: bool,
+    /// Role play in Advanced mode: the picture this reply asked for and the
+    /// settings it changed (its notes; src/roleplay/advanced.rs).
+    pub advanced: crate::roleplay::advanced::Did,
 }
 
 /// One conversation in the AI Chat view (the left strip switches between them).
@@ -1424,6 +1427,8 @@ pub struct LlmState {
     /// Role playing: the character's names and persona (src/roleplay.rs;
     /// toggled from the input card's Tools menu, set up in AI Settings).
     pub roleplay: crate::roleplay::RoleplayState,
+    /// The character's run of the app, in Advanced mode.
+    pub advanced: crate::roleplay::advanced::Advanced,
     /// Role play's own memories: the same kind of store as `memory`, kept
     /// apart from it (src/memory.rs, `MemoryKind::Roleplay`).
     pub rp_memory: crate::memory::MemoryStore,
@@ -1668,6 +1673,7 @@ impl Default for LlmState {
             voice: crate::voice::VoiceState::default(),
             dictate: Default::default(),
             roleplay,
+            advanced: Default::default(),
             rp_memory,
             tag_images: false,
             tag_target: None,
@@ -2062,6 +2068,31 @@ impl LlmState {
                                     directives = Some(crate::roleplay::extract_directives(&mut m.text));
                                 }
                             }
+                            // Advanced mode: a picture to make, settings
+                            // to change — noted under the reply, and left
+                            // for main.rs to carry out.
+                            if let Some(d) = &mut directives
+                                && let Some(chat) =
+                                    self.gen_chat.and_then(|id| self.chats.iter_mut().find(|c| c.id == id))
+                            {
+                                let (chat_id, index) = (chat.id, chat.msgs.len().saturating_sub(1));
+                                let lines = std::mem::take(&mut d.advanced);
+                                // (Switched off while it was written: it
+                                // may not any more.)
+                                self.advanced.turn &= self.roleplay.advanced;
+                                let did = crate::roleplay::advanced::asked(
+                                    &mut self.advanced,
+                                    chat_id,
+                                    index,
+                                    lines,
+                                    complete,
+                                    self.gen_assistant,
+                                    self.roleplay.pictures,
+                                );
+                                if let Some(m) = chat.msgs.last_mut() {
+                                    m.advanced = did;
+                                }
+                            }
                             if let Some(d) = directives.filter(|_| complete) {
                                 // Into role play's own memory store, filed
                                 // under the category the line names.
@@ -2372,6 +2403,7 @@ impl LlmState {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         });
         self.begin_generation(ctx);
     }
@@ -2701,6 +2733,7 @@ impl LlmState {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         });
         self.assistant.scene = scene;
         self.assistant.looking = image.is_some();
@@ -2725,11 +2758,14 @@ impl LlmState {
         // reply (and the thought) has its room, as the worker reckons it.
         // A diary too long for it brings what binds the character, what
         // matters for what's being said, and the newest (roleplay::diary).
-        let reserve =
-            self.params.max_tokens + if thinks && thinking != ThinkLevel::Off { thinking.budget() + 192 } else { 0 };
+        // (Advanced mode's block, with the app's settings, has its own.)
+        let app = self.roleplay.advanced_prompt(&self.advanced, self.gen_assistant);
+        let reserve = self.params.max_tokens
+            + if thinks && thinking != ThinkLevel::Off { thinking.budget() + 192 } else { 0 }
+            + crate::pdf::tokens(&app);
         let room = crate::roleplay::diary_room(CONTEXT_TOKENS.saturating_sub(reserve));
         let said = memory_pass::said_now(&self.chats[self.active_chat]);
-        let primer = self.roleplay.preamble_with(&self.rp_memory, deep, &said, room);
+        let primer = self.roleplay.preamble_with(&self.rp_memory, deep, &said, room) + &app;
         [CmdMsg { user: true, text: primer, image: None }, CmdMsg { user: false, text: self.roleplay.ack(), image: None }]
     }
 
@@ -2932,6 +2968,15 @@ impl LlmState {
         // brief and none of the chat's modes.
         let assistant = std::mem::take(&mut self.assistant.turn);
         self.gen_assistant = assistant;
+        // (The assistant plays the character too, with Role playing on: it
+        // has the Tools switch in its own card. Krea 2 prompts and Tag
+        // images are the chat's alone.)
+        self.gen_roleplay = if assistant { self.roleplay.enabled } else { !self.krea_prompts && self.roleplay.enabled };
+        // Advanced mode: the character may act on the app with this reply —
+        // not one that acts on nothing (`inert`, when it ends).
+        let advanced = self.gen_roleplay && self.roleplay.advanced && !self.roleplay.load_failed;
+        let inert = !assistant && (self.wants_research() || !self.chats[self.active_chat].docs().is_empty());
+        self.advanced.turn = advanced && !inert;
         let chat = &mut self.chats[self.active_chat];
 
         // Snapshot the history for the worker, capped to the most recent
@@ -2945,7 +2990,7 @@ impl LlmState {
         let kept: Vec<&ChatMsg> = chat
             .msgs
             .iter()
-            .filter(|m| m.role == ChatRole::User || !m.text.trim().is_empty())
+            .filter(|m| m.role == ChatRole::User || !m.text.trim().is_empty() || (advanced && !m.advanced.is_empty()))
             .collect();
         let window: Vec<&ChatMsg> = kept[kept.len().saturating_sub(HISTORY_MSGS)..]
             .iter()
@@ -2969,6 +3014,18 @@ impl LlmState {
                 // summary (the PDF itself goes pinned ahead; see pin_docs).
                 if user && text.trim().is_empty() && m.doc.is_some() && m.image.is_none() {
                     text = PDF_ALONE.to_string();
+                }
+                // Advanced mode: a reply goes with the lines it really had,
+                // and the message after it with what became of them.
+                if advanced {
+                    use crate::roleplay::advanced::{history_lines, outcome};
+                    if !user {
+                        text.push_str(&history_lines(&m.advanced));
+                    } else if let Some(note) =
+                        i.checked_sub(1).and_then(|before| outcome(&window[before].advanced))
+                    {
+                        text = format!("{note}\n\n{text}");
+                    }
                 }
                 // Only the user's images go through the vision encoder —
                 // album pictures the AI showed back are display-only.
@@ -3008,10 +3065,6 @@ impl LlmState {
         // history — it never slides out of the window, so the character (and
         // everything in the diary) survives arbitrarily long sessions.
         let mut pinned = 0;
-        // (The assistant plays the character too, with Role playing on: it
-        // has the Tools switch in its own card. Krea 2 prompts and Tag
-        // images are the chat's alone.)
-        self.gen_roleplay = if assistant { self.roleplay.enabled } else { !self.krea_prompts && self.roleplay.enabled };
         self.gen_krea = !assistant && self.krea_prompts;
         if assistant {
             let character = self.gen_roleplay.then(|| (self.roleplay.ai_display(), self.roleplay.user_display()));
@@ -3188,6 +3241,7 @@ impl LlmState {
                         shared_with: Vec::new(),
                         research: None,
                         krea_prompt: false,
+                        advanced: Default::default(),
                     });
                 self.running = true;
                 self.gen_started = Some(std::time::Instant::now());
@@ -3242,7 +3296,7 @@ impl LlmState {
     /// — a story set in another time or world. (`gen_roleplay` is settled
     /// for the reply by then.)
     fn wants_clock(&self) -> bool {
-        !self.krea_prompts && !self.tag_images && !(self.gen_roleplay && !self.roleplay.real_time)
+        !self.krea_prompts && !self.tag_images && (!self.gen_roleplay || self.roleplay.real_time)
     }
 
     /// True while either voice backend is playing (or OmniVoice is still
@@ -5375,6 +5429,7 @@ mod roleplay_goal_tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         }
     }
 
@@ -5632,6 +5687,7 @@ mod web_research_tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         }
     }
 
@@ -5881,6 +5937,9 @@ mod split_channel_tests {
 
 /// The work assistant's chat (src/assistant.rs), with the test playing the
 /// model: what it's asked, and what its replies set off.
+#[cfg(test)]
+mod advanced_tests;
+
 #[cfg(test)]
 mod assistant_tests {
     use super::*;
@@ -6430,6 +6489,7 @@ mod reply_end_tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         }
     }
 
@@ -8136,6 +8196,7 @@ mod pdf_tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         }
     }
 

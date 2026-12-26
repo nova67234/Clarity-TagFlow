@@ -112,6 +112,19 @@ impl RightPanelState {
         })
     }
 
+    /// The Text to Image view that's showing, if one is.
+    #[cfg(not(target_os = "macos"))]
+    pub fn text_to_image(&mut self) -> Option<&mut crate::generate::GenerateState> {
+        Some(match self.view {
+            RightView::Sdxl => &mut self.sdxl,
+            RightView::Anima => &mut self.anima,
+            RightView::Krea2 => &mut self.krea2,
+            RightView::Generate => &mut self.generate,
+            RightView::ZImage => &mut self.zimage,
+            _ => return None,
+        })
+    }
+
     /// A generation is running in any of the views.
     #[cfg(not(target_os = "macos"))]
     pub fn generating(&self) -> bool {

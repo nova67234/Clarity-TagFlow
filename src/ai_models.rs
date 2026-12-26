@@ -381,6 +381,41 @@ const CATALOG: &[ModelInfo] = &[
         ],
     },
     ModelInfo {
+        name: "CLIP ViT-B/32 (similar images)",
+        group: Group::Tools,
+        caption: "352 MB · finds similar images",
+        folder: crate::similar::Model::Clip.folder(),
+        desc: "Tells how alike two images are. Powers the button on an \
+               image that finds similar ones (Settings → General → Advanced \
+               settings). Runs on the processor. Not a tagger.",
+        note: "Downloads model.onnx (~352 MB). Also fetched automatically the \
+               first time you look for similar images.",
+        repo: "https://huggingface.co/Qdrant/clip-ViT-B-32-vision",
+        kind: None,
+        files: &[(
+            crate::similar::MODEL_FILE,
+            "https://huggingface.co/Qdrant/clip-ViT-B-32-vision/resolve/main/model.onnx",
+        )],
+    },
+    ModelInfo {
+        name: "DINOv2 Base (similar images)",
+        group: Group::Tools,
+        caption: "347 MB · finds similar images",
+        folder: crate::similar::Model::DinoV2.folder(),
+        desc: "Meta's DINOv2: the other model for finding similar images. \
+               It goes by how a picture looks, where CLIP goes by what's in \
+               it. Picked in Settings → General → Advanced settings. Runs on \
+               the processor. Not a tagger.",
+        note: "Downloads model.onnx (~347 MB).",
+        repo: "https://huggingface.co/facebook/dinov2-base",
+        kind: None,
+        // An ONNX copy of it (the original has none), at a fixed revision.
+        files: &[(
+            crate::similar::MODEL_FILE,
+            "https://huggingface.co/Xenova/dinov2-base/resolve/d623d125a29e343851bcedff293fdc8b6bda292b/onnx/model.onnx",
+        )],
+    },
+    ModelInfo {
         name: "Whisper Base (Speech to Text)",
         group: Group::Tools,
         caption: "148 MB · speech to text for the chat",
@@ -793,6 +828,16 @@ impl DownloadHandle {
     pub fn error(&self) -> Option<String> {
         self.progress.err.lock().unwrap().clone()
     }
+
+    /// One `pct` percent there, or failed with `error`.
+    #[cfg(test)]
+    pub fn stand_in(pct: u32, error: Option<&str>) -> Self {
+        let progress = Progress::default();
+        progress.pct.store(pct, Relaxed);
+        progress.done.store(error.is_some(), Relaxed);
+        *progress.err.lock().unwrap() = error.map(str::to_string);
+        DownloadHandle { progress: Arc::new(progress) }
+    }
 }
 
 /// Start downloading the catalog model in `folder` on a background thread
@@ -801,6 +846,11 @@ impl DownloadHandle {
 pub fn start_model_download(folder: &str) -> Option<DownloadHandle> {
     let info = CATALOG.iter().find(|m| m.folder == folder)?;
     Some(DownloadHandle { progress: spawn_download(info) })
+}
+
+/// The download of the model in `folder`, if one is running.
+pub fn download_running(folder: &str) -> Option<DownloadHandle> {
+    in_flight().into_iter().find(|(f, _)| *f == folder).map(|(_, progress)| DownloadHandle { progress })
 }
 
 /// Fetch every file for a model into `tools/<folder>/` through the shared
@@ -990,7 +1040,7 @@ mod tests {
                 ],
             ),
             ("LOCAL AI", &["Gemma 4 E4B", "Gemma 3 27B", "Gemma 4 31B", "Qwen3-VL 8B", "Qwen3-VL 30B Thinking", "DeepSeek R1 32B", "DeepSeek R1 8B"]),
-            ("TOOLS", &["Depth Anything V2 Base", "BiRefNet Lite", "Region Detection", "Whisper Base"]),
+            ("TOOLS", &["Depth Anything V2 Base", "BiRefNet Lite", "Region Detection", "CLIP ViT-B/32", "DINOv2 Base", "Whisper Base"]),
         ];
         let mut before = vec![];
         for (heading, names) in groups {
@@ -1021,7 +1071,7 @@ mod tests {
         let mut rig = list(OFFLINE);
         let slot_starts = LEFT + WIDTH - 1.0 - SLOT_W;
         let mut seen = std::collections::HashSet::new();
-        for before in [&[][..], &[6], &[6, 5]] {
+        for before in [&[][..], &[6], &[6, 5], &[6, 7]] {
             rig.state.offset = group_top(before);
             rig.idle();
             for galley in galleys(&rig) {

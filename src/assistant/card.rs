@@ -190,6 +190,8 @@ struct Shown {
     /// how it grew (traits, its persona) — noted under it, as in AI Chat.
     goals: Vec<crate::roleplay::GoalEvent>,
     growth: Vec<crate::roleplay::GrowthEvent>,
+    /// ...and what it changed in the app's settings (Advanced mode).
+    advanced: bool,
 }
 
 /// The newest messages of the assistant's conversation, as they read now:
@@ -224,6 +226,7 @@ fn conversation(llm: &LlmState) -> Vec<Shown> {
                 tag_change: m.tag_change.clone(),
                 goals: m.goals.clone(),
                 growth: m.growth.clone(),
+                advanced: !m.advanced.is_empty(),
             }
         })
         .collect()
@@ -249,7 +252,8 @@ pub fn show(
     {
         state.seen = (chat.id, chat.msgs.len());
         let reply = chat.msgs.last().filter(|m| {
-            m.role == ChatRole::Model && (!m.text.trim().is_empty() || !m.did.is_empty() || m.tag_change.is_some())
+            m.role == ChatRole::Model
+                && (!m.text.trim().is_empty() || !m.did.is_empty() || m.tag_change.is_some() || !m.advanced.is_empty())
         });
         if reply.is_some() {
             state.banner = Some((chat.msgs.len() - 1, ctx.input(|i| i.time)));
@@ -530,7 +534,13 @@ fn reply(
     m: &Shown,
     coming: Option<&Doing>,
 ) {
-    if m.text.trim().is_empty() && m.did.is_empty() && m.tag_change.is_none() && m.goals.is_empty() && m.growth.is_empty() {
+    if m.text.trim().is_empty()
+        && m.did.is_empty()
+        && m.tag_change.is_none()
+        && m.goals.is_empty()
+        && m.growth.is_empty()
+        && !m.advanced
+    {
         match coming {
             Some(coming) => waiting(ui, coming),
             None => {
@@ -558,6 +568,9 @@ fn reply(
     }
     crate::ai_chat::goal_note(ui, &m.goals);
     crate::ai_chat::growth_note(ui, &m.growth);
+    if m.advanced {
+        crate::ai_chat::app_notes(ui, llm, m.chat_id, m.index);
+    }
     // Its words are there, and more is coming that isn't for reading: the
     // prompt of the image it's about to make or tags being written.
     if let Some(coming) = coming.filter(|c| c.what.starts_with("Writing the prompt") || c.what.starts_with("Updating tags")) {
@@ -794,6 +807,7 @@ mod tests {
             shared_with: vec![],
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         }
     }
 

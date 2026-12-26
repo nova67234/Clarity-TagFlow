@@ -19,6 +19,9 @@ Browse and tag thousands of images, auto-tag them with built-in AI models, read 
 - **Tag Manager** — edit, search, and batch-manage tags; favorites; tag-based filtering.
 - **Stable Diffusion metadata reader** — see the prompt, seed, sampler, and model of generated images at a glance.
 - **Deep Scan** — find corrupt images and duplicates in your library.
+- **Video to images** — with *Settings → General → Advanced settings* on, *Find Issues* can save **every frame** of a video, or of every video in a folder, as JPG or PNG. Uses `ffmpeg`, downloaded the first time if you don't have it.
+- **Find similar images** — the same switch adds a button to the picture on show, in the viewer and in the Gallery, that finds the ones in the folder most like it. Runs on your PC, offline once its model is downloaded (via fastembed). Two models to pick from on the same page: **CLIP** (352 MB) goes by what's in a picture, **DINOv2** (347 MB) by how it looks.
+- **See how an image was made** — the same switch gives the pictures in Text to Image an info button: the picture turns into a see-through card with its prompt, model, LoRAs and settings, and **Remake image** makes it again with a new seed.
 
 ### 🖼️ Viewing
 - **Fast viewer** — zoom, pan, crop, copy-to-clipboard (browser-paste friendly).
@@ -37,6 +40,7 @@ Browse and tag thousands of images, auto-tag them with built-in AI models, read 
   - captions written for you by the built-in chat model (saved as `.caption` files; your `.txt` tags are never touched);
   - AVIF / HEIC / RAW images and subfolders accepted, with warnings about tiny, unreadable or duplicate images;
   - a PC without enough VRAM hands the run to a paired **Link** PC, which streams previews and checkpoints back.
+- **Role play, Advanced mode** — with the switch on in *AI Settings → Role play*, your character can look through the app's settings to fix or change what you ask for, and make pictures for you with **Krea 2** once you turn that on in the chat's *Tools*. Every change is listed under the reply with an **Undo** button, and the sensitive ones wait for your click.
 - **Background removal** — one-click subject cutouts (BiRefNet).
 - **Pixal3D** — turn a single image into a textured **3D model** (GLB), with an interactive orbit/zoom viewer and Apple-style spatial depth parallax.
 - **Prompt spell-check** — squiggles and right-click suggestions in the prompt boxes.

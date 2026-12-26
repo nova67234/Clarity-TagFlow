@@ -1706,6 +1706,10 @@ pub struct GenerateState {
     /// and whether the setup card under the header's button is.
     open_setting: Option<image_view::Setting>,
     show_setup: bool,
+    /// What the run that's going, or the last one, made.
+    run_output: Option<PathBuf>,
+    /// How the picture on show was made, open over it.
+    made_card: Option<image_view::made::Card>,
 }
 
 impl Default for GenerateState {
@@ -1730,6 +1734,15 @@ impl GenerateState {
         if self.running {
             return Err(format!("{} is busy with another run.", self.family.title()));
         }
+        self.can_run()?;
+        self.prompt = prompt.to_string();
+        start_generate(self, ctx);
+        if self.running { Ok(()) } else { Err(self.status.clone()) }
+    }
+
+    /// Whether a run could start here, or why it can't: not set up, not
+    /// downloaded.
+    fn can_run(&self) -> Result<(), String> {
         match self.remote_host.as_ref().map(|host| remote_ready(self, host)) {
             Some(Err(why)) => return Err(why),
             Some(Ok(())) => {}
@@ -1743,9 +1756,85 @@ impl GenerateState {
             }
             None => {}
         }
-        self.prompt = prompt.to_string();
+        Ok(())
+    }
+
+    /// The character's pictures (role play's Advanced mode) are made here:
+    /// why they can't be, if they can't. The view isn't on screen meanwhile,
+    /// so it follows Link here.
+    pub fn no_pictures(&mut self, ctx: &egui::Context) -> Option<String> {
+        sync_remote(self, ctx);
+        if remote(self.family).is_none() && crate::train::krea2::training_in_progress() {
+            return Some("A LoRA is training on this PC's graphics card.".to_string());
+        }
+        self.can_run().err().map(|why| if why.ends_with('.') { why } else { why + "." })
+    }
+
+    /// Make the character's picture: with the model, size and LoRAs the view
+    /// has, but in the shape it asked for. What the user has in the prompt
+    /// box, and a workflow they imported, stay as they are.
+    pub fn character_picture(
+        &mut self,
+        prompt: &str,
+        shape: crate::roleplay::advanced::Shape,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        use crate::roleplay::advanced::Shape;
+        if self.running {
+            return Err(format!("{} is busy with another run.", self.family.title()));
+        }
+        sync_remote(self, ctx);
+        self.can_run()?;
+        let aspect = match shape {
+            Shape::Square => 0,
+            Shape::Landscape => 1,
+            Shape::Portrait => 2,
+        };
+        let (w, h) = aspect_dims(self.family, aspect, self.size);
+        let users = (std::mem::replace(&mut self.prompt, prompt.to_string()), self.width, self.height, self.imported_workflow.take());
+        (self.width, self.height) = (w, h);
         start_generate(self, ctx);
+        (self.prompt, self.width, self.height, self.imported_workflow) = users;
         if self.running { Ok(()) } else { Err(self.status.clone()) }
+    }
+
+    /// Take in what the run has to say, with the view not on screen.
+    pub fn take_in(&mut self, ctx: &egui::Context) {
+        drain_runner(self, ctx);
+    }
+
+    /// What the view says it's doing.
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    /// Stop the run.
+    pub fn stop_run(&mut self) {
+        if self.running {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The run was stopped.
+    pub fn was_stopped(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// What the last run made.
+    pub fn run_output(&self) -> Option<&Path> {
+        self.run_output.as_deref()
+    }
+
+    pub fn picture_settings(&self) -> crate::roleplay::app_settings::PictureSettings {
+        crate::roleplay::app_settings::PictureSettings { size: self.size, steps: self.steps }
+    }
+
+    pub fn set_picture_settings(&mut self, new: crate::roleplay::app_settings::PictureSettings) {
+        if new.size != self.size {
+            self.size = new.size;
+            (self.width, self.height) = aspect_dims(self.family, aspect_idx(self.width, self.height), new.size);
+        }
+        self.steps = new.steps;
     }
 
     /// A run is going.
@@ -1878,6 +1967,8 @@ impl GenerateState {
             catalog_seen: 0,
             open_setting: None,
             show_setup: false,
+            run_output: None,
+            made_card: None,
         }
     }
 
@@ -2145,44 +2236,12 @@ fn spawn_lora_thumb_fetch(files: Vec<String>, ctx: egui::Context, force: bool) {
     });
 }
 
-/// Locate an ffmpeg binary: PATH first, then the copy imageio-ffmpeg ships
-/// inside the Pixal3D tool env (present whenever Pixal3D is installed). None
-/// means animated thumbnails are skipped — the still poster is kept instead.
-fn find_ffmpeg() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            for name in ["ffmpeg.exe", "ffmpeg"] {
-                let c = dir.join(name);
-                if c.is_file() {
-                    return Some(c);
-                }
-            }
-        }
-    }
-    let bins = crate::tagger::models_root()
-        .join("pixal3d")
-        .join("python")
-        .join("Lib")
-        .join("site-packages")
-        .join("imageio_ffmpeg")
-        .join("binaries");
-    std::fs::read_dir(bins)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("ffmpeg") && n.ends_with(".exe"))
-        })
-}
-
 /// Convert a small Civitai preview mp4 into a looping `<stem>.gif` in the thumbs
 /// cache (~200px, 10 fps, first 3 s) so video-only LoRAs get an animated
 /// thumbnail. Best-effort: without ffmpeg (or on a failed convert) the poster
 /// still saved alongside is used instead.
 fn video_thumb_to_gif(tdir: &Path, stem: &str, mp4: &[u8]) {
-    let Some(ffmpeg) = find_ffmpeg() else { return };
+    let Some(ffmpeg) = crate::frames::find_tool() else { return };
     let tmp = tdir.join(format!("{stem}.tmp.mp4"));
     if std::fs::write(&tmp, mp4).is_err() {
         return;
@@ -3533,6 +3592,8 @@ thread_local! {
     static INSTALLED_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test says whether a view's model is on disk, in place of looking.
     static DOWNLOADED_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Runs are kept here instead of run, once a test asks for that.
+    static JOBS_FOR_TEST: std::cell::RefCell<Option<Vec<GenJob>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A ComfyUI version ("0.29.4") older than `major.minor`. One that can't be
@@ -3709,6 +3770,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut GenerateState, current_image: Option<
     image_view::show(ui, state, current_image);
 }
 
+/// How the picture on show was made: the info button in its corner, and the
+/// card that opens over it (Advanced settings). `outline` is the picture as
+/// drawn in `viewport`. True while the card covers it.
+pub fn show_made(ui: &mut egui::Ui, state: &mut GenerateState, outline: egui::Rect, viewport: egui::Rect, path: &Path) -> bool {
+    image_view::made::show(ui, state, outline, viewport, path)
+}
+
 /// The status and the orb's colour while a run isn't drawing yet: orange.
 const WARMING: Color32 = Color32::from_rgb(240, 150, 40);
 
@@ -3754,6 +3822,7 @@ fn drain_runner(state: &mut GenerateState, ctx: &egui::Context) {
                         image_view::models::keep_first_image(key, &p);
                     }
                     state.last_image = Some(p.clone());
+                    state.run_output = Some(p.clone());
                     state.gen_images.push(p);
                 }
                 RunnerMsg::Done(ok) => {
@@ -4598,38 +4667,7 @@ fn start_generate(state: &mut GenerateState, ctx: &egui::Context) {
             return;
         }
     }
-    // A LoRA training run is planned for the whole graphics card: an image
-    // model loaded beside it would run both out of memory. (A job that runs
-    // on a Link host doesn't touch this PC's card.)
-    if remote(state.family).is_none() && crate::train::krea2::training_in_progress() {
-        state.status = "A LoRA is training on this PC's graphics card — generate when it finishes, or stop it in Settings → AI Training".into();
-        state.status_err = true;
-        return;
-    }
-    let (tx, rx) = mpsc::channel();
-    state.rx = Some(rx);
-    state.running = true;
-    // (Not "Generating…" yet: ComfyUI may have to start, and the model to
-    // load, before a step is drawn — see `warming_up`.)
-    state.status = "Starting…".into();
-    state.run_since = std::time::Instant::now();
-    state.status_err = false;
-    state.nodes_status = None;
-    state.run_thumb_key = image_view::models::run_key(state);
-    state.cancel.store(false, Ordering::SeqCst);
-    state.stop_between_steps = false;
-    state.runs_started += 1;
-    let cancel = state.cancel.clone();
-
-    let seed = if state.randomize_seed {
-        (std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0)
-            & 0x7FFF_FFFF_FFFF) as i64
-    } else {
-        state.seed
-    };
+    let seed = if state.randomize_seed { random_seed() } else { state.seed };
     let job = GenJob {
         model: state.model,
         prompt: state.prompt.clone(),
@@ -4660,6 +4698,47 @@ fn start_generate(state: &mut GenerateState, ctx: &egui::Context) {
         out_dir: None,
         remote: false,
     };
+    let tile = image_view::models::run_key(state);
+    start_job(state, job, tile, ctx);
+}
+
+/// A seed nobody chose.
+fn random_seed() -> i64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    (now.map(|d| d.as_nanos() as u64).unwrap_or(0) & 0x7FFF_FFFF_FFFF) as i64
+}
+
+/// Run `job` in the background; its first image becomes the picture of the
+/// model tile `tile`, if that has none.
+fn start_job(state: &mut GenerateState, job: GenJob, tile: Option<String>, ctx: &egui::Context) {
+    // A LoRA training run is planned for the whole graphics card: an image
+    // model loaded beside it would run both out of memory. (A job that runs
+    // on a Link host doesn't touch this PC's card.)
+    if remote(state.family).is_none() && crate::train::krea2::training_in_progress() {
+        state.status = "A LoRA is training on this PC's graphics card — generate when it finishes, or stop it in Settings → AI Training".into();
+        state.status_err = true;
+        return;
+    }
+    let (tx, rx) = mpsc::channel();
+    state.rx = Some(rx);
+    state.running = true;
+    // (Not "Generating…" yet: ComfyUI may have to start, and the model to
+    // load, before a step is drawn — see `warming_up`.)
+    state.status = "Starting…".into();
+    state.run_since = std::time::Instant::now();
+    state.status_err = false;
+    state.nodes_status = None;
+    state.run_thumb_key = tile;
+    state.cancel.store(false, Ordering::SeqCst);
+    state.stop_between_steps = false;
+    state.run_output = None;
+    state.runs_started += 1;
+    let cancel = state.cancel.clone();
+    #[cfg(test)]
+    if JOBS_FOR_TEST.with_borrow_mut(|jobs| jobs.as_mut().map(|jobs| jobs.push(job.clone())).is_some()) {
+        return;
+    }
+
     let ctx = ctx.clone();
     // Linked to a host sharing this kind of generation: it runs there.
     let host = remote(state.family);
@@ -5503,6 +5582,7 @@ fn trace_encode_id(
     None
 }
 
+#[derive(Clone)]
 struct GenJob {
     model: GenModel,
     prompt: String,
@@ -8470,6 +8550,12 @@ fn sync_remote(state: &mut GenerateState, ctx: &egui::Context) {
 
 /// Can the host run this tab's job? `Err` says why not.
 fn remote_ready(state: &GenerateState, host: &str) -> Result<(), String> {
+    remote_has(state, host, state.model, state.checkpoint.as_deref())
+}
+
+/// Can the host generate with `model`, or the `checkpoint` picked in its
+/// place? `Err` says why not.
+fn remote_has(state: &GenerateState, host: &str, model: GenModel, checkpoint: Option<&str>) -> Result<(), String> {
     let Some(cat) = &state.remote_catalog else {
         return Err(match catalog_error() {
             Some(e) => format!("Couldn't get {host}'s models: {e}"),
@@ -8479,11 +8565,11 @@ fn remote_ready(state: &GenerateState, host: &str) -> Result<(), String> {
     if !cat.installed {
         return Err(format!("{host} hasn't set up generation (Setup Requirements there)"));
     }
-    match &state.checkpoint {
+    match checkpoint {
         Some(f) if !cat.checkpoints.iter().any(|(c, _)| c == f) => Err(format!("{host} doesn't have {f}")),
         Some(_) => Ok(()),
-        None if cat.ready.contains(&state.model) => Ok(()),
-        None => Err(format!("{} isn't set up on {host}", state.model.label())),
+        None if cat.ready.contains(&model) => Ok(()),
+        None => Err(format!("{} isn't set up on {host}", model.label())),
     }
 }
 

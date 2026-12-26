@@ -5,6 +5,7 @@
 use eframe::egui;
 
 use crate::left_panel_settings::MediaFilter;
+use crate::similar::{self, Have};
 use crate::slider::PillSlider;
 use crate::theme::{Backdrop, Theme, EDGE, FLOAT, MUTED, PANEL, TEXT};
 
@@ -19,6 +20,9 @@ pub const STORAGE_KEY: &str = "clarity_tagflow_settings";
 pub enum SettingsTab {
     #[default]
     General,
+    /// General's Advanced settings page: opened from its row there, with a
+    /// button back; not in the sidebar.
+    Advanced,
     Appearance,
     AiModel,
     AiTraining,
@@ -66,6 +70,15 @@ pub struct Settings {
     /// as they arrive (and ones deleted elsewhere leave), without changing the
     /// selection or the image on show. See `src/live_folder.rs`.
     pub live_file_updates: bool,
+    /// Advanced settings: Find Issues can also turn videos into images
+    /// (src/scan/frames.rs), and the viewer has a button that looks for
+    /// similar images (src/similar.rs).
+    pub advanced_tools: bool,
+    /// The model that finds similar images, and the downloads of those
+    /// started from the Advanced settings page (never persisted).
+    pub similar_model: crate::similar::Model,
+    #[serde(skip)]
+    pub similar_downloads: crate::similar::Downloads,
     /// Recognise extended image formats (AVIF / HEIC / RAW) that rely on heavy C-library
     /// decoders. Off by default. Only has an effect when the app was *built* with
     /// the matching support compiled in (the `avif` / `heic` cargo features);
@@ -318,6 +331,9 @@ impl Default for Settings {
             hd_thumbnails: false,
             confirm_before_delete: true,
             live_file_updates: false,
+            advanced_tools: false,
+            similar_model: crate::similar::Model::default(),
+            similar_downloads: crate::similar::Downloads::default(),
             enable_extended_formats: false,
             last_ai_model: "Select AI...".to_string(),
             tag_manager: Default::default(),
@@ -406,6 +422,7 @@ pub fn show(
     // One fixed window size for every tab (clamped only to the screen so it
     // still fits small displays) — the size never follows a tab's content.
     let (win_w, win_h) = settings_window_size(ctx.content_rect());
+    let mut go_back = false;
     // The sections, cards and rows the tabs draw (here, in Link and in
     // Updates) take the Find Issues look while this window is drawn.
     FRESH.set(true);
@@ -516,6 +533,7 @@ pub fn show(
                 ui.vertical(|ui| {
                     let (title, subtitle) = match settings.tab {
                         SettingsTab::General => ("General", "Workspace behaviour, thumbnails, video playback, and file safety."),
+                        SettingsTab::Advanced => ("Advanced settings", "Extra tools for videos and for finding images."),
                         SettingsTab::Appearance => ("Appearance", "Layout mode, interface scale, colour themes, and chat readability."),
                         SettingsTab::AiModel => ("AI Model", "Local chat & vision models, work assistant, and neural voice."),
                         SettingsTab::AiTraining => ("AI Training", "Train Krea 2 LoRAs with live quality previews and Link auto-VRAM."),
@@ -523,8 +541,11 @@ pub fn show(
                         SettingsTab::Ftp => ("FTP / FTPS", "Browse and tag image libraries hosted on a remote FTP server."),
                         SettingsTab::Updates => ("Updates", "Check for Clarity TagFlow releases and update ComfyUI in place."),
                     };
-                    if tab_header(ui, title, subtitle) {
-                        want_close = true;
+                    let back = (settings.tab == SettingsTab::Advanced).then_some("Back to General");
+                    match tab_header_with(ui, title, subtitle, back) {
+                        Some(HeaderClick::Close) => want_close = true,
+                        Some(HeaderClick::Back) => go_back = true,
+                        None => {}
                     }
 
                     // The body fills the window's fixed height exactly (no
@@ -534,6 +555,9 @@ pub fn show(
                     // sitting on the controls.
                     let mut scroll_ui = window_edge_scroll_ui(ui);
                     egui::ScrollArea::vertical()
+                        // The Advanced page scrolls on its own, so Back is to
+                        // where General was left.
+                        .id_salt(("settings_body", settings.tab == SettingsTab::Advanced))
                         .auto_shrink([false, false])
                         .show(&mut scroll_ui, |ui| {
                             ui.set_width((ui.available_width() - SCROLL_GUTTER).max(0.0));
@@ -543,6 +567,7 @@ pub fn show(
                             // one tab's toggle plays back on the other's.
                             ui.push_id(settings.tab, |ui| match settings.tab {
                                 SettingsTab::General => general_tab(ui, settings),
+                                SettingsTab::Advanced => advanced_tab(ui, settings),
                                 SettingsTab::Appearance => appearance_tab(ui, settings),
                                 SettingsTab::AiModel => ai_model_tab(ui, settings, llm),
                                 SettingsTab::AiTraining => crate::train::settings_tab(ui, settings, train, current_folder),
@@ -566,6 +591,11 @@ pub fn show(
     FRESH.set(false);
     MAIN.set(false);
 
+    // From the next frame on: General under this page's header, which is
+    // shorter than its own, would lose its place.
+    if go_back {
+        settings.tab = SettingsTab::General;
+    }
     settings.open = !want_close;
 }
 
@@ -696,6 +726,15 @@ fn general_tab(ui: &mut egui::Ui, settings: &mut Settings) {
         );
     });
 
+    // On its own under Files & Safety: it opens a page instead of holding a
+    // switch.
+    card(ui, |ui| {
+        let state = if settings.advanced_tools { "On" } else { "Off" };
+        if nav_row(ui, "Advanced settings", "Extra tools: videos into images, similar images, and more.", state).clicked() {
+            settings.tab = SettingsTab::Advanced;
+        }
+    });
+
     section(ui, "About", |ui| {
         row(
             ui,
@@ -705,6 +744,136 @@ fn general_tab(ui: &mut egui::Ui, settings: &mut Settings) {
                 status_pill(ui, concat!("v", env!("CARGO_PKG_VERSION")), MUTED());
             },
         );
+    });
+}
+
+/// General's Advanced settings page: the switch, and what it turns on.
+fn advanced_tab(ui: &mut egui::Ui, settings: &mut Settings) {
+    ui.add_space(4.0);
+    card(ui, |ui| {
+        toggle_row(
+            ui,
+            "Advanced settings",
+            Some("Adds the tools below. Turn it off and they're gone again."),
+            &mut settings.advanced_tools,
+        );
+    });
+    let on = settings.advanced_tools;
+    section(ui, "What you get", |ui| {
+        let ffmpeg = match crate::frames::tool_mb() {
+            Some(mb) => format!("Downloads ffmpeg the first time ({mb} MB), unless you have it."),
+            None => "Needs ffmpeg installed.".to_string(),
+        };
+        feature_row(
+            ui,
+            egui::include_image!("../icons/video.svg"),
+            "Turn videos into images",
+            &format!(
+                "Find Issues gets a Video frames tab. It saves every frame of a video, or of every video in a \
+                 folder, as JPG or PNG. {ffmpeg}"
+            ),
+            on,
+        );
+        row_sep(ui);
+        let model = settings.similar_model;
+        let model = match settings.similar_downloads.have(model) {
+            Have::Here => String::new(),
+            _ => format!(" Downloads its model the first time ({} MB).", model.mb()),
+        };
+        feature_row(
+            ui,
+            egui::include_image!("../icons/image_search.svg"),
+            "Find similar images",
+            &format!(
+                "The image on show gets a button in its bottom left corner, in the viewer and in the gallery. It finds \
+                 the images in the folder that look most like it.{model}"
+            ),
+            on,
+        );
+        // (No Text to Image on a Mac.)
+        #[cfg(not(target_os = "macos"))]
+        {
+            row_sep(ui);
+            feature_row(
+                ui,
+                egui::include_image!("../icons/info.svg"),
+                "See how an image was made",
+                "In Text to Image, the picture on show gets an info button in its bottom right corner. It shows the \
+                 prompt, model and settings over the picture, with a button to remake it.",
+                on,
+            );
+        }
+    });
+    ui.add_enabled_ui(on, |ui| {
+        section(ui, "Model for similar images", |ui| {
+            for (i, model) in similar::Model::ALL.into_iter().enumerate() {
+                if i > 0 {
+                    row_sep(ui);
+                }
+                similar_model_row(ui, settings, model);
+            }
+        });
+    });
+}
+
+/// A model that finds similar images: what it's like, and the button to
+/// download it or to use it.
+fn similar_model_row(ui: &mut egui::Ui, settings: &mut Settings, model: similar::Model) {
+    let about = match model {
+        similar::Model::Clip => "Goes by what's in a picture, like a beach or a street.",
+        similar::Model::DinoV2 => {
+            "Goes by how a picture looks. Pickier, and better at close matches and cropped copies. Takes 2–3× as long the \
+             first time in a folder."
+        }
+    };
+    let have = settings.similar_downloads.have(model);
+    let mut sub = format!("{} MB · {about}", model.mb());
+    if let Have::Failed(why) = &have {
+        sub += &format!(" Couldn't download it: {why}");
+    }
+    row_with(ui, model.name(), Some(&sub), 118.0, |ui| match have {
+        Have::Getting(pct) => {
+            status_pill(ui, &format!("{pct}%"), crate::theme::ACCENT1());
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        Have::Here if settings.similar_model == model => status_pill(ui, "Active", egui::Color32::from_rgb(46, 160, 67)),
+        Have::Here => {
+            if button(ui, "Use").clicked() {
+                settings.similar_model = model;
+            }
+        }
+        Have::No | Have::Failed(_) => {
+            if button(ui, "Download").clicked() {
+                // The first one here is the one to use.
+                let in_use = settings.similar_downloads.have(settings.similar_model);
+                if !matches!(in_use, Have::Here | Have::Getting(_)) {
+                    settings.similar_model = model;
+                }
+                settings.similar_downloads.start(model);
+            }
+        }
+    });
+}
+
+/// One thing a switch turns on: its icon, lit while it's `on`, beside its name
+/// and what it does.
+fn feature_row(ui: &mut egui::Ui, icon: egui::ImageSource<'_>, label: &str, about: &str, on: bool) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
+        let (fill, ink) = if on {
+            (crate::theme::selection_outline(), egui::Color32::WHITE)
+        } else {
+            (TEXT().gamma_multiply(0.07), crate::theme::icon_tint(MUTED()))
+        };
+        ui.painter().rect_filled(rect, 10.0, fill);
+        let at = egui::Rect::from_center_size(rect.center(), egui::vec2(19.0, 19.0));
+        egui::Image::new(icon).tint(ink).paint_at(ui, at);
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(label).color(TEXT()).font(bold(13.5)));
+            ui.add_space(3.0);
+            ui.label(egui::RichText::new(about).color(MUTED()).size(12.0));
+        });
     });
 }
 
@@ -1639,7 +1808,9 @@ fn tab_button(
     label: &str,
     dot: TabDot,
 ) {
-    if side_tab(ui, settings.tab == tab, label, dot) {
+    // The Advanced page is a part of General.
+    let on_show = if settings.tab == SettingsTab::Advanced { SettingsTab::General } else { settings.tab };
+    if side_tab(ui, on_show == tab, label, dot) {
         settings.tab = tab;
     }
 }
@@ -1721,8 +1892,27 @@ pub(crate) fn side_tab(
 /// circular close button on the right, and a hairline separator below.
 /// Returns true when the close button is clicked.
 pub(crate) fn tab_header(ui: &mut egui::Ui, title: &str, subtitle: &str) -> bool {
-    let mut want_close = false;
+    tab_header_with(ui, title, subtitle, None).is_some()
+}
+
+/// What was clicked in a tab's header.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum HeaderClick {
+    Close,
+    Back,
+}
+
+/// [`tab_header`], for a page reached from another one too: with `back` (the
+/// button's tip) there's a button before the title that leads back there.
+fn tab_header_with(ui: &mut egui::Ui, title: &str, subtitle: &str, back: Option<&str>) -> Option<HeaderClick> {
+    let mut clicked = None;
     ui.horizontal_top(|ui| {
+        if let Some(tip) = back {
+            if back_button(ui, tip) {
+                clicked = Some(HeaderClick::Back);
+            }
+            ui.add_space(10.0);
+        }
         let text_w = (ui.available_width() - 36.0).max(40.0);
         ui.vertical(|ui| {
             ui.set_width(text_w);
@@ -1732,7 +1922,7 @@ pub(crate) fn tab_header(ui: &mut egui::Ui, title: &str, subtitle: &str) -> bool
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             if close_button(ui, "Close (Esc)") {
-                want_close = true;
+                clicked = Some(HeaderClick::Close);
             }
         });
     });
@@ -1740,7 +1930,22 @@ pub(crate) fn tab_header(ui: &mut egui::Ui, title: &str, subtitle: &str) -> bool
     let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter().hline(line.x_range(), line.center().y, egui::Stroke::new(1.0_f32, hairline()));
     ui.add_space(10.0);
-    want_close
+    clicked
+}
+
+/// The button back to the page this one was opened from: a chevron in a
+/// circle. True when clicked.
+pub(crate) fn back_button(ui: &mut egui::Ui, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Back"));
+    let resp = resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let hot = resp.hovered() || resp.has_focus();
+        let p = ui.painter();
+        p.circle_filled(rect.center(), 16.0, TEXT().gamma_multiply(if hot { 0.16 } else { 0.08 }));
+        paint_side_chevron(p, rect.center() - egui::vec2(1.0, 0.0), -1.0, TEXT());
+    }
+    resp.clicked()
 }
 
 /// A window's close button (Settings, AI Settings, Find Issues): the app's ×,
@@ -1879,6 +2084,27 @@ pub(crate) fn toggle_row(ui: &mut egui::Ui, label: &str, sub: Option<&str>, on: 
         out = Some(switch(ui, on));
     });
     out.expect("switch_row always runs its control closure")
+}
+
+/// A row that opens a page of its own: `value` (what's set there) and a
+/// chevron at the end, and all of it a button.
+fn nav_row(ui: &mut egui::Ui, label: &str, sub: &str, value: &str) -> egui::Response {
+    let wash = ui.painter().add(egui::Shape::Noop);
+    let row = ui.scope(|ui| {
+        row_with(ui, label, Some(sub), SWITCH_CONTROL_W, |ui| {
+            let (at, _) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
+            paint_side_chevron(ui.painter(), at.center(), 1.0, MUTED());
+            ui.label(egui::RichText::new(value).color(MUTED()).size(12.5));
+        });
+    });
+    // Over the row's own labels, so a click on those counts too.
+    let rect = row.response.rect.expand2(egui::vec2(8.0, 8.0));
+    let resp = ui.interact(rect, ui.id().with(("nav_row", label)), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().set(wash, egui::Shape::rect_filled(rect, 12.0, TEXT().gamma_multiply(0.05)));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// One settings row with an explicit `control_w` reservation on the right.
@@ -2849,6 +3075,14 @@ pub(crate) fn paint_chevron(p: &egui::Painter, c: egui::Pos2, t: f32, colour: eg
     p.line_segment([mid, egui::pos2(c.x + 4.0, c.y - dy)], stroke);
 }
 
+/// A chevron pointing right (`way` = 1, on to a page) or left (-1, back).
+fn paint_side_chevron(p: &egui::Painter, c: egui::Pos2, way: f32, colour: egui::Color32) {
+    let stroke = egui::Stroke::new(1.8_f32, colour);
+    let tip = egui::pos2(c.x + 2.5 * way, c.y);
+    p.line_segment([egui::pos2(c.x - 2.5 * way, c.y - 5.0), tip], stroke);
+    p.line_segment([tip, egui::pos2(c.x - 2.5 * way, c.y + 5.0)], stroke);
+}
+
 /// The chosen option's tick.
 fn paint_checkmark(p: &egui::Painter, c: egui::Pos2, colour: egui::Color32) {
     let stroke = egui::Stroke::new(1.8_f32, colour);
@@ -2929,6 +3163,152 @@ mod tests {
         rig.click(rig.state.switch_rect.center());
         rig.idle();
         assert!(rig.state.on);
+    }
+
+    /// Advanced settings is a row at the end of Files & Safety that opens a
+    /// page: the switch and what it does are there, and Back leads to General
+    /// as it was left.
+    #[test]
+    fn advanced_settings_is_a_page_of_its_own() {
+        use super::{Settings, SettingsTab};
+        use crate::similar::{Have, Model};
+        use crate::slider::rig::Rig;
+
+        struct Window {
+            settings: Settings,
+            update: crate::update::UpdateState,
+            ftp: crate::ftp::FtpState,
+            llm: crate::llm::LlmState,
+            link: crate::link::LinkState,
+            train: crate::train::TrainState,
+            fonts: bool,
+        }
+        fn scene(ui: &mut egui::Ui, w: &mut Window) {
+            if w.fonts {
+                let (s, train) = (&mut w.settings, &mut w.train);
+                super::show(ui.ctx(), s, &mut w.update, &mut w.ftp, &mut w.llm, &mut w.link, train, None);
+            }
+        }
+        let mut rig = Rig::new(
+            Window {
+                settings: Settings { open: true, ..Default::default() },
+                update: Default::default(),
+                ftp: Default::default(),
+                llm: Default::default(),
+                link: crate::link::LinkState::new(egui::Context::default()),
+                train: crate::train::TrainState::new(),
+                fonts: false,
+            },
+            scene,
+        );
+        rig.state.settings.similar_downloads.pretend = Some([Have::Here, Have::No]);
+        crate::install_fallback_fonts(&rig.ctx);
+        rig.state.fonts = true;
+        rig.screen = egui::vec2(900.0, 700.0);
+        rig.idle();
+
+        // Down to it with the wheel.
+        for _ in 0..40 {
+            rig.frame(vec![
+                egui::Event::PointerMoved(egui::pos2(560.0, 400.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -200.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        rig.idle();
+        let row = rig.texts("Advanced settings");
+        assert_eq!(row.len(), 1);
+        assert!(row[0].top() > rig.texts("Adult-content confirmation")[0].bottom(), "after everything in the section");
+        assert!(row[0].bottom() < rig.texts("ABOUT")[0].top());
+        assert_eq!(rig.texts("Off").len(), 1);
+
+        // The row has no switch: a click where the others have theirs opens it.
+        let at = egui::pos2(rig.texts("Off")[0].center().x, row[0].center().y);
+        // There first: moving while pressing would drag the page along.
+        rig.frame(vec![egui::Event::PointerMoved(at)]);
+        rig.click(at);
+        rig.idle();
+        assert!(rig.state.settings.tab == SettingsTab::Advanced && !rig.state.settings.advanced_tools);
+        for text in ["WHAT YOU GET", "Turn videos into images", "Find similar images", "See how an image was made"] {
+            assert_eq!(rig.texts(text).len(), 1, "{text}");
+        }
+        // The title, and the switch's own row under it.
+        let title = rig.texts("Advanced settings");
+        assert_eq!(title.len(), 2);
+        let general = rig.texts("General");
+        assert_eq!(general.len(), 1, "still in the sidebar");
+        let edge = rig.texts("Turn videos into images")[0];
+        assert!(edge.left() > title[1].left(), "beside its icon");
+
+        rig.click(egui::pos2(700.0 - 18.0, title[1].center().y + 8.0));
+        rig.idle();
+        assert!(rig.state.settings.advanced_tools, "switched on");
+
+        // The models for similar images, further down: CLIP is here and in
+        // use; DINOv2 is downloaded, then used.
+        for _ in 0..20 {
+            rig.frame(vec![
+                egui::Event::PointerMoved(egui::pos2(560.0, 400.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -200.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        rig.idle();
+        let click = |rig: &mut Rig<Window>, text: &str| {
+            let found = rig.texts(text);
+            assert_eq!(found.len(), 1, "{text}");
+            assert!(found[0].bottom() < 620.0 && found[0].right() < 700.0, "{text} is in the window: {found:?}");
+            rig.frame(vec![egui::Event::PointerMoved(found[0].center())]);
+            rig.click(found[0].center());
+            rig.idle();
+        };
+        assert!(rig.texts("Active")[0].center().y < rig.texts("Download")[0].center().y);
+        click(&mut rig, "Download");
+        assert_eq!(rig.texts("0%").len(), 1);
+        assert_eq!(rig.state.settings.similar_model, Model::Clip, "still in use meanwhile");
+        rig.state.settings.similar_downloads.pretend = Some([Have::Here, Have::Here]);
+        rig.idle();
+        click(&mut rig, "Use");
+        assert_eq!(rig.state.settings.similar_model, Model::DinoV2);
+        assert!(rig.texts("Active")[0].center().y > rig.texts("Use")[0].center().y);
+        // With neither here, the one downloaded is the one to use.
+        rig.state.settings.similar_downloads.pretend = Some([Have::No, Have::No]);
+        rig.state.settings.similar_model = Model::Clip;
+        rig.idle();
+        let second = rig.texts("Download")[1].center();
+        rig.frame(vec![egui::Event::PointerMoved(second)]);
+        rig.click(second);
+        assert_eq!(rig.state.settings.similar_model, Model::DinoV2);
+        rig.state.settings.similar_model = Model::Clip;
+        rig.state.settings.similar_downloads.pretend = Some([Have::Getting(3), Have::Failed("no connection".into())]);
+        rig.idle();
+        click(&mut rig, "Download");
+        assert_eq!(rig.state.settings.similar_model, Model::Clip, "it's on its way");
+        let saved = serde_json::to_value(&rig.state.settings).unwrap();
+        assert_eq!(saved["similar_model"], "Clip");
+        assert!(saved.get("similar_downloads").is_none());
+
+        rig.click(egui::pos2(title[0].left() - 26.0, title[0].top() + 14.0));
+        rig.idle();
+        assert!(rig.state.settings.tab == SettingsTab::General && rig.state.settings.open);
+        assert_eq!(rig.texts("Advanced settings"), row, "back where General was left");
+        assert_eq!(rig.texts("On").len(), 1);
+
+        // General in the sidebar leads back too.
+        rig.click(row[0].center());
+        rig.idle();
+        assert!(rig.state.settings.tab == SettingsTab::Advanced);
+        rig.click(general[0].center());
+        rig.idle();
+        assert!(rig.state.settings.tab == SettingsTab::General);
     }
 
     /// Liquid Glass is saved as Glass plus a flag: a build that doesn't

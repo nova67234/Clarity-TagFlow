@@ -209,6 +209,8 @@ pub struct ZoomState {
     want_full: bool,
     /// Last seen points-per-pixel (for the zoom badge's true percent).
     ppp: f32,
+    /// The size the image was last laid out from.
+    laid_out: Vec2,
 }
 
 /// The scale at which the image exactly fits inside the viewport (the larger of
@@ -239,6 +241,7 @@ impl Default for ZoomState {
             true_size: None,
             want_full: false,
             ppp: 1.0,
+            laid_out: Vec2::ZERO,
         }
     }
 }
@@ -299,6 +302,7 @@ impl ZoomState {
         // screen pixel.
         let ppp = ui.ctx().pixels_per_point();
         self.ppp = ppp;
+        self.laid_out = img;
         let one = 1.0 / ppp;
 
         // In fit mode the scale tracks the viewport (handles window resizes).
@@ -503,6 +507,23 @@ impl ZoomState {
         }
 
         action
+    }
+
+    /// The viewer is being used for something else than looking: cropping, or
+    /// a Spatial Scene.
+    pub fn is_busy(&self) -> bool {
+        self.crop_mode || self.spatial.active
+    }
+
+    /// The whole image as drawn in `viewport` (past its edges when zoomed in).
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // no Text to Image there
+    pub fn outline(&self, viewport: Rect) -> Rect {
+        self.image_rect(viewport, self.laid_out)
+    }
+
+    /// The part of `viewport` the image drawn there covers.
+    pub fn seen(&self, viewport: Rect) -> Rect {
+        self.image_rect(viewport, self.laid_out).intersect(viewport)
     }
 
     /// Paint the image: one rounded, textured rect at the current scale/pan,

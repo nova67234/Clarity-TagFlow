@@ -2,7 +2,8 @@
 //! instead of the three panels when the "Gallery" layout is picked in the
 //! Appearance settings. Just the images themselves (no overlays or badges),
 //! packed into balanced columns of varying heights. Clicking a tile selects that
-//! image and switches back to the Panels layout so it opens in the viewer.
+//! image and opens it in a popup (`gallery_detail`). Similar images looked for
+//! from there are shown here too, under the one they're like.
 //!
 //! Like the left browser, decoding is lazy: only tiles inside the viewport request
 //! their thumbnail. Tile heights follow each image's aspect ratio once known, so
@@ -66,24 +67,7 @@ pub fn show(
             // folder, search/filter change). egui remembers the scroll offset per
             // widget id — across folder changes and even app restarts — so without
             // this the gallery opens wherever the previous list was left.
-            let sig = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                filtered.len().hash(&mut h);
-                if let Some(&f) = filtered.first() {
-                    images[f].hash(&mut h);
-                }
-                if let Some(&l) = filtered.last() {
-                    images[l].hash(&mut h);
-                }
-                h.finish()
-            };
-            let sig_id = egui::Id::new("gallery_list_sig");
-            let list_changed = ui.data_mut(|d| {
-                let prev = d.get_temp::<u64>(sig_id);
-                d.insert_temp(sig_id, sig);
-                prev != Some(sig)
-            });
+            let list_changed = list_changed(ui.ctx(), images, filtered);
 
             let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
             // ...unless files joined or left the same folder (`keep_place`).
@@ -94,27 +78,12 @@ pub fn show(
             // panel edge instead of over the last column, then narrow the
             // content back so tiles stay clear of the bar (same treatment as
             // the left browser).
-            const SCROLL_GUTTER: f32 = 12.0;
             let mut scroll_ui = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
             // Lay the tiles out first (cheap arithmetic) so the scroll anchor
             // below can correct this frame.
             let avail = scroll_ui.available_width() - SCROLL_GUTTER;
-            let target = target_col_w.clamp(120.0, 400.0);
-            let ncols = (((avail + GAP) / (target + GAP)).floor() as usize).max(1);
-            let col_w = (avail - GAP * (ncols as f32 - 1.0)) / ncols as f32;
-
-            // Masonry: place each image into the currently-shortest column,
-            // noting where each tile starts and how tall it is.
-            let mut columns: Vec<Vec<usize>> = vec![Vec::new(); ncols];
-            let mut heights = vec![0.0f32; ncols];
-            let mut tiles: Vec<(usize, f32, f32)> = Vec::with_capacity(filtered.len());
-            for &i in filtered {
-                let h = col_w * aspect_of(thumbs, video_thumbs, &images[i]);
-                let c = shortest(&heights);
-                columns[c].push(i);
-                tiles.push((i, heights[c], h));
-                heights[c] += h + GAP;
-            }
+            let mut drawn = Drawn { thumbs, video_thumbs, video_previews, favorites };
+            let (columns, tiles) = masonry(&drawn, images, filtered, avail, target_col_w);
 
             // Scroll anchoring, as in the left browser: tiles above the view
             // change height as their thumbnails decode, and Live file updates
@@ -133,7 +102,7 @@ pub fn show(
             scroll.show_viewport(&mut scroll_ui, |ui, viewport| {
                     // The selected tile if it's in view, else the top visible
                     // tile → next frame's anchor.
-                    let in_view = |(_, (_, top, h)): &(usize, &(usize, f32, f32))| {
+                    let in_view = |(_, (_, top, h)): &(usize, &Tile)| {
                         top + h > viewport.min.y && *top < viewport.max.y
                     };
                     let chosen = tiles
@@ -145,57 +114,245 @@ pub fn show(
                     if let Some((k, &(i, top, _))) = chosen {
                         ui.data_mut(|d| d.insert_temp(anchor_id, (images[i].clone(), k, top, viewport.min.y)));
                     }
-                    ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
                     ui.set_max_width(ui.available_width() - SCROLL_GUTTER);
-
-                    ui.columns(ncols, |cols| {
-                        for (ci, col_ui) in cols.iter_mut().enumerate() {
-                            col_ui.spacing_mut().item_spacing.y = GAP;
-                            for &i in &columns[ci] {
-                                let path = &images[i];
-                                let a = aspect_of(thumbs, video_thumbs, path);
-                                let w = col_ui.available_width();
-                                let (rect, _) = col_ui
-                                    .allocate_exact_size(egui::vec2(w, w * a), egui::Sense::hover());
-                                // Keyed by file, not by place: if the list
-                                // shifts while a tile's right-click menu is
-                                // open, the menu stays with the file it was
-                                // opened on.
-                                let id = egui::Id::new(("gallery_tile", path));
-                                let resp = col_ui.interact(rect, id, egui::Sense::click());
-
-                                // Only decode/paint tiles actually in view (lazy).
-                                if col_ui.is_rect_visible(rect) {
-                                    let is_fav = favorites.is_favorite(path);
-                                    tile(col_ui, thumbs, video_thumbs, video_previews, path, rect, selected == Some(i), is_fav);
-                                    if let Some(liked) = favorites.ai_opinion(path) {
-                                        crate::left_browser::ai_badge(col_ui, rect, liked);
-                                    }
-                                    crate::left_browser::tile_menu(&resp, path, i, is_fav, favorites, &mut action);
-                                } else {
-                                    col_ui
-                                        .painter()
-                                        .rect_filled(rect, CornerRadius::same(CORNER), FIELD());
-                                }
-                                if resp.hovered() {
-                                    col_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                if resp.clicked() {
-                                    // Open the detail popup for this image.
-                                    clicked = Some(i);
-                                }
-                            }
-                        }
-                    });
+                    clicked = tiles_ui(ui, &mut drawn, images, &columns, selected, &mut action, |_| None);
                 });
         });
     (clicked, action)
 }
 
+/// Room beside the tiles for the scroll bar.
+const SCROLL_GUTTER: f32 = 12.0;
+
+/// What the tiles are drawn from.
+pub struct Drawn<'a> {
+    pub thumbs: &'a mut ImageCache,
+    pub video_thumbs: &'a mut crate::video::VideoThumbs,
+    pub video_previews: &'a mut crate::video::VideoPreviews,
+    pub favorites: &'a mut crate::favorites::Favorites,
+}
+
+/// True when the gallery's list isn't the one it was asked about last.
+fn list_changed(ctx: &egui::Context, images: &[PathBuf], filtered: &[usize]) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    filtered.len().hash(&mut h);
+    if let Some(&f) = filtered.first() {
+        images[f].hash(&mut h);
+    }
+    if let Some(&l) = filtered.last() {
+        images[l].hash(&mut h);
+    }
+    let sig = h.finish();
+    ctx.data_mut(|d| {
+        let prev = d.get_temp::<u64>(egui::Id::new("gallery_list_sig"));
+        d.insert_temp(egui::Id::new("gallery_list_sig"), sig);
+        prev != Some(sig)
+    })
+}
+
+/// Files joined or left the list while the gallery wasn't on show (similar
+/// images were): it's where it was left when it's back.
+pub fn keep_place(ctx: &egui::Context, images: &[PathBuf], filtered: &[usize]) {
+    list_changed(ctx, images, filtered);
+}
+
+/// A tile: which image, where it starts in its column and how tall it is.
+type Tile = (usize, f32, f32);
+
+/// Masonry: place each image into the currently-shortest column. Comes back
+/// with the images of each column, and every tile in the list's order.
+fn masonry(drawn: &Drawn, images: &[PathBuf], list: &[usize], width: f32, target_col_w: f32) -> (Vec<Vec<usize>>, Vec<Tile>) {
+    let target = target_col_w.clamp(120.0, 400.0);
+    let ncols = (((width + GAP) / (target + GAP)).floor() as usize).max(1);
+    let col_w = (width - GAP * (ncols as f32 - 1.0)) / ncols as f32;
+    let mut columns: Vec<Vec<usize>> = vec![Vec::new(); ncols];
+    let mut heights = vec![0.0f32; ncols];
+    let mut tiles = Vec::with_capacity(list.len());
+    for &i in list {
+        let h = col_w * aspect_of(drawn.thumbs, drawn.video_thumbs, &images[i]);
+        let c = shortest(&heights);
+        columns[c].push(i);
+        tiles.push((i, heights[c], h));
+        heights[c] += h + GAP;
+    }
+    (columns, tiles)
+}
+
+/// The tiles of `columns`, each with its right-click menu and what `tip` says
+/// about it. The one that was clicked comes back.
+fn tiles_ui(
+    ui: &mut egui::Ui,
+    drawn: &mut Drawn,
+    images: &[PathBuf],
+    columns: &[Vec<usize>],
+    selected: Option<usize>,
+    action: &mut crate::left_browser::TileAction,
+    tip: impl Fn(usize) -> Option<String>,
+) -> Option<usize> {
+    let mut clicked = None;
+    ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
+    ui.columns(columns.len(), |cols| {
+        for (column, col_ui) in columns.iter().zip(cols) {
+            for &i in column {
+                let path = &images[i];
+                let a = aspect_of(drawn.thumbs, drawn.video_thumbs, path);
+                let w = col_ui.available_width();
+                let (rect, _) = col_ui.allocate_exact_size(egui::vec2(w, w * a), egui::Sense::hover());
+                // Keyed by file, not by place: if the list shifts while a
+                // tile's right-click menu is open, the menu stays with the
+                // file it was opened on.
+                let id = egui::Id::new(("gallery_tile", path));
+                let mut resp = col_ui.interact(rect, id, egui::Sense::click());
+
+                // Only decode/paint tiles actually in view (lazy).
+                if col_ui.is_rect_visible(rect) {
+                    let is_fav = drawn.favorites.is_favorite(path);
+                    tile(col_ui, drawn, path, rect, selected == Some(i), is_fav);
+                    if let Some(liked) = drawn.favorites.ai_opinion(path) {
+                        crate::left_browser::ai_badge(col_ui, rect, liked);
+                    }
+                    crate::left_browser::tile_menu(&resp, path, i, is_fav, drawn.favorites, action);
+                } else {
+                    col_ui.painter().rect_filled(rect, CornerRadius::same(CORNER), FIELD());
+                }
+                if resp.hovered() {
+                    col_ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    if let Some(tip) = tip(i) {
+                        resp = resp.on_hover_text(tip);
+                    }
+                }
+                if resp.clicked() {
+                    // Open the detail popup for this image.
+                    clicked = Some(i);
+                }
+            }
+        }
+    });
+    clicked
+}
+
+/// What was done where the gallery shows similar images.
+#[derive(Default)]
+pub struct SimilarDone {
+    /// This image was clicked.
+    pub clicked: Option<PathBuf>,
+    /// What a right-click menu asked for: its place is the one in
+    /// [`crate::similar::Similar::images`].
+    pub action: Option<crate::left_browser::TileAction>,
+    pub back: bool,
+}
+
+/// The gallery while it shows similar images: the image they're like on top,
+/// from `viewer` (the big ones), a line, and the ones found as the gallery's
+/// tiles, most alike first. `selected` has the ring.
+pub fn show_similar(
+    ui: &mut egui::Ui,
+    similar: &mut crate::similar::Similar,
+    mut drawn: Drawn,
+    viewer: &mut ImageCache,
+    selected: Option<&Path>,
+    target_col_w: f32,
+) -> SimilarDone {
+    let mut done = SimilarDone::default();
+    let fresh = similar.take_fresh();
+    let (images, alike): (Vec<PathBuf>, Vec<f32>) = similar.images().map(|(p, a)| (p.clone(), a)).unzip();
+    let Some(image) = images.first() else { return done };
+    let found: Vec<usize> = (1..images.len()).collect();
+    let selected = selected.and_then(|s| found.iter().copied().find(|&i| images[i] == s));
+    egui::CentralPanel::default()
+        .frame(
+            egui::Frame::new()
+                .fill(BG())
+                .inner_margin(Margin { left: 12, right: 12, top: 4, bottom: 12 }),
+        )
+        .show_inside(ui, |ui| {
+            done.back = similar.heading(ui);
+            ui.add_space(10.0);
+            let mut scroll_ui = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
+            // Each search keeps its own place, for Back.
+            let mut scroll = egui::ScrollArea::vertical()
+                .id_salt(("gallery_similar", image))
+                .auto_shrink([false, false]);
+            if fresh {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            let room = scroll_ui.available_height();
+            scroll.show(&mut scroll_ui, |ui| {
+                ui.set_max_width(ui.available_width() - SCROLL_GUTTER);
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                let mut action = crate::left_browser::TileAction::None;
+                if asked_about(ui, &mut drawn, viewer, image, room, &mut action) {
+                    done.clicked = Some(image.clone());
+                }
+                ui.add_space(18.0);
+                let (line, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                // (Stronger than the cards' lines: it's on the bare background.)
+                ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.5_f32, TEXT().gamma_multiply(0.35)));
+                ui.add_space(18.0);
+
+                let (columns, _) = masonry(&drawn, &images, &found, ui.available_width(), target_col_w);
+                let tip = |i: usize| Some(format!("{} alike", crate::similar::percent(alike[i])));
+                if let Some(i) = tiles_ui(ui, &mut drawn, &images, &columns, selected, &mut action, tip) {
+                    done.clicked = Some(images[i].clone());
+                }
+                done.action = Some(action);
+            });
+        });
+    done
+}
+
+/// The image similar ones are shown for, in the middle and as tall as leaves
+/// some of those in view; `room` is the height there is. True when clicked.
+fn asked_about(
+    ui: &mut egui::Ui,
+    drawn: &mut Drawn,
+    viewer: &mut ImageCache,
+    path: &Path,
+    room: f32,
+    action: &mut crate::left_browser::TileAction,
+) -> bool {
+    let aspect = viewer.aspect(path).or_else(|| drawn.thumbs.aspect(path)).unwrap_or(DEFAULT_ASPECT).max(0.01);
+    let h = (room * 0.48).clamp(160.0, 640.0).min(ui.available_width() * aspect);
+    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
+    let rect = egui::Rect::from_center_size(row.center(), egui::vec2(h / aspect, h));
+    let resp = ui.interact(rect, egui::Id::new(("gallery_tile", path)), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let radius = CornerRadius::same(CORNER);
+        let now = ui.input(|i| i.time);
+        let (big, animated) = match viewer.request(path, now) {
+            Cached::Ready(tex) => (Some(tex), false),
+            Cached::Animated(tex) => (Some(tex), true),
+            Cached::Loading | Cached::Failed => (None, false),
+        };
+        // Its thumbnail until then.
+        let tex = big.or_else(|| match drawn.thumbs.request(path, now) {
+            Cached::Ready(tex) | Cached::Animated(tex) => Some(tex),
+            Cached::Loading | Cached::Failed => None,
+        });
+        match tex {
+            Some(tex) => egui::Image::from_texture(&tex).corner_radius(radius).paint_at(ui, rect),
+            None => {
+                ui.painter().rect_filled(rect, radius, FIELD());
+            }
+        }
+        if animated {
+            // A GIF goes on playing (see the viewer).
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let is_fav = drawn.favorites.is_favorite(path);
+        if is_fav {
+            heart_badge(ui, rect);
+        }
+        crate::left_browser::tile_menu(&resp, path, 0, is_fav, drawn.favorites, action);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
 /// Where the anchor tile (`path`, `k`th in the list last frame) starts now:
 /// it's checked where it was first, then looked for (the list changed).
-fn anchor_top(images: &[PathBuf], tiles: &[(usize, f32, f32)], path: &Path, k: usize) -> Option<f32> {
-    let is = |t: &&(usize, f32, f32)| images[t.0] == path;
+fn anchor_top(images: &[PathBuf], tiles: &[Tile], path: &Path, k: usize) -> Option<f32> {
+    let is = |t: &&Tile| images[t.0] == path;
     tiles.get(k).filter(is).or_else(|| tiles.iter().find(is)).map(|t| t.1)
 }
 
@@ -367,17 +524,7 @@ fn shortest(heights: &[f32]) -> usize {
 }
 
 /// Paint one image tile (thumbnail, video poster, or a placeholder) into `rect`.
-#[allow(clippy::too_many_arguments)] // threads the view's caches/state, not data
-fn tile(
-    ui: &mut egui::Ui,
-    thumbs: &mut ImageCache,
-    video_thumbs: &mut crate::video::VideoThumbs,
-    video_previews: &mut crate::video::VideoPreviews,
-    path: &Path,
-    rect: egui::Rect,
-    selected: bool,
-    is_fav: bool,
-) {
+fn tile(ui: &mut egui::Ui, drawn: &mut Drawn, path: &Path, rect: egui::Rect, selected: bool, is_fav: bool) {
     let radius = CornerRadius::same(CORNER);
     if crate::is_video(path) {
         // A live preview frame (the "Video thumbnail play" setting) wins over the
@@ -385,8 +532,8 @@ fn tile(
         // requested every frame: it feeds the tile's aspect ratio, and skipping
         // it while a preview plays would leave finished captures unabsorbed —
         // tiles then sit at the square placeholder size until scrolled back in.
-        let poster = video_thumbs.request(path, ui.ctx());
-        match video_previews.frame(path, ui.ctx()).or(poster) {
+        let poster = drawn.video_thumbs.request(path, ui.ctx());
+        match drawn.video_previews.frame(path, ui.ctx()).or(poster) {
             Some(tex) => {
                 egui::Image::from_texture(&tex).corner_radius(radius).paint_at(ui, rect);
             }
@@ -403,7 +550,7 @@ fn tile(
         crate::left_browser::video_badge(ui, rect);
     } else {
         let now = ui.input(|i| i.time);
-        match thumbs.request(path, now) {
+        match drawn.thumbs.request(path, now) {
             Cached::Ready(tex) | Cached::Animated(tex) => {
                 egui::Image::from_texture(&tex).corner_radius(radius).paint_at(ui, rect);
             }
@@ -462,4 +609,152 @@ fn heart_badge(ui: &egui::Ui, rect: egui::Rect) {
     let icon = egui::include_image!("../icons/heart.svg");
     crate::left_browser::paint_pulsing_heart(ui, icon, badge, base);
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::similar::{Place, Similar};
+    use crate::slider::rig::Rig;
+
+    struct Page {
+        fonts: bool,
+        similar: Similar,
+        selected: Option<PathBuf>,
+        thumbs: ImageCache,
+        viewer: ImageCache,
+        video_thumbs: crate::video::VideoThumbs,
+        video_previews: crate::video::VideoPreviews,
+        favorites: crate::favorites::Favorites,
+        clicked: Option<PathBuf>,
+        back: bool,
+    }
+
+    fn scene(ui: &mut egui::Ui, s: &mut Page) {
+        if !s.fonts {
+            return;
+        }
+        s.thumbs.begin_frame(ui.ctx());
+        s.viewer.begin_frame(ui.ctx());
+        let drawn = Drawn {
+            thumbs: &mut s.thumbs,
+            video_thumbs: &mut s.video_thumbs,
+            video_previews: &mut s.video_previews,
+            favorites: &mut s.favorites,
+        };
+        let done = show_similar(ui, &mut s.similar, drawn, &mut s.viewer, s.selected.as_deref(), 200.0);
+        s.clicked = done.clicked.or(s.clicked.take());
+        s.back |= done.back;
+    }
+
+    /// Where the pictures are on screen, in the order they're drawn.
+    fn pictures(rig: &Rig<Page>) -> Vec<egui::Rect> {
+        let picture = |c: &egui::epaint::ClippedShape| match &c.shape {
+            // (Not the header's icons.)
+            egui::Shape::Rect(r) if r.brush.is_some() && r.rect.height() > 60.0 => Some(r.rect),
+            _ => None,
+        };
+        rig.shapes.iter().filter_map(picture).collect()
+    }
+
+    /// Similar images in the gallery: the one they're like in the middle on
+    /// top, a line, then the others as tiles, the most alike first. A click on
+    /// one opens it, and Back is there however far down it's scrolled.
+    #[test]
+    fn similar_images_are_under_the_one_they_are_like() {
+        let dir = std::env::temp_dir().join(format!("clarity_gallery_similar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths: Vec<PathBuf> = (0..14).map(|i| dir.join(format!("{i:02}.png"))).collect();
+        for (i, p) in paths.iter().enumerate() {
+            let (w, h) = if i % 3 == 0 { (60, 80) } else { (60, 60) };
+            image::RgbImage::from_pixel(w, h, image::Rgb([i as u8 * 9, 90, 90])).save(p).unwrap();
+        }
+        let found: Vec<(&PathBuf, f32)> =
+            paths[1..].iter().enumerate().map(|(i, p)| (p, 0.98 - i as f32 / 100.0)).collect();
+        let page = Page {
+            fonts: false,
+            similar: Similar::stand_in(&paths[0], &found, Place { folder: None, gallery: true }),
+            selected: Some(paths[2].clone()),
+            thumbs: ImageCache::new(128, 400, false, 2),
+            viewer: ImageCache::new(1024, 8, true, 1),
+            video_thumbs: crate::video::VideoThumbs::new(),
+            video_previews: crate::video::VideoPreviews::new(),
+            favorites: crate::favorites::Favorites::load(),
+            clicked: None,
+            back: false,
+        };
+        let mut rig = Rig::new(page, scene);
+        crate::install_fallback_fonts(&rig.ctx);
+        rig.state.fonts = true;
+        rig.screen = egui::vec2(700.0, 800.0);
+        let wait = |rig: &mut Rig<Page>| {
+            for _ in 0..60 {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                rig.frame(vec![]);
+            }
+            rig.idle();
+        };
+        wait(&mut rig);
+
+        assert_eq!(rig.texts("Similar images").len(), 1);
+        assert_eq!(rig.texts("13 found, most alike first").len(), 1);
+        let seen = pictures(&rig);
+        let (top, tiles) = seen.split_first().unwrap();
+        assert!((top.center().x - 350.0).abs() < 7.0, "in the middle: {top:?}");
+        assert!((top.height() / top.width() - 80.0 / 60.0).abs() < 0.02 && top.height() > 300.0, "whole: {top:?}");
+        // Three to a row, all below it, with the line between.
+        let line = rig.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::LineSegment { points, .. } if points[1].x - points[0].x > 600.0 => Some(points[0].y),
+            _ => None,
+        });
+        let line = line.expect("a line");
+        assert!(top.bottom() < line && tiles.iter().all(|t| t.top() > line && t.width() < 230.0), "{line} {seen:?}");
+        let mut first: Vec<_> = tiles.iter().filter(|t| (t.top() - tiles[0].top()).abs() < 1.0).collect();
+        first.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert_eq!(first.len(), 3);
+
+        // The first row holds the three most alike, from the left. (There
+        // first: moving while pressing would drag the page along.)
+        let click = |rig: &mut Rig<Page>, at: egui::Pos2| {
+            rig.frame(vec![egui::Event::PointerMoved(at)]);
+            rig.click(at);
+        };
+        for (n, tile) in first.iter().enumerate() {
+            click(&mut rig, tile.center());
+            assert_eq!(rig.state.clicked.take().as_ref(), Some(&paths[n + 1]));
+            rig.idle();
+        }
+        click(&mut rig, top.center());
+        assert_eq!(rig.state.clicked.take().as_ref(), Some(&paths[0]));
+        // The selected one has the ring.
+        let ring = rig.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r) if r.stroke.width == 3.0 => Some(r.rect),
+            _ => None,
+        });
+        assert!((ring.expect("a ring").center() - first[1].center()).length() < 1.0, "{ring:?}");
+
+        for _ in 0..30 {
+            rig.frame(vec![
+                egui::Event::PointerMoved(egui::pos2(350.0, 500.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -200.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        wait(&mut rig);
+        let last = pictures(&rig).iter().map(|r| r.bottom()).fold(0.0, f32::max);
+        assert!(last < 800.0 && last > 700.0, "the end of the list is in reach: {last}");
+        click(&mut rig, egui::pos2(12.0 + 16.0, 4.0 + 16.0));
+        assert!(rig.state.back && rig.state.clicked.is_none());
+
+        // With nothing found it says so.
+        rig.state.similar = Similar::stand_in(&paths[0], &[], Place { folder: None, gallery: true });
+        wait(&mut rig);
+        assert_eq!(pictures(&rig).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

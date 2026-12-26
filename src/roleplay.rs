@@ -37,6 +37,10 @@
 //! the user edits the persona and the traits too. Switched off per character
 //! (`own_growth`), nothing is asked for and a stray line is just hidden.
 //!
+//! With Advanced mode on it has the run of the app, too: it makes pictures
+//! with Krea 2 (`MAKE_IMAGE: …`) and changes the app's settings when the user
+//! wants something fixed (`APP_SETTING: …`) — src/roleplay/advanced.rs.
+//!
 //! The character itself (names, persona, on/off) persists to a JSON sidecar
 //! in the models dir. On Windows it is **encrypted at rest** (src/secret.rs —
 //! DPAPI, tied to the user account); on macOS/Linux it is only obfuscated (a
@@ -46,6 +50,9 @@
 //! into the role-play memory store on first load ([`migrate_diary`]).
 
 use crate::memory::{MemoryKind, MemoryStore};
+
+pub mod advanced;
+pub mod app_settings;
 
 /// The marker the model is told to prefix memory lines with.
 pub const MEMORY_TAG: &str = "MEMORY:";
@@ -70,7 +77,8 @@ pub const PERSONA_ADD_TAG: &str = "PERSONA_ADD:";
 pub const PERSONA_EDIT_TAG: &str = "PERSONA_EDIT:";
 /// A part of its persona that's no longer true: `PERSONA_GONE: [P3]`.
 pub const PERSONA_GONE_TAG: &str = "PERSONA_GONE:";
-/// Every control-line prefix (hidden from the visible reply).
+/// Every control-line prefix (hidden from the visible reply) but Advanced
+/// mode's (`advanced::take_out`).
 const TAGS: [&str; 11] = [
     MEMORY_TAG,
     KEEP_IMAGE_TAG,
@@ -243,7 +251,7 @@ pub struct Memory {
 /// Persistent role-play state, owned by `LlmState` and saved to
 /// `models_root()/ai_chat_roleplay.json` on every change. (A field missing
 /// from an older file takes its value from `Default` — the switches below
-/// are on there.)
+/// are on there, but for `advanced` and `pictures`.)
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RoleplayState {
@@ -270,6 +278,12 @@ pub struct RoleplayState {
     /// A model that thinks before answering thinks as the character — its
     /// inner voice, first person — rather than in notes about the chat.
     pub thoughts_in_character: bool,
+    /// Advanced mode: the character changes the app's settings for the user,
+    /// and may be given Krea 2 (src/roleplay/advanced.rs).
+    pub advanced: bool,
+    /// ...and it has been: with Advanced mode on, the Krea 2 switch in the
+    /// chat's Tools menu is this. Only the user flips it.
+    pub pictures: bool,
     /// The old diary. Empty once [`migrate_diary`] has moved it into the
     /// role-play memory store.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -295,6 +309,8 @@ impl Default for RoleplayState {
             persona_history: Vec::new(),
             real_time: true,
             thoughts_in_character: true,
+            advanced: false,
+            pictures: false,
             memories: Vec::new(),
             load_failed: false,
         }
@@ -1057,13 +1073,19 @@ pub struct Directives {
     /// Traits gained or dropped and persona parts added, rewritten or
     /// removed, in reply order.
     pub growth: Vec<GrowthLine>,
+    /// What it asked of the app (Advanced mode).
+    pub advanced: advanced::Lines,
 }
 
 /// Pull all control lines (`MEMORY:` / `KEEP_IMAGE:` / `SHOW_IMAGE:`, the
-/// goal lines and the growth lines) out of a finished reply, returning them and removing them
-/// from the visible text.
+/// goal lines, the growth lines and Advanced mode's) out of a finished
+/// reply, returning them and removing them from the visible text.
 pub fn extract_directives(reply: &mut String) -> Directives {
-    let mut d = Directives::default();
+    let (rest, lines) = advanced::take_out(reply);
+    let mut d = Directives { advanced: lines, ..Default::default() };
+    if rest != *reply {
+        *reply = rest.trim_end().to_string();
+    }
     if !TAGS.iter().any(|t| reply.contains(t)) {
         return d;
     }
@@ -1120,8 +1142,9 @@ pub fn extract_directives(reply: &mut String) -> Directives {
 /// Hide control lines while a reply is still streaming (they're removed for
 /// real when the reply finishes).
 pub fn strip_memory_lines(text: &str) -> String {
+    let text = advanced::take_out(text).0;
     if !TAGS.iter().any(|t| text.contains(t)) {
-        return text.to_string();
+        return text;
     }
     text.lines()
         .filter(|l| {

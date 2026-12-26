@@ -664,6 +664,19 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
                     }
                 },
             );
+            row_sep(ui);
+            let what = if cfg!(not(target_os = "macos")) {
+                "Lets the character look through the app's settings and change them for you, with Undo. It can make pictures too, once you turn on Krea 2 prompts in the chat's Tools."
+            } else {
+                "Lets the character look through the app's settings and change them for you. Every change can be undone."
+            };
+            switch_row(ui, "Advanced mode", Some(what), |ui| {
+                if switch(ui, &mut rp.advanced).changed() {
+                    // (Krea 2 is the character's only when it's asked for.)
+                    rp.pictures = false;
+                    rp.save();
+                }
+            });
         });
     });
 

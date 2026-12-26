@@ -1,6 +1,6 @@
 [package]
 name = "Clarity_TagFlow"
-version = "6.2.19-beta"
+version = "6.2.19"
 edition = "2024"
 license = "MIT"
 
@@ -47,6 +47,12 @@ suppaftp = { version = "10", default-features = false, features = ["native-tls"]
 # ONNX Runtime bindings for AI tagging inference. download-binaries (default)
 # fetches a prebuilt ORT at build time; copy-dylibs stages the DLL next to the exe.
 ort = "2.0.0-rc.12"
+# Similar images (src/similar.rs): fastembed turns a picture into a vector with
+# CLIP, on the same ONNX Runtime as the taggers. PINNED: every fastembed asks
+# for one exact ort release, and 5.17.3 is the last on rc.12 (5.17.4 moves to
+# rc.13, 7.1.2 to rc.15), so raise the two together. Default features off: its
+# model comes through the app's own Model Manager, not hf-hub.
+fastembed = { version = "=5.17.3", default-features = false, features = ["image-models"] }
 # Per-user data dir for downloaded models (writable even when installed read-only).
 dirs = "6.0.0"
 # Embedded VLC playback — needs the VLC SDK + VLC_LIB_DIR (see .cargo/config.toml).

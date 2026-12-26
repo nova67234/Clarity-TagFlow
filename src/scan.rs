@@ -16,6 +16,11 @@
 //! corrupt) over one list of every file that needs a look: corrupt ones,
 //! moved duplicates, and images it couldn't check. Copy list and Start Scan
 //! sit at the bottom.
+//!
+//! With Settings → Files & Safety → Advanced settings on, a second tab turns
+//! videos into images (src/scan/frames.rs).
+
+mod frames;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,9 +168,23 @@ impl FindingStatus {
     }
 }
 
+/// The window's two tabs. The second is there with Advanced settings on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Tab {
+    #[default]
+    Scan,
+    Frames,
+}
+
 /// UI + runtime state for the Deep Scan window. Lives on `ViewerApp`.
 pub struct ScanState {
     pub open: bool,
+    tab: Tab,
+    /// The Video frames tab.
+    frames: frames::Frames,
+    /// A folder of a video's images to show in the browser (taken by
+    /// `main.rs` each frame).
+    pub show_folder: Option<PathBuf>,
     input_dir: String,
     scan_duplicates: bool,
 
@@ -216,6 +235,9 @@ impl Default for ScanState {
     fn default() -> Self {
         Self {
             open: false,
+            tab: Tab::Scan,
+            frames: frames::Frames::default(),
+            show_folder: None,
             input_dir: String::new(),
             scan_duplicates: true,
             findings: Vec::new(),
@@ -244,8 +266,10 @@ impl Default for ScanState {
 
 impl ScanState {
     /// Open the window under `anchor` (the Find Issues button's bottom-right),
-    /// pre-filling the folder with the currently-open one.
-    pub fn open_with(&mut self, folder: Option<&Path>, anchor: Option<egui::Pos2>) {
+    /// pre-filling the folder with the currently-open one, and the video with
+    /// the one `showing` in the viewer.
+    pub fn open_with(&mut self, folder: Option<&Path>, showing: Option<&Path>, anchor: Option<egui::Pos2>) {
+        self.frames.opened(showing);
         self.open = true;
         self.just_opened = true;
         self.anchor_pos = anchor;
@@ -364,10 +388,16 @@ struct Actions {
     list_h: f32,
 }
 
-/// Render the Deep Scan window when open. Drains worker messages and draws the UI.
-pub fn show(ctx: &egui::Context, state: &mut ScanState) {
+/// Render the Deep Scan window when open. Drains worker messages and draws the
+/// UI. `advanced` (the setting) adds the Video frames tab.
+pub fn show(ctx: &egui::Context, state: &mut ScanState, advanced: bool) {
     state.drain(ctx);
     fire_flash(state, ctx);
+    state.frames.drain(ctx);
+    state.frames.fire_flash(&state.input_dir, ctx);
+    if !advanced {
+        state.tab = Tab::Scan;
+    }
     // Minimised: keep draining (above) but don't draw the window.
     if !state.open {
         return;
@@ -408,10 +438,23 @@ pub fn show(ctx: &egui::Context, state: &mut ScanState) {
             crate::popup_drag_strip(ui, 30.0);
             ui.set_width(content_w);
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
-            if header(ui) {
+            if header(ui, state.tab) {
                 state.open = false;
             }
             ui.add_space(18.0);
+            if advanced {
+                let choices = [(Tab::Scan, "Scan"), (Tab::Frames, "Video frames")];
+                let w = (ui.available_width() - 6.0) / 2.0;
+                crate::settings::segmented(ui, "scan_tab", &mut state.tab, &choices, w);
+                ui.add_space(18.0);
+            }
+            if state.tab == Tab::Frames {
+                if let Some(dir) = frames::show(ui, &mut state.frames, &mut state.input_dir) {
+                    state.show_folder = Some(dir);
+                    state.open = false;
+                }
+                return;
+            }
             section_label(ui, "SCAN");
             ui.add_space(8.0);
             let submitted = scan_card(ui, state);
@@ -449,7 +492,7 @@ pub fn show(ctx: &egui::Context, state: &mut ScanState) {
 /// under the title's text, and the close button in the corner as Settings has
 /// it. True when that was clicked. (Clicking anywhere outside hides the
 /// window too; a running scan keeps going in the background.)
-fn header(ui: &mut egui::Ui) -> bool {
+fn header(ui: &mut egui::Ui, tab: Tab) -> bool {
     let icon = 17.0;
     let gap = 15.0;
     let mut close = false;
@@ -468,7 +511,11 @@ fn header(ui: &mut egui::Ui) -> bool {
     ui.add_space(5.0);
     ui.horizontal(|ui| {
         ui.add_space(icon + gap);
-        ui.label(RichText::new("Find corrupt images and exact duplicates.").color(MUTED()).size(12.5));
+        let about = match tab {
+            Tab::Scan => "Find corrupt images and exact duplicates.",
+            Tab::Frames => "Save every frame of a video as an image, in a folder next to it.",
+        };
+        ui.label(RichText::new(about).color(MUTED()).size(12.5));
     });
     close
 }
@@ -497,21 +544,20 @@ fn scan_card(ui: &mut egui::Ui, state: &mut ScanState) -> bool {
     let enabled = !state.running;
     let mut submitted = false;
     card(ui, |ui| {
-        let field = folder_pill(ui, &mut state.input_dir, enabled);
+        let field = path_pill(
+            ui,
+            "scan_folder_field",
+            "Choose folder\u{2026}",
+            "No folder selected",
+            &mut state.input_dir,
+            enabled,
+        );
         submitted = field.submitted;
         if field.changed {
             state.folder_error = None;
         }
-        if field.browse {
-            let mut dialog = rfd::FileDialog::new();
-            let current = Path::new(state.input_dir.trim());
-            if current.is_dir() {
-                dialog = dialog.set_directory(current);
-            }
-            if let Some(dir) = dialog.pick_folder() {
-                state.input_dir = dir.display().to_string();
-                state.folder_error = None;
-            }
+        if field.browse && pick_folder(&mut state.input_dir) {
+            state.folder_error = None;
         }
         if let Some(e) = &state.folder_error {
             ui.add_space(8.0);
@@ -544,12 +590,35 @@ struct FieldResult {
     browse: bool,
 }
 
-/// The folder as a pill: a folder icon, the path (editable — while it isn't
+/// The system's folder picker, starting at `folder`. True when one was
+/// chosen, now in `folder`.
+fn pick_folder(folder: &mut String) -> bool {
+    let mut dialog = rfd::FileDialog::new();
+    let current = Path::new(folder.trim());
+    if current.is_dir() {
+        dialog = dialog.set_directory(current);
+    }
+    let picked = dialog.pick_folder();
+    if let Some(dir) = &picked {
+        *folder = dir.display().to_string();
+    }
+    picked.is_some()
+}
+
+/// A path as a pill: a folder icon, the path (editable — while it isn't
 /// being edited it shows the end of a long path, the folder's own name), and
-/// "Choose folder…" at the end, which opens the system's folder picker.
-fn folder_pill(ui: &mut egui::Ui, text: &mut String, enabled: bool) -> FieldResult {
+/// `choose` ("Choose folder…") at the end, for the system's picker. `hint`
+/// stands in for an empty one.
+fn path_pill(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    choose: &str,
+    hint: &str,
+    text: &mut String,
+    enabled: bool,
+) -> FieldResult {
     let mut out = FieldResult::default();
-    let id = ui.make_persistent_id("scan_folder_field");
+    let id = ui.make_persistent_id(id_salt);
     let focused = ui.memory(|m| m.has_focus(id));
     let h = 40.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
@@ -563,9 +632,9 @@ fn folder_pill(ui: &mut egui::Ui, text: &mut String, enabled: bool) -> FieldResu
         .tint(if enabled { folder_tint } else { folder_tint.gamma_multiply(0.5) })
         .paint_at(ui, icon_rect);
 
-    // "Choose folder…", right-aligned in the pill.
+    // `choose`, right-aligned in the pill.
     let font = egui::FontId::proportional(12.0);
-    let choose = ui.painter().layout_no_wrap("Choose folder\u{2026}".to_string(), font, Color32::PLACEHOLDER);
+    let choose = ui.painter().layout_no_wrap(choose.to_string(), font, Color32::PLACEHOLDER);
     let choose_rect = egui::Rect::from_min_max(
         egui::pos2(rect.right() - 18.0 - choose.size().x - 8.0, rect.top()),
         egui::pos2(rect.right() - 8.0, rect.bottom()),
@@ -600,7 +669,7 @@ fn folder_pill(ui: &mut egui::Ui, text: &mut String, enabled: bool) -> FieldResu
                 // blue buttons), which made a typed path white on a light field.
                 .text_color(TEXT())
                 .vertical_align(egui::Align::Center)
-                .hint_text(RichText::new("No folder selected").color(MUTED()))
+                .hint_text(RichText::new(hint).color(MUTED()))
                 .desired_width(text_rect.width()),
         );
         out.changed = resp.changed();
@@ -1798,7 +1867,7 @@ pub(crate) fn sidecar_in_use(txt: &Path) -> bool {
 /// Symlinks (and Windows junctions) are neither followed nor listed: a file
 /// reached two ways counted as its own duplicate, and moving "the copy" moved
 /// the real file.
-fn gather_files(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn gather_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -2119,7 +2188,7 @@ mod tests {
         tx.send(Msg::Corrupt(PathBuf::from("/d/a.png"), "Empty file".into())).unwrap();
         drop(tx); // the worker panicked before its Done
         let mut state = ScanState { running: true, rx: Some(rx), ..Default::default() };
-        show(&ctx, &mut state);
+        show(&ctx, &mut state, false);
         assert!(!state.running && state.rx.is_none() && state.finished_tick);
         assert!(matches!(state.outcome, Some(Outcome::Failed(_))), "{:?}", state.outcome);
         assert_eq!(state.findings.len(), 1, "what it found before it died stays listed");
@@ -2129,7 +2198,7 @@ mod tests {
         tx.send(Msg::Done(Summary::default())).unwrap();
         drop(tx);
         let mut state = ScanState { running: true, rx: Some(rx), ..Default::default() };
-        show(&ctx, &mut state);
+        show(&ctx, &mut state, false);
         assert!(!state.running && matches!(state.outcome, Some(Outcome::Finished(_))), "{:?}", state.outcome);
     }
 
@@ -2353,7 +2422,7 @@ mod tests {
         }
         drop(tx);
         let mut state = ScanState { running: true, rx: Some(rx), root: dir.clone(), ..Default::default() };
-        show(&egui::Context::default(), &mut state);
+        show(&egui::Context::default(), &mut state, false);
         assert!(matches!(&state.outcome, Some(Outcome::Finished(s)) if s.corrupted == 1));
         assert_eq!(state.counts(), [Some(2), Some(1), Some(1)]);
         let rows: Vec<String> = state.findings.iter().map(|f| row_status(f).0).collect();

@@ -24,6 +24,8 @@ const ROW_GAP: f32 = 12.0;
 const CORNER: u8 = 12;
 /// Pixels of look-ahead above/below the viewport to decode tiles early.
 const PREFETCH_PX: f32 = 600.0;
+/// How long the list stays after a newly selected image.
+const FOLLOW_SECS: f64 = 1.5;
 /// Aspect ratio (h/w) assumed for a tile whose image hasn't decoded yet.
 const DEFAULT_ASPECT: f32 = 1.0;
 
@@ -220,6 +222,20 @@ fn thumbnail_list(
         prev != Some(selected_path.clone())
     });
 
+    // The list goes to a newly selected image, and stays after it for a
+    // moment: on the way to a far one, tiles load and change height, which
+    // moves where it is. A scroll by the user ends that.
+    let follow_id = ui.id().with("thumb_follow_until");
+    let now = ui.input(|i| i.time);
+    if selection_changed {
+        ui.data_mut(|d| d.insert_temp(follow_id, now + FOLLOW_SECS));
+    } else if ui.rect_contains_pointer(ui.max_rect())
+        && ui.input(|i| i.smooth_scroll_delta().y != 0.0 || i.pointer.any_down())
+    {
+        ui.data_mut(|d| d.remove_temp::<f64>(follow_id));
+    }
+    let following = ui.data(|d| d.get_temp::<f64>(follow_id)).is_some_and(|until| now < until);
+
     let mut scroll_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
     // A list change snaps to the top — but if the selection also changed (e.g. a
     // new folder selects its first image) let the scroll-to-selected below win.
@@ -268,7 +284,7 @@ fn thumbnail_list(
     let anchor_id = ui.id().with("thumb_scroll_anchor");
     let prev_anchor: Option<Anchor> = ui.data(|d| d.get_temp(anchor_id));
     if (!list_changed || keep_place)
-        && !selection_changed
+        && !following
         && let Some(anchor) = prev_anchor
         && let Some(row) = anchor.row_in(images, filtered)
         && (offsets[row] - anchor.offset).abs() > 0.5
@@ -298,9 +314,9 @@ fn thumbnail_list(
             let visible_min = viewport.min.y - PREFETCH_PX;
             let visible_max = viewport.max.y + PREFETCH_PX;
 
-            // If the selection changed this frame, scroll just enough to keep
-            // the selected tile within the viewport.
-            if selection_changed
+            // After a new selection, scroll just enough to have its tile
+            // within the viewport.
+            if following
                 && let Some(sel) = *selected
                     && let Some(row) = filtered.iter().position(|&i| i == sel) {
                         let (tw, th) = sizes[row];
@@ -396,6 +412,20 @@ pub(crate) fn tile_menu(
             }
         }
     });
+}
+
+impl TileAction {
+    /// The same for the image at `to(i)`: this one names it by its place in
+    /// another list. Nothing if it isn't there any more.
+    pub fn moved(self, to: impl Fn(usize) -> Option<usize>) -> TileAction {
+        match self {
+            TileAction::None => None,
+            TileAction::Delete(i) => to(i).map(TileAction::Delete),
+            TileAction::Move(i) => to(i).map(TileAction::Move),
+            TileAction::Send(i, key) => to(i).map(|i| TileAction::Send(i, key)),
+        }
+        .unwrap_or(TileAction::None)
+    }
 }
 
 /// The browser's scroll anchor: a tile on screen (the selected one, else the
@@ -629,5 +659,104 @@ fn fit(max_w: f32, max_h: f32, aspect: f32) -> (f32, f32) {
         (max_w, h_at_full_width) // limited by width (landscape / square)
     } else {
         (max_h / aspect, max_h) // limited by height (portrait)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slider::rig::Rig;
+
+    struct List {
+        images: Vec<PathBuf>,
+        selected: Option<usize>,
+        thumbs: ImageCache,
+        video_thumbs: crate::video::VideoThumbs,
+        video_previews: crate::video::VideoPreviews,
+        favorites: crate::favorites::Favorites,
+    }
+
+    fn scene(ui: &mut egui::Ui, l: &mut List) {
+        l.thumbs.begin_frame(ui.ctx());
+        let filtered: Vec<usize> = (0..l.images.len()).collect();
+        thumbnail_list(
+            ui,
+            &l.images,
+            &filtered,
+            &mut l.selected,
+            &mut l.thumbs,
+            &mut l.video_thumbs,
+            &mut l.video_previews,
+            &mut l.favorites,
+            400.0,
+            false,
+        );
+        l.thumbs.retain_visible();
+    }
+
+    /// Where the selected tile is on screen, if it was drawn at all.
+    fn ring(rig: &Rig<List>) -> Option<egui::Rect> {
+        rig.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Rect(r) if r.stroke.width == 3.0 => Some(r.rect),
+            _ => None,
+        })
+    }
+
+    /// Frames for as long as pictures take to load.
+    fn wait(rig: &mut Rig<List>) {
+        for _ in 0..90 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+            rig.frame(vec![]);
+        }
+    }
+
+    /// Selecting a picture far down the list, as a click on a similar image
+    /// does, ends with it in view, though every tile on the way there changes
+    /// its height as it loads. After that the list is the user's to scroll.
+    #[test]
+    fn a_far_selection_comes_into_view() {
+        let dir = std::env::temp_dir().join(format!("clarity_left_list_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let images: Vec<PathBuf> = (0..60).map(|i| dir.join(format!("{i:02}.png"))).collect();
+        for (i, p) in images.iter().enumerate() {
+            let (w, h) = if i % 3 == 0 { (60, 40) } else { (40, 60) };
+            image::RgbImage::from_pixel(w, h, image::Rgb([i as u8 * 4, 90, 90])).save(p).unwrap();
+        }
+        let state = List {
+            images,
+            selected: Some(0),
+            thumbs: ImageCache::new(128, 400, false, 2),
+            video_thumbs: crate::video::VideoThumbs::new(),
+            video_previews: crate::video::VideoPreviews::new(),
+            favorites: crate::favorites::Favorites::load(),
+        };
+        let mut rig = Rig::new(state, scene);
+        rig.screen = egui::vec2(300.0, 800.0);
+        wait(&mut rig);
+        for to in [44, 7, 59, 0] {
+            rig.state.selected = Some(to);
+            wait(&mut rig);
+            let at = ring(&rig).unwrap_or_else(|| panic!("{to} isn't on screen"));
+            assert!(at.top() >= -1.0 && at.bottom() <= 801.0, "{to} is at {at:?}");
+        }
+
+        // Scrolled away from, it stays away.
+        rig.state.selected = Some(30);
+        rig.frame(vec![]);
+        for _ in 0..20 {
+            rig.frame(vec![
+                egui::Event::PointerMoved(egui::pos2(150.0, 400.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -200.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        wait(&mut rig);
+        assert!(ring(&rig).is_none_or(|at| at.bottom() < 0.0), "{:?}", ring(&rig));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

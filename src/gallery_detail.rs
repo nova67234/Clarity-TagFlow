@@ -323,12 +323,15 @@ pub enum DetailAction {
     Move(PathBuf),
     /// Delete this image.
     Delete(PathBuf),
+    /// Show the images like this one, in the gallery.
+    Similar(PathBuf),
     /// A viewer right-click action (favorite / crop / copy / remove-bg) for `path`,
     /// applied by the app exactly like the centre viewer's.
     Viewer(crate::zoom::ViewerAction, PathBuf),
 }
 
 /// Render the popup when open. Returns an action for the app to apply.
+/// `similar`: an image has the button that finds others like it.
 pub fn show(
     ctx: &egui::Context,
     popup: &mut DetailPopup,
@@ -336,6 +339,7 @@ pub fn show(
     civitai: &mut crate::civitai::CivitaiState,
     favorites: &mut crate::favorites::Favorites,
     confirm_before_delete: &mut bool,
+    similar: bool,
 ) -> DetailAction {
     if !popup.open {
         // Release a playing clip once the popup is gone (stops VLC, frees the file).
@@ -422,7 +426,12 @@ pub fn show(
                             draw_video(ui, popup, &path);
                         } else {
                             let is_fav = favorites.is_favorite(&path);
-                            let va = draw_image(ui, &mut popup.zoom, viewer, &path, is_fav);
+                            let (va, find) = draw_image(ui, &mut popup.zoom, viewer, &path, is_fav, similar);
+                            if find {
+                                // The gallery behind the popup shows them.
+                                action = DetailAction::Similar(path.clone());
+                                want_close = true;
+                            }
                             if !matches!(va, crate::zoom::ViewerAction::None) {
                                 action = DetailAction::Viewer(va, path.clone());
                             }
@@ -500,7 +509,7 @@ pub fn show(
             popup.view = PopupView::Details;
             popup.showing_meta = false;
             want_close = false;
-            if matches!(action, DetailAction::Move(_)) {
+            if matches!(action, DetailAction::Move(_) | DetailAction::Similar(_)) {
                 action = DetailAction::None;
             }
         }
@@ -937,16 +946,23 @@ fn draw_image(
     viewer: &mut ImageCache,
     path: &Path,
     is_fav: bool,
-) -> crate::zoom::ViewerAction {
+    similar: bool,
+) -> (crate::zoom::ViewerAction, bool) {
     let rect = ui.available_rect_before_wrap();
 
     let now = ui.input(|i| i.time);
     match viewer.request(path, now) {
-        Cached::Ready(tex) | Cached::Animated(tex) => zoom.show(ui, &tex, path, is_fav),
+        Cached::Ready(tex) | Cached::Animated(tex) => {
+            let action = zoom.show(ui, &tex, path, is_fav);
+            // In the bottom left corner of the image, as much of it as shows.
+            let at = crate::similar::corner(zoom.seen(rect), rect);
+            let find = similar && !zoom.is_busy() && crate::similar::button(ui, at, false);
+            (action, find)
+        }
         Cached::Loading => {
             let sp = egui::Rect::from_center_size(rect.center(), egui::vec2(36.0, 36.0));
             egui::Spinner::new().color(MUTED()).paint_at(ui, sp);
-            crate::zoom::ViewerAction::None
+            (crate::zoom::ViewerAction::None, false)
         }
         Cached::Failed => {
             ui.painter().text(
@@ -956,8 +972,97 @@ fn draw_image(
                 egui::FontId::proportional(14.0),
                 MUTED(),
             );
-            crate::zoom::ViewerAction::None
+            (crate::zoom::ViewerAction::None, false)
         }
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slider::rig::Rig;
+
+    struct Open {
+        fonts: bool,
+        popup: DetailPopup,
+        viewer: ImageCache,
+        civitai: crate::civitai::CivitaiState,
+        favorites: crate::favorites::Favorites,
+        confirm: bool,
+        similar: bool,
+        asked: Option<PathBuf>,
+    }
+
+    fn scene(ui: &mut egui::Ui, s: &mut Open) {
+        if !s.fonts {
+            return;
+        }
+        s.viewer.begin_frame(ui.ctx());
+        let (popup, viewer) = (&mut s.popup, &mut s.viewer);
+        let action =
+            show(ui.ctx(), popup, viewer, &mut s.civitai, &mut s.favorites, &mut s.confirm, s.similar);
+        if let DetailAction::Similar(path) = action {
+            s.asked = Some(path);
+        }
+    }
+
+    /// The middle of the button that finds similar images, and the image.
+    fn button(rig: &Rig<Open>) -> (Option<egui::Pos2>, egui::Rect) {
+        let circle = |c: &egui::epaint::ClippedShape| match &c.shape {
+            egui::Shape::Circle(c) if c.radius == 18.0 => Some(c.center),
+            _ => None,
+        };
+        let picture = |c: &egui::epaint::ClippedShape| match &c.shape {
+            egui::Shape::Rect(r) if r.brush.is_some() && r.rect.height() > 100.0 => Some(r.rect),
+            _ => None,
+        };
+        (rig.shapes.iter().find_map(circle), rig.shapes.iter().find_map(picture).expect("the image"))
+    }
+
+    /// With Advanced settings on, the image has a button in its own bottom
+    /// left corner, whatever its shape; it asks for similar images and puts the
+    /// popup away, for the gallery to show them.
+    #[test]
+    fn the_image_has_a_button_for_similar_ones() {
+        let dir = std::env::temp_dir().join(format!("clarity_detail_similar_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Open {
+            fonts: false,
+            popup: DetailPopup::default(),
+            viewer: ImageCache::new(1024, 8, true, 1),
+            civitai: Default::default(),
+            favorites: crate::favorites::Favorites::load(),
+            confirm: true,
+            similar: false,
+            asked: None,
+        };
+        let mut rig = Rig::new(state, scene);
+        crate::install_fallback_fonts(&rig.ctx);
+        rig.state.fonts = true;
+        rig.screen = egui::vec2(1200.0, 800.0);
+        for (name, w, h) in [("tall.png", 100, 300), ("wide.png", 300, 100)] {
+            let path = dir.join(name);
+            image::RgbImage::from_pixel(w, h, image::Rgb([200, 90, 90])).save(&path).unwrap();
+            rig.state.similar = false;
+            let ctx = rig.ctx.clone();
+            rig.state.popup.open_for(&path, &ctx);
+            for _ in 0..60 {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                rig.frame(vec![]);
+            }
+            assert_eq!(button(&rig).0, None, "off with the setting");
+
+            rig.state.similar = true;
+            rig.idle();
+            let (at, image) = button(&rig);
+            let at = at.expect("the button");
+            assert!((at - image.left_bottom() - egui::vec2(28.0, -28.0)).length() < 1.0, "{name}: {at:?} on {image:?}");
+            rig.click(at);
+            assert_eq!(rig.state.asked.take(), Some(path));
+            assert!(!rig.state.popup.open);
+            rig.idle();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

@@ -121,6 +121,8 @@ mod detect;
 mod dictate;
 mod emoji;
 mod favorites;
+// Videos into images (Find Issues, with Settings → Advanced settings on).
+mod frames;
 mod ftp;
 mod image_cache;
 mod danbooru;
@@ -164,6 +166,8 @@ mod scan;
 mod sd_metadata;
 mod secret;
 mod settings;
+// Similar images: the viewer's corner button, with Advanced settings on.
+mod similar;
 mod slider;
 mod spellcheck;
 mod splash;
@@ -462,6 +466,8 @@ struct ViewerApp {
 
     /// Zoom + pan state for the centre image viewer (resets per selection).
     zoom: zoom::ZoomState,
+    /// Similar images: the strip under the viewer.
+    similar: similar::Similar,
 
     /// Interactive 3D viewer shown in the centre when the Pixal3D view is active
     /// (displays the generated GLB instead of the selected image).
@@ -495,6 +501,9 @@ struct ViewerApp {
     /// rescan): the browser and the gallery keep their place instead of
     /// starting again at the top as for a new list.
     keep_list_place: bool,
+    /// When Krea 2 was last looked at for role play's Advanced mode.
+    #[cfg(not(target_os = "macos"))]
+    krea2_looked_at: Option<std::time::Instant>,
 }
 
 impl Default for ViewerApp {
@@ -546,6 +555,7 @@ impl Default for ViewerApp {
             pending_tile_delete: None,
             tile_delete_skip: false,
             zoom: zoom::ZoomState::default(),
+            similar: similar::Similar::default(),
             #[cfg(not(target_os = "macos"))]
             scene3d: scene3d::Scene3D::new(),
             bg_job: None,
@@ -558,6 +568,8 @@ impl Default for ViewerApp {
             live_listing: None,
             live_kept: None,
             keep_list_place: false,
+            #[cfg(not(target_os = "macos"))]
+            krea2_looked_at: None,
         }
     }
 }
@@ -1091,6 +1103,7 @@ impl ViewerApp {
                     && !self.right_state.generating();
                 #[cfg(not(target_os = "macos"))]
                 llm::image_model_steps_aside(turns);
+                roleplay::advanced::refresh(&mut self.llm, &mut self.settings);
                 let sent = if let Some(image) = attached {
                     self.llm.assistant_send_with(&text, image, scene, ctx)
                 } else if shown || auto_show {
@@ -1299,6 +1312,121 @@ impl ViewerApp {
                 self.favorites.set_ai_opinion(&image, like);
             }
         }
+    }
+
+    /// Role play's Advanced mode (src/roleplay/advanced.rs), each frame: the
+    /// settings the character changed or the user undid, and its pictures.
+    fn advanced_mode(&mut self, ctx: &egui::Context) {
+        // (Before too: a reply written again has had its changes taken back
+        // earlier this frame.)
+        self.sync_advanced_mode();
+        roleplay::advanced::carry_out(&mut self.llm, &mut self.settings);
+        self.sync_advanced_mode();
+        #[cfg(not(target_os = "macos"))]
+        self.character_pictures(ctx);
+        #[cfg(target_os = "macos")]
+        let _ = ctx;
+    }
+
+    /// Two of the places the character's settings live in keep a copy of
+    /// their own: the Tag Manager, which hands its copy back when it's drawn
+    /// (`sync_tag_manager_settings`), and the Krea 2 view.
+    fn sync_advanced_mode(&mut self) {
+        if self.tag_manager.settings != self.settings.tag_manager {
+            self.tag_manager.settings = self.settings.tag_manager.clone();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let (krea2, own) = (&mut self.right_state.krea2, &mut self.llm.advanced);
+            if own.picture_settings != own.view_had
+                && let Some(new) = own.picture_settings
+            {
+                krea2.set_picture_settings(new);
+            }
+            own.view_had = Some(krea2.picture_settings());
+            own.picture_settings = own.view_had;
+        }
+    }
+
+    /// The character's pictures: the one being made, or the next to make.
+    #[cfg(not(target_os = "macos"))]
+    fn character_pictures(&mut self, ctx: &egui::Context) {
+        use roleplay::advanced::{self, PictureState};
+        if let Some(id) = self.llm.advanced.making {
+            let krea2 = &mut self.right_state.krea2;
+            krea2.take_in(ctx);
+            // Stopped by the user, or its reply is gone.
+            if std::mem::take(&mut self.llm.advanced.stop) || !advanced::wanted(&self.llm, id) {
+                krea2.stop_run();
+            }
+            let state = if krea2.busy() {
+                PictureState::Making(krea2.status().to_string())
+            } else {
+                self.llm.advanced.making = None;
+                // (A message waiting for this goes next frame.)
+                if std::mem::take(&mut self.llm.advanced.has_the_card) {
+                    llm::image_model_steps_aside(true);
+                }
+                ctx.request_repaint();
+                match krea2.run_output() {
+                    Some(file) => PictureState::Ready(file.to_path_buf()),
+                    None if krea2.was_stopped() => PictureState::Stopped,
+                    None => PictureState::Failed(krea2.status().to_string()),
+                }
+            };
+            advanced::set_picture(&mut self.llm, id, state);
+            return;
+        }
+
+        let on = self.settings.ai_chat && self.llm.roleplay.enabled && self.llm.roleplay.advanced;
+        // Whether it could make one, for what it's told: looked at now and
+        // then (it reads the disk).
+        if on && self.krea2_looked_at.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
+            self.krea2_looked_at = Some(std::time::Instant::now());
+            self.llm.advanced.no_pictures = self.right_state.krea2.no_pictures(ctx);
+        }
+        // The chat model and Krea 2 take turns on this PC's graphics card,
+        // as they do for the work assistant — not when either runs on a Link
+        // host.
+        let chat_here = link::remote_chat().is_none();
+        let turns = |settings: &settings::Settings| {
+            chat_here && link::remote_gen(false).is_none() && (settings.ai_assistant_swap || generate::amd_takes_turns())
+        };
+        if !self.llm.advanced.picture_waits() {
+            // The next message loads the chat model again: Krea 2, idle by
+            // now, goes first.
+            if on && !self.llm.running && !llm::worker_loaded() {
+                llm::image_model_steps_aside(turns(&self.settings) && !self.right_state.generating());
+            }
+            return;
+        }
+        let turns = turns(&self.settings);
+        // Another run is going, or a reply is being written by the model
+        // that would have to go.
+        if self.right_state.krea2.busy() || (turns && self.llm.running) {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            return;
+        }
+        let Some((id, (shape, prompt))) =
+            self.llm.advanced.next_picture().and_then(|id| Some((id, advanced::picture_of(&self.llm, id)?)))
+        else {
+            return;
+        };
+        // (Before the run starts, which waits for the chat model to be gone.)
+        if turns {
+            self.llm.step_aside();
+        }
+        let state = match self.right_state.krea2.character_picture(&prompt, shape, ctx) {
+            Ok(()) => {
+                self.llm.advanced.making = Some(id);
+                self.llm.advanced.has_the_card = turns;
+                self.llm.advanced.stop = false;
+                PictureState::Making(String::new())
+            }
+            Err(why) => PictureState::Failed(why),
+        };
+        advanced::set_picture(&mut self.llm, id, state);
+        ctx.request_repaint();
     }
 
     /// Arrow-key navigation through what the browser actually shows — the
@@ -1687,6 +1815,7 @@ impl ViewerApp {
         let removed = self.images.remove(idx);
         // Whatever is created at this path later is hashed afresh.
         self.favorites.forget(&removed);
+        self.similar.forget(&removed);
         // Under LTX/Wan the folder images shown are copies of the stashed
         // folder list: drop it there too, or it reappears on the next refresh
         // and when the view closes.
@@ -2047,6 +2176,7 @@ impl ViewerApp {
         }
         for p in &merged.removed {
             self.tag_search_cache.remove(p);
+            self.similar.forget(p);
         }
         self.images = merged.images;
         self.selected = keep.and_then(|k| self.images.iter().position(|p| *p == k));
@@ -2202,6 +2332,109 @@ impl ViewerApp {
         }
     }
 
+    /// The strip of similar images under the viewer, while there is one. A
+    /// click on one shows it.
+    fn similar_strip(&mut self, ui: &mut egui::Ui) {
+        if !self.settings.advanced_tools {
+            self.similar.close();
+        }
+        self.similar.tick(&self.similar_place(), self.settings.similar_model, ui.ctx());
+        let Some(showing) = self.selected.and_then(|i| self.images.get(i)).cloned() else {
+            self.similar.close();
+            return;
+        };
+        if !self.similar.is_open() {
+            return;
+        }
+        let picked = egui::Panel::bottom("similar_strip")
+            .resizable(false)
+            .show_separator_line(false)
+            .exact_size(similar::STRIP_H + 24.0)
+            .frame(egui::Frame::new().fill(BG()).inner_margin(Margin { left: 10, right: 10, top: 0, bottom: 10 }))
+            .show_inside(ui, |ui| {
+                card_frame(16)
+                    .inner_margin(Margin { left: 14, right: 12, top: 8, bottom: 4 })
+                    .show(ui, |ui| self.similar.strip(ui, &mut self.thumbs, &showing))
+                    .inner
+            })
+            .inner;
+        if let Some(i) = picked.and_then(|p| self.images.iter().position(|q| *q == p)) {
+            self.selected = Some(i);
+        }
+    }
+
+    /// Text to Image's info button on the picture on show, and the card it
+    /// opens over it: how the picture was made. True while that covers it.
+    fn made_card(&mut self, ui: &mut egui::Ui, viewer: egui::Rect, path: &std::path::Path) -> bool {
+        #[cfg(not(target_os = "macos"))]
+        if self.settings.advanced_tools
+            && self.flux_active
+            && let Some(state) = self.right_state.text_to_image()
+        {
+            return generate::show_made(ui, state, self.zoom.outline(viewer), viewer, path);
+        }
+        let _ = (ui, viewer, path);
+        false
+    }
+
+    /// The button that looks for them, in the bottom left corner of the image
+    /// (`seen`: what shows of it in the `viewer`).
+    fn similar_button(&mut self, ui: &mut egui::Ui, viewer: egui::Rect, seen: egui::Rect, path: &std::path::Path) {
+        let at = similar::corner(seen, viewer);
+        if self.settings.advanced_tools && similar::button(ui, at, self.similar.is_about(path)) {
+            self.similar.pressed(path, &self.images, self.similar_place(), ui.ctx());
+        }
+    }
+
+    /// Where similar images looked for now would be on show.
+    fn similar_place(&self) -> similar::Place {
+        similar::Place {
+            folder: self.current_folder.clone(),
+            gallery: self.settings.layout == settings::Layout::Gallery,
+        }
+    }
+
+    /// The gallery showing similar images. As from `gallery::show`: the image
+    /// that was clicked, and what a tile's right-click menu asked for.
+    fn gallery_similar(&mut self, ui: &mut egui::Ui) -> (Option<usize>, left_browser::TileAction) {
+        if self.keep_list_place {
+            gallery::keep_place(ui.ctx(), &self.images, &self.filtered);
+        }
+        let drawn = gallery::Drawn {
+            thumbs: &mut self.thumbs,
+            video_thumbs: &mut self.video_thumbs,
+            video_previews: &mut self.video_previews,
+            favorites: &mut self.favorites,
+        };
+        let selected = self.selected.and_then(|i| self.images.get(i));
+        let size = self.settings.thumbnail_size;
+        let done =
+            gallery::show_similar(ui, &mut self.similar, drawn, &mut self.viewer, selected.map(PathBuf::as_path), size);
+        // Both name images among the ones shown: where they are in the list.
+        let place = |path: &PathBuf| self.images.iter().position(|p| p == path);
+        let action = done.action.unwrap_or(left_browser::TileAction::None);
+        let action = action.moved(|k| self.similar.images().nth(k).and_then(|(p, _)| place(p)));
+        let clicked = done.clicked.as_ref().and_then(place);
+        if done.back {
+            self.similar.back(ui.ctx());
+        }
+        (clicked, action)
+    }
+
+    /// An arrow key while the gallery shows similar images: the one before or
+    /// after among those. False if there's none to go to.
+    fn step_similar(&mut self, delta: i32) -> bool {
+        let shown: Vec<usize> =
+            self.similar.images().filter_map(|(path, _)| self.images.iter().position(|p| p == path)).collect();
+        if shown.is_empty() {
+            return false;
+        }
+        let at = self.selected.and_then(|s| shown.iter().position(|&i| i == s));
+        let to = at.map_or(0, |at| (at as i32 + delta).rem_euclid(shown.len() as i32) as usize);
+        self.selected = Some(shown[to]);
+        true
+    }
+
     // ---- Center: the image display ------------------------------------
     fn center(&mut self, ui: &mut egui::Ui) {
         // Remember the centre-panel rect so overlays (e.g. the background-removal
@@ -2235,6 +2468,7 @@ impl ViewerApp {
             self.last_video_path = None;
         }
 
+        self.similar_strip(ui);
         egui::CentralPanel::default()
             // Match the side panels' margins (top: 0) so the viewer rises to the
             // top bar and is the same height as the left/right panels.
@@ -2365,11 +2599,17 @@ impl ViewerApp {
                         } else {
                             tex
                         };
+                        let viewer = ui.available_rect_before_wrap();
                         let action = self.zoom.show(ui, &tex, &path, is_fav);
                         self.handle_viewer_action(action, &path, ui.ctx());
+                        if !self.zoom.is_busy() && !self.made_card(ui, viewer, &path) {
+                            self.similar_button(ui, viewer, self.zoom.seen(viewer), &path);
+                        }
                     }
                     image_cache::Cached::Animated(frame) => {
+                        let viewer = ui.available_rect_before_wrap();
                         show_fitted(ui, &frame, false);
+                        self.similar_button(ui, viewer, fitted(viewer, &frame), &path);
                         // Keep playing the GIF, but cap to ~60 Hz instead of
                         // repainting (and relaying out the whole app) as fast as
                         // the monitor allows — GIFs top out at 50 fps, so this is
@@ -2551,7 +2791,11 @@ impl eframe::App for ViewerApp {
             }
         });
         if delta != 0 && !typing {
-            self.step_selection(delta);
+            // Through the similar images, where the gallery shows those.
+            let similar = self.settings.layout == settings::Layout::Gallery && self.similar.is_open();
+            if !(similar && self.step_similar(delta)) {
+                self.step_selection(delta);
+            }
             // In the Gallery layout the arrow keys also page the open detail
             // popup to the newly selected image (it loads its content once on
             // open, so it must be re-pointed explicitly).
@@ -2586,8 +2830,9 @@ impl eframe::App for ViewerApp {
             top_bar::TopBarAction::OpenSettings => self.settings.open = !self.settings.open,
             top_bar::TopBarAction::CreateBackup => self.start_backup(),
             top_bar::TopBarAction::FindIssues(pos) => {
+                let showing = self.selected.and_then(|i| self.images.get(i)).cloned();
                 self.scan
-                    .open_with(self.current_folder.as_deref(), Some(pos));
+                    .open_with(self.current_folder.as_deref(), showing.as_deref(), Some(pos));
             }
             top_bar::TopBarAction::None => {}
         }
@@ -2701,18 +2946,26 @@ impl eframe::App for ViewerApp {
             // Skip the poster capture for the clip playing in the detail popup,
             // like the browser does for the centre player.
             self.video_thumbs.set_busy(self.detail_popup.playing_video());
-            let (clicked, tile_action) = gallery::show(
-                ui,
-                &self.images,
-                &self.filtered,
-                self.selected,
-                &mut self.thumbs,
-                &mut self.video_thumbs,
-                &mut self.video_previews,
-                &mut self.favorites,
-                self.settings.thumbnail_size,
-                self.keep_list_place,
-            );
+            if !self.settings.advanced_tools {
+                self.similar.close();
+            }
+            self.similar.tick(&self.similar_place(), self.settings.similar_model, ui.ctx());
+            let (clicked, tile_action) = if self.similar.is_open() {
+                self.gallery_similar(ui)
+            } else {
+                gallery::show(
+                    ui,
+                    &self.images,
+                    &self.filtered,
+                    self.selected,
+                    &mut self.thumbs,
+                    &mut self.video_thumbs,
+                    &mut self.video_previews,
+                    &mut self.favorites,
+                    self.settings.thumbnail_size,
+                    self.keep_list_place,
+                )
+            };
             if let Some(i) = clicked {
                 // Select the clicked tile (accent ring + arrow-key anchor) and
                 // open its detail popup.
@@ -2722,8 +2975,9 @@ impl eframe::App for ViewerApp {
             // A tile's right-click menu, as in the left browser.
             self.run_tile_action(tile_action);
             self.tile_delete_dialog(ui.ctx());
-            // Floating search/filter pill (bottom-right corner, movable).
-            if gallery::search_pill(ui.ctx(), &mut self.search, &mut self.settings) {
+            // Floating search/filter pill (bottom-right corner, movable). It's
+            // for the gallery's list, not for similar images.
+            if !self.similar.is_open() && gallery::search_pill(ui.ctx(), &mut self.search, &mut self.settings) {
                 self.update_filtered();
             }
         } else {
@@ -2761,7 +3015,9 @@ impl eframe::App for ViewerApp {
         // Immediately unload thumbnails that scrolled out of view (kept only for
         // the viewport + prefetch margin); they re-decode when scrolled back.
         // (When disabled, the cache's LRU keeps recently-seen tiles instead.)
-        if self.settings.unload_offscreen_thumbs {
+        // Similar images' strip hasn't asked for its own yet this frame: while
+        // it's open, the oldest go instead.
+        if self.settings.unload_offscreen_thumbs && !self.similar.is_open() {
             self.thumbs.retain_visible();
         }
 
@@ -2823,6 +3079,8 @@ impl eframe::App for ViewerApp {
             self.last_extended_formats = self.settings.enable_extended_formats;
             self.rescan_current_folder();
         }
+
+        self.advanced_mode(ui.ctx());
 
         // Keep the voice's design prompt in sync with the persisted setting
         // (edited in the AI Model tab; read at Listen time). Migrate the old
@@ -2899,6 +3157,7 @@ impl eframe::App for ViewerApp {
             &mut self.right_state.civitai,
             &mut self.favorites,
             &mut self.settings.confirm_before_delete,
+            self.settings.advanced_tools,
         );
         // Tags the popup saved show in the right panel too — before its Move
         // runs, or the panel's own older unsaved edit would be saved over them
@@ -2926,6 +3185,9 @@ impl eframe::App for ViewerApp {
             gallery_detail::DetailAction::Viewer(va, path) => {
                 self.handle_viewer_action(va, &path, ui.ctx());
             }
+            gallery_detail::DetailAction::Similar(path) => {
+                self.similar.find(&path, &self.images, self.similar_place(), ui.ctx());
+            }
             gallery_detail::DetailAction::None => {}
         }
 
@@ -2936,7 +3198,11 @@ impl eframe::App for ViewerApp {
 
         // Deep Scan window. When a scan finishes it may have moved files out of
         // the current folder, so refresh the browser list once.
-        scan::show(ui.ctx(), &mut self.scan);
+        scan::show(ui.ctx(), &mut self.scan, self.settings.advanced_tools);
+        // A video's frames, asked for from its row there.
+        if let Some(dir) = self.scan.show_folder.take() {
+            self.load_folder(&dir);
+        }
         // Files deleted from Deep Scan's review list leave the browser too.
         for path in std::mem::take(&mut self.scan.deleted) {
             self.remove_path(&path);
@@ -3137,18 +3403,23 @@ pub(crate) fn video_notice(ui: &mut egui::Ui, path: &std::path::Path, support: v
     });
 }
 
-pub(crate) fn show_fitted(ui: &mut egui::Ui, tex: &egui::TextureHandle, is_loading: bool) {
-    let avail = ui.available_size();
+/// Where [`show_fitted`] puts the image in `space`: in its middle, as large as
+/// goes in without changing the image's shape.
+fn fitted(space: egui::Rect, tex: &egui::TextureHandle) -> egui::Rect {
+    let avail = space.size();
     let tex_size = tex.size_vec2();
     let aspect = tex_size.y / tex_size.x.max(1.0);
-
-    // Calculate exact dimensions needed to fill the space without breaking aspect ratio.
     let h_at_full_width = avail.x * aspect;
-    let fit_size = if h_at_full_width <= avail.y {
+    let size = if h_at_full_width <= avail.y {
         egui::vec2(avail.x, h_at_full_width)
     } else {
         egui::vec2(avail.y / aspect, avail.y)
     };
+    egui::Rect::from_center_size(space.center(), size)
+}
+
+pub(crate) fn show_fitted(ui: &mut egui::Ui, tex: &egui::TextureHandle, is_loading: bool) {
+    let fit_size = fitted(ui.available_rect_before_wrap(), tex).size();
 
     ui.centered_and_justified(|ui| {
         let mut img = egui::Image::from_texture(tex)
@@ -3822,7 +4093,32 @@ mod file_op_tests {
 
 #[cfg(test)]
 mod viewer_review_tests {
-    use super::contains_words;
+    use super::{contains_words, egui, fitted, show_fitted};
+    use crate::slider::rig::Rig;
+
+    /// A GIF is drawn where `fitted` says, whatever its shape: the button in
+    /// its corner goes by that.
+    #[test]
+    fn a_gif_is_where_its_button_thinks() {
+        type Drawn = (Option<egui::TextureHandle>, [usize; 2], egui::Rect);
+        fn scene(ui: &mut egui::Ui, (tex, size, says): &mut Drawn) {
+            let image = egui::ColorImage::filled(*size, egui::Color32::RED);
+            let tex = tex.get_or_insert_with(|| ui.ctx().load_texture("gif", image, Default::default()));
+            let space = egui::Rect::from_min_size(egui::pos2(30.0, 20.0), egui::vec2(500.0, 300.0));
+            *says = fitted(space, tex);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(space), |ui| show_fitted(ui, tex, false));
+        }
+        for size in [[10, 40], [40, 10], [20, 20]] {
+            let mut rig = Rig::new((None, size, egui::Rect::NOTHING), scene);
+            rig.idle();
+            let drawn = rig.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.brush.is_some() => Some(r.rect),
+                _ => None,
+            });
+            let (drawn, says) = (drawn.expect("the image"), rig.state.2);
+            assert!((drawn.min - says.min).length() < 1.0 && (drawn.max - says.max).length() < 1.0, "{drawn:?} {says:?}");
+        }
+    }
 
     #[test]
     fn tag_search_matches_whole_words() {

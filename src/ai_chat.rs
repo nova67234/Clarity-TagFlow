@@ -12,6 +12,7 @@
 //! (the sources under a reply, the notes viewer) are in
 //! src/ai_chat/web_research.rs.
 
+mod app_notes;
 mod markdown;
 mod tools_menu;
 mod web_research;
@@ -20,6 +21,7 @@ use eframe::egui;
 use egui::Margin;
 
 use crate::llm::{ChatMsg, ChatRole, LlmState};
+use crate::roleplay::advanced::has_the_krea_switch;
 use crate::theme::*;
 
 pub use web_research::NotesView;
@@ -310,6 +312,8 @@ pub(crate) enum ChatMode {
 pub(crate) fn mode_on(llm: &LlmState, settings: &crate::settings::Settings, mode: ChatMode) -> bool {
     match mode {
         ChatMode::Roleplay => llm.roleplay.enabled,
+        // (With role play's Advanced mode, Krea 2 is the character's.)
+        ChatMode::Krea if has_the_krea_switch(llm) => llm.roleplay.pictures,
         ChatMode::Krea => settings.ai_krea_prompts,
         ChatMode::TagImages => settings.ai_tag_images,
     }
@@ -319,7 +323,18 @@ pub(crate) fn mode_on(llm: &LlmState, settings: &crate::settings::Settings, mode
 /// off, and either way a fresh chat starts: each mode changes the whole
 /// conversation (its brief, persona or memories), so it never switches
 /// mid-chat. (`new_chat` reuses the current chat if it's still empty.)
+///
+/// Role play's Advanced mode is the exception: Krea 2 goes together with it,
+/// as something the character may use, so its switch then only gives or
+/// takes that — and flipping Role playing leaves Krea 2 the way the user had
+/// it, on or off.
 pub(crate) fn set_mode(llm: &mut LlmState, settings: &mut crate::settings::Settings, mode: ChatMode, on: bool) {
+    if mode == ChatMode::Krea && has_the_krea_switch(llm) {
+        llm.roleplay.pictures = on;
+        llm.roleplay.save();
+        return;
+    }
+    let krea = mode_on(llm, settings, ChatMode::Krea);
     if on {
         if mode != ChatMode::Roleplay && llm.roleplay.enabled {
             llm.roleplay.enabled = false;
@@ -337,6 +352,13 @@ pub(crate) fn set_mode(llm: &mut LlmState, settings: &mut crate::settings::Setti
     match mode {
         ChatMode::Roleplay => {
             llm.roleplay.enabled = on;
+            // Krea 2 stays as it was: the character's now, or the prompt
+            // writer's again.
+            llm.roleplay.pictures = krea && has_the_krea_switch(llm);
+            if !on {
+                settings.ai_krea_prompts = krea;
+                llm.krea_prompts = krea;
+            }
             llm.roleplay.save();
         }
         ChatMode::Krea => {
@@ -451,10 +473,17 @@ fn conversation(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut crate::set
                     // A retry or edit clicked inside the list is applied
                     // here, after the loop, so it can safely truncate the
                     // message list.
+                    // (What the replies it discards changed in the app is
+                    // taken back first.)
+                    use crate::roleplay::advanced;
                     if let Some(i) = llm.pending_retry.take() {
+                        advanced::rewind(llm, settings, i);
+                        advanced::refresh(llm, settings);
                         llm.retry(i, ui.ctx());
                     }
                     if let Some(i) = llm.pending_edit.take() {
+                        advanced::rewind(llm, settings, i + 1);
+                        advanced::refresh(llm, settings);
                         let text = std::mem::take(&mut llm.edit_draft);
                         llm.editing = None;
                         llm.apply_edit(i, text, ui.ctx());
@@ -787,7 +816,13 @@ fn conversation(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut crate::set
                                 })
                                 .inner;
 
-                            if (send_now || send_clicked) && can_send {
+                            // While the character's picture has this PC's
+                            // graphics card, the message waits for it (the
+                            // note at the picture says so).
+                            let send = send_now || send_clicked || llm.advanced.send_after;
+                            llm.advanced.send_after = send && can_send && llm.advanced.has_the_card;
+                            if send && can_send && !llm.advanced.has_the_card {
+                                crate::roleplay::advanced::refresh(llm, settings);
                                 llm.send_draft(ui.ctx());
                             }
                         });
@@ -819,6 +854,7 @@ fn message_key(msg: &ChatMsg, picture: Option<Option<[usize; 2]>>, width: f32, z
     msg.character.hash(&mut hasher);
     msg.research.is_some().hash(&mut hasher);
     msg.krea_prompt.hash(&mut hasher);
+    msg.advanced.hash(&mut hasher);
     picture.hash(&mut hasher);
     width.to_bits().hash(&mut hasher);
     zoom.to_bits().hash(&mut hasher);
@@ -1085,6 +1121,9 @@ fn message(ui: &mut egui::Ui, llm: &mut LlmState, index: usize, streaming: bool)
         ui.add_space(4.0);
     }
 
+    // Role play's Advanced mode: it asked something of the app.
+    let acted = !llm.chats[llm.active_chat].msgs[index].advanced.is_empty();
+
     // Web research: what was looked up for this reply (shared, not copied).
     let research = llm.chats[llm.active_chat].msgs[index].research.clone();
 
@@ -1164,7 +1203,7 @@ fn message(ui: &mut egui::Ui, llm: &mut LlmState, index: usize, streaming: bool)
     }
     if !shown.trim().is_empty() {
         chat_markdown(ui, &mut llm.md_cache, &shown, false);
-    } else if !streaming && !thinking.is_empty() {
+    } else if !streaming && !thinking.is_empty() && !acted {
         // Ended (stopped, failed, or the model said nothing out loud) while
         // still thinking: no answer, only the thought (in the Thoughts row
         // above) — say so rather than leave a blank.
@@ -1195,6 +1234,12 @@ fn message(ui: &mut egui::Ui, llm: &mut LlmState, index: usize, streaming: bool)
     if !growth.is_empty() {
         ui.add_space(4.0);
         growth_note(ui, &growth);
+    }
+    // Advanced mode: the picture it's making, the settings it changed.
+    if acted {
+        ui.add_space(4.0);
+        let chat_id = llm.chats[llm.active_chat].id;
+        app_notes(ui, llm, chat_id, index);
     }
     // The work assistant: what this reply did in the app (it's the same
     // conversation here as in its card).
@@ -1282,6 +1327,8 @@ fn message(ui: &mut egui::Ui, llm: &mut LlmState, index: usize, streaming: bool)
         });
     }
 }
+
+pub(crate) use app_notes::show as app_notes;
 
 /// Role play: one quiet line per goal a reply set, achieved or failed (the
 /// character's goals, src/roleplay.rs) — small, so the story stays in front.
@@ -3357,6 +3404,7 @@ mod tests {
             shared_with: vec![],
             research: None,
             krea_prompt,
+            advanced: Default::default(),
         };
         let mut llm = LlmState::default();
         llm.chats[0].msgs.push(reply("Hi! Send me a picture or an idea.", false));
@@ -3415,6 +3463,7 @@ mod tests {
             shared_with: vec![],
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         });
         let mut rig = crate::slider::rig::Rig::new(llm, scene);
         rig.idle();
@@ -3455,6 +3504,7 @@ mod tests {
             shared_with: vec![],
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         };
         let key = |m: &ChatMsg| super::message_key(m, None, 600.0, 1.0);
         assert_eq!(key(&msg("a reply")), key(&msg("a reply")));

@@ -1485,6 +1485,7 @@ mod tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            advanced: Default::default(),
         }
     }
 

@@ -26,6 +26,9 @@
 | 📝 Stable Diffusion metadata reader | ✅ | ✅ |
 | 🔐 Encrypted credentials (DPAPI at rest) | — | ✅ |
 | 🧹 Deep Scan — corrupt-image & duplicate finder | — | ✅ |
+| 🎞️ Video to images — every frame saved as JPG or PNG | — | ✅ *(Settings → Advanced settings)* |
+| 🔎 Find similar images — the folder's closest matches to the one on show | — | ✅ *(Settings → Advanced settings)* |
+| ℹ️ How an image was made — its prompt and settings over the picture, with a Remake button | — | ✅ *(Settings → Advanced settings, in Text to Image)* |
 | 🖌️ **Background removal** (BiRefNet, 1-click cutouts) | ❌ | ✅ |
 | 🧊 **Pixal3D** — image → 3D model generation | ❌ | ✅ |
 | 🪟 **Spatial Scene** — Apple-style depth parallax | ❌ | ✅ |
@@ -37,6 +40,7 @@
 | 🤖 **LLM captioning** | ✅ | 🚧 *Coming soon* |
 | 🪄 **Image generation** (Flux · Z-Image Turbo + LoRA) | ✅ | ✅ *(self-installing ComfyUI backend)* |
 | 🏋️ **LoRA training** (Krea 2 · Z-Image experimental) — live previews, checkpoints, continue a run, Link hand-off | — | ✅ *(Settings → AI Training)* |
+| 🎭 **Role play, Advanced mode** — the character changes app settings when asked, and makes Krea 2 pictures once you turn that on | — | ✅ *(AI Settings → Role play)* |
 
 > ✅ available · 🚧 planned · ❌ not present · — not applicable / N-A
 

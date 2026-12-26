@@ -724,6 +724,18 @@ fn decode_still(path: &Path, max_edge: u32, gate: &Semaphore) -> Option<egui::Co
     }
 }
 
+/// `path` for something that only needs the gist of it (src/similar.rs):
+/// upright, no bigger than `max_edge`, over white where it's see-through.
+/// `None` if it can't be read.
+pub(crate) fn decode_small(path: &Path, max_edge: u32) -> Option<image::RgbImage> {
+    static GATE: Semaphore = Semaphore::new(1);
+    let img = decode_still(path, max_edge, &GATE)?;
+    // The colours come multiplied by how solid they are: over white, what's
+    // missing is white.
+    let rgb = img.pixels.iter().flat_map(|c| [c.r(), c.g(), c.b()].map(|v| v.saturating_add(255 - c.a()))).collect();
+    image::RgbImage::from_raw(img.size[0] as u32, img.size[1] as u32, rgb)
+}
+
 /// Read a file's EXIF orientation tag (defaulting to no-op). `image`'s decoders
 /// expose it but never apply it; the fast subsample paths skip EXIF entirely, so
 /// we read it here once and apply it to every decoded still. Reads only the
