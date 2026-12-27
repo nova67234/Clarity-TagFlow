@@ -736,6 +736,14 @@ pub(crate) fn decode_small(path: &Path, max_edge: u32) -> Option<image::RgbImage
     image::RgbImage::from_raw(img.size[0] as u32, img.size[1] as u32, rgb)
 }
 
+/// `path` as a view of its own shows it (Pixal3D's picture): upright, no
+/// bigger than `max_edge`, see-through where it is. `None` if it can't be read.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn decode_view(path: &Path, max_edge: u32) -> Option<egui::ColorImage> {
+    static GATE: Semaphore = Semaphore::new(1);
+    decode_still(path, max_edge, &GATE)
+}
+
 /// Read a file's EXIF orientation tag (defaulting to no-op). `image`'s decoders
 /// expose it but never apply it; the fast subsample paths skip EXIF entirely, so
 /// we read it here once and apply it to every decoded still. Reads only the

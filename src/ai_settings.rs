@@ -595,6 +595,41 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.add_space(3.0);
 }
 
+/// Role play's way to the regular memories (src/roleplay/regular.rs), with
+/// Advanced mode: whether the character has them, and whether it asks before
+/// it adds or removes any. `remembers`: Remember across chats is on.
+fn regular_memories(ui: &mut egui::Ui, rp: &mut crate::roleplay::RoleplayState, remembers: bool) {
+    let what = if !remembers {
+        "Lets the character read, add and remove what the regular AI remembers about you. Turn on Remember across chats in the Memory tab first."
+    } else if !rp.advanced {
+        "Lets the character read, add and remove what the regular AI remembers about you. Turn on Advanced mode first."
+    } else {
+        "Lets the character read, add and remove what the regular AI remembers about you, as many as it likes. None of it goes into its own role play memories."
+    };
+    let usable = rp.advanced && remembers;
+    ui.add_enabled_ui(usable, |ui| {
+        switch_row(ui, "Regular memories", Some(what), |ui| {
+            if switch(ui, &mut rp.regular_memories).changed() {
+                rp.save();
+            }
+        });
+    });
+    if usable && rp.regular_memories {
+        row_sep(ui);
+        let what = if rp.regular_always {
+            "It adds and removes them right away. Each one is listed under its reply, with Undo."
+        } else {
+            "Nothing is added or removed until you click Allow under its reply."
+        };
+        row_with(ui, "Adding and removing", Some(what), 224.0, |ui| {
+            let options = [(false, "Ask first"), (true, "Always allow")];
+            if crate::settings::segmented(ui, "regular_always", &mut rp.regular_always, &options, 104.0) {
+                rp.save();
+            }
+        });
+    }
+}
+
 /// Role play: the character (names, persona) and its memories, which live in
 /// a store of their own — the same format and map as the main memory, never
 /// mixed with it.
@@ -641,6 +676,7 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
             },
         );
         row_sep(ui);
+        let remembers = llm.memory_on();
         let rp = &mut llm.roleplay;
         ui.add_enabled_ui(!rp.load_failed, |ui| {
             switch_row(
@@ -665,18 +701,17 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
                 },
             );
             row_sep(ui);
-            let what = if cfg!(not(target_os = "macos")) {
-                "Lets the character look through the app's settings and change them for you, with Undo. It can make pictures too, once you turn on Krea 2 prompts in the chat's Tools."
-            } else {
-                "Lets the character look through the app's settings and change them for you. Every change can be undone."
-            };
+            let what = "Lets the character look through the app's settings and change them for you, with Undo. It can write Krea 2 prompts too, once you turn those on in the chat's Tools.";
             switch_row(ui, "Advanced mode", Some(what), |ui| {
                 if switch(ui, &mut rp.advanced).changed() {
-                    // (Krea 2 is the character's only when it's asked for.)
+                    // (It writes Krea 2 prompts only when the user asks for
+                    // that.)
                     rp.pictures = false;
                     rp.save();
                 }
             });
+            row_sep(ui);
+            regular_memories(ui, rp, remembers);
         });
     });
 
@@ -765,10 +800,7 @@ fn roleplay_tab(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut Settings) 
                 llm.gen_settings_open = false;
             }
         });
-        crate::settings::hint(
-            ui,
-            "Kept separate from main memory so role play never leaks into normal chats.",
-        );
+        crate::settings::hint(ui, "Kept separate from main memory so role play never leaks into normal chats.");
     });
 
     // Forgetting: asks once before deleting everything.
@@ -1388,6 +1420,60 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::COMMAND,
         }]);
+    }
+
+    /// The regular memories' switch needs Advanced mode and the memory
+    /// itself; how it asks shows once it's on, and starts as "Ask first".
+    #[test]
+    fn the_regular_memories_have_a_switch() {
+        struct Switches {
+            rp: RoleplayState,
+            remembers: bool,
+            /// The app's fonts are in (the choice draws in the bold one).
+            fonts: bool,
+        }
+        fn scene(ui: &mut egui::Ui, s: &mut Switches) {
+            ui.set_width(520.0);
+            if s.fonts {
+                regular_memories(ui, &mut s.rp, s.remembers);
+            }
+        }
+        // Its switch is at the row's right end, somewhere down its height.
+        let flip = |rig: &mut Rig<Switches>| {
+            let row = rig.texts("Regular memories")[0];
+            for dy in [0.0, 10.0, 20.0, 30.0] {
+                let was = rig.state.rp.regular_memories;
+                rig.click(egui::pos2(row.left() + 520.0 - 18.0, row.center().y + dy));
+                rig.idle();
+                if rig.state.rp.regular_memories != was {
+                    break;
+                }
+            }
+        };
+        let mut rig = Rig::new(Switches { rp: RoleplayState::default(), remembers: true, fonts: false }, scene);
+        crate::install_fallback_fonts(&rig.ctx);
+        rig.state.fonts = true;
+        rig.idle();
+        flip(&mut rig);
+        assert!(!rig.state.rp.regular_memories, "Advanced mode is off");
+        (rig.state.rp.advanced, rig.state.remembers) = (true, false);
+        rig.idle();
+        flip(&mut rig);
+        assert!(!rig.state.rp.regular_memories, "nothing is remembered");
+        rig.state.remembers = true;
+        rig.idle();
+        assert!(rig.texts("Ask first").is_empty());
+        flip(&mut rig);
+        assert!(rig.state.rp.regular_memories && !rig.state.rp.regular_always);
+        let always = rig.texts("Always allow")[0];
+        assert!(always.right() < 520.0, "{always:?}");
+        rig.click(always.center());
+        rig.idle();
+        assert!(rig.state.rp.regular_always && RoleplayState::load().regular_always);
+        let ask = rig.texts("Ask first")[0].center();
+        rig.click(ask);
+        assert!(!rig.state.rp.regular_always && !RoleplayState::load().regular_always);
+        let _ = std::fs::remove_file(crate::roleplay::test_store_path());
     }
 
     /// The traits are pills: a click on one rewrites it (it's the user's

@@ -1706,8 +1706,6 @@ pub struct GenerateState {
     /// and whether the setup card under the header's button is.
     open_setting: Option<image_view::Setting>,
     show_setup: bool,
-    /// What the run that's going, or the last one, made.
-    run_output: Option<PathBuf>,
     /// How the picture on show was made, open over it.
     made_card: Option<image_view::made::Card>,
 }
@@ -1759,72 +1757,7 @@ impl GenerateState {
         Ok(())
     }
 
-    /// The character's pictures (role play's Advanced mode) are made here:
-    /// why they can't be, if they can't. The view isn't on screen meanwhile,
-    /// so it follows Link here.
-    pub fn no_pictures(&mut self, ctx: &egui::Context) -> Option<String> {
-        sync_remote(self, ctx);
-        if remote(self.family).is_none() && crate::train::krea2::training_in_progress() {
-            return Some("A LoRA is training on this PC's graphics card.".to_string());
-        }
-        self.can_run().err().map(|why| if why.ends_with('.') { why } else { why + "." })
-    }
-
-    /// Make the character's picture: with the model, size and LoRAs the view
-    /// has, but in the shape it asked for. What the user has in the prompt
-    /// box, and a workflow they imported, stay as they are.
-    pub fn character_picture(
-        &mut self,
-        prompt: &str,
-        shape: crate::roleplay::advanced::Shape,
-        ctx: &egui::Context,
-    ) -> Result<(), String> {
-        use crate::roleplay::advanced::Shape;
-        if self.running {
-            return Err(format!("{} is busy with another run.", self.family.title()));
-        }
-        sync_remote(self, ctx);
-        self.can_run()?;
-        let aspect = match shape {
-            Shape::Square => 0,
-            Shape::Landscape => 1,
-            Shape::Portrait => 2,
-        };
-        let (w, h) = aspect_dims(self.family, aspect, self.size);
-        let users = (std::mem::replace(&mut self.prompt, prompt.to_string()), self.width, self.height, self.imported_workflow.take());
-        (self.width, self.height) = (w, h);
-        start_generate(self, ctx);
-        (self.prompt, self.width, self.height, self.imported_workflow) = users;
-        if self.running { Ok(()) } else { Err(self.status.clone()) }
-    }
-
-    /// Take in what the run has to say, with the view not on screen.
-    pub fn take_in(&mut self, ctx: &egui::Context) {
-        drain_runner(self, ctx);
-    }
-
-    /// What the view says it's doing.
-    pub fn status(&self) -> &str {
-        &self.status
-    }
-
-    /// Stop the run.
-    pub fn stop_run(&mut self) {
-        if self.running {
-            self.cancel.store(true, Ordering::SeqCst);
-        }
-    }
-
-    /// The run was stopped.
-    pub fn was_stopped(&self) -> bool {
-        self.cancel.load(Ordering::SeqCst)
-    }
-
-    /// What the last run made.
-    pub fn run_output(&self) -> Option<&Path> {
-        self.run_output.as_deref()
-    }
-
+    /// The settings role play's Advanced mode may look at and change.
     pub fn picture_settings(&self) -> crate::roleplay::app_settings::PictureSettings {
         crate::roleplay::app_settings::PictureSettings { size: self.size, steps: self.steps }
     }
@@ -1967,7 +1900,6 @@ impl GenerateState {
             catalog_seen: 0,
             open_setting: None,
             show_setup: false,
-            run_output: None,
             made_card: None,
         }
     }
@@ -3822,7 +3754,6 @@ fn drain_runner(state: &mut GenerateState, ctx: &egui::Context) {
                         image_view::models::keep_first_image(key, &p);
                     }
                     state.last_image = Some(p.clone());
-                    state.run_output = Some(p.clone());
                     state.gen_images.push(p);
                 }
                 RunnerMsg::Done(ok) => {
@@ -4031,15 +3962,6 @@ fn prompt_drop(ui: &mut egui::Ui, state: &mut GenerateState, prompt_rect: egui::
             }
         }
     }
-}
-
-/// Copy the log; the Copy icon flashes green or red on how that went.
-fn copy_log(state: &mut GenerateState) {
-    // Use arboard directly so we get a success/failure result to flash on.
-    let ok = arboard::Clipboard::new()
-        .and_then(|mut c| c.set_text(state.log.join("\n")))
-        .is_ok();
-    state.copy_flash = Some((std::time::Instant::now(), ok));
 }
 
 /// Round the hover highlight of menu rows (egui's default is square).
@@ -4731,7 +4653,6 @@ fn start_job(state: &mut GenerateState, job: GenJob, tile: Option<String>, ctx: 
     state.run_thumb_key = tile;
     state.cancel.store(false, Ordering::SeqCst);
     state.stop_between_steps = false;
-    state.run_output = None;
     state.runs_started += 1;
     let cancel = state.cancel.clone();
     #[cfg(test)]

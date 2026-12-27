@@ -816,12 +816,7 @@ fn conversation(ui: &mut egui::Ui, llm: &mut LlmState, settings: &mut crate::set
                                 })
                                 .inner;
 
-                            // While the character's picture has this PC's
-                            // graphics card, the message waits for it (the
-                            // note at the picture says so).
-                            let send = send_now || send_clicked || llm.advanced.send_after;
-                            llm.advanced.send_after = send && can_send && llm.advanced.has_the_card;
-                            if send && can_send && !llm.advanced.has_the_card {
+                            if (send_now || send_clicked) && can_send {
                                 crate::roleplay::advanced::refresh(llm, settings);
                                 llm.send_draft(ui.ctx());
                             }
@@ -1235,7 +1230,11 @@ fn message(ui: &mut egui::Ui, llm: &mut LlmState, index: usize, streaming: bool)
         ui.add_space(4.0);
         growth_note(ui, &growth);
     }
-    // Advanced mode: the picture it's making, the settings it changed.
+    // Advanced mode: a prompt for Krea 2 as it's being written; then what the
+    // reply did in the app, with that prompt.
+    if streaming && llm.gen_roleplay && !llm.gen_assistant && llm.advanced.turn && llm.roleplay.pictures {
+        app_notes::prompt_coming(ui, &body);
+    }
     if acted {
         ui.add_space(4.0);
         let chat_id = llm.chats[llm.active_chat].id;
@@ -3404,6 +3403,7 @@ mod tests {
             shared_with: vec![],
             research: None,
             krea_prompt,
+            asked_app: String::new(),
             advanced: Default::default(),
         };
         let mut llm = LlmState::default();
@@ -3463,6 +3463,7 @@ mod tests {
             shared_with: vec![],
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         });
         let mut rig = crate::slider::rig::Rig::new(llm, scene);
@@ -3504,6 +3505,7 @@ mod tests {
             shared_with: vec![],
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         };
         let key = |m: &ChatMsg| super::message_key(m, None, 600.0, 1.0);

@@ -198,26 +198,24 @@ fn shown(menu: Menu, tool: Tool, llm: &LlmState, settings: &Settings) -> Shown {
     }
 }
 
-/// The Krea 2 card with role play's Advanced mode on: the switch gives Krea 2
-/// to the character (src/roleplay/advanced.rs), which makes pictures with it
-/// when asked. Off until the user flips it.
+/// The Krea 2 card with role play's Advanced mode on: the switch has the
+/// character write the prompts (src/roleplay/advanced.rs), when it's asked
+/// for a picture. Off until the user flips it.
 fn for_the_character(llm: &LlmState, settings: &Settings) -> Shown {
-    let on = mode_on(llm, settings, ChatMode::Krea);
-    let mut s = if on {
-        Shown::plain(
-            true,
-            "Your character uses it",
-            "Your character writes the prompts and makes the pictures itself, right in the chat: just ask for one. \
-             Switch it off and it only talks.",
-        )
-    } else {
-        Shown::plain(
+    if !mode_on(llm, settings, ChatMode::Krea) {
+        return Shown::plain(
             false,
-            "Pictures by your character",
-            "Switch this on to let your character make pictures: ask for one in the chat, and it writes the prompt \
-             and Krea 2 makes it. To write prompts without a character, turn Role playing off.",
-        )
-    };
+            "Prompts by your character",
+            "Switch this on to let your character write prompts for Krea 2: send it a picture or ask it for one, and \
+             the prompt comes in the chat. To write prompts without a character, turn Role playing off.",
+        );
+    }
+    let mut s = Shown::plain(
+        true,
+        "Your character writes them",
+        "Send your character a picture, or ask it for one, and it writes a detailed prompt for Krea 2 in the chat. \
+         The button under the prompt takes it to Text to Image.",
+    );
     // What Advanced mode rests for (`begin_generation`, src/llm.rs).
     let rests = if super::web_research::active(settings) {
         Some(("Paused by Web research", "while Web research is on. Turn that off"))
@@ -226,15 +224,9 @@ fn for_the_character(llm: &LlmState, settings: &Settings) -> Shown {
     } else {
         None
     };
-    if let Some((line, when)) = rests.filter(|_| on) {
+    if let Some((line, when)) = rests {
         s.line = line.to_string();
-        s.about = format!("Your character makes pictures itself, but not {when} to ask for one.");
-    } else if let Some(why) = &llm.advanced.no_pictures {
-        s.problem = Some(why.clone());
-        if on {
-            s.ink = Ink::Warn;
-            s.line = "Can't make pictures yet".to_string();
-        }
+        s.about = format!("Your character writes prompts for Krea 2, but not {when} to ask for one.");
     }
     s
 }
@@ -554,7 +546,6 @@ fn badge(ui: &mut egui::Ui, b: Badge) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::roleplay::app_settings::PictureSettings;
     use crate::slider::rig::Rig;
 
     struct Scene {
@@ -581,7 +572,6 @@ mod tests {
     fn menu(advanced: bool) -> Rig<Scene> {
         let mut llm = LlmState::default();
         llm.roleplay = crate::roleplay::RoleplayState { enabled: true, advanced, ..Default::default() };
-        llm.advanced.picture_settings = Some(PictureSettings { size: 1024, steps: 8 });
         let mut rig = Rig::new(Scene { llm, settings: Settings::default(), fonts: false }, scene);
         rig.screen = egui::vec2(800.0, 800.0);
         rig.idle();
@@ -650,29 +640,21 @@ mod tests {
         let _ = std::fs::remove_file(crate::roleplay::test_store_path());
     }
 
-    /// The card says why there are no pictures, and keeps its switch.
+    /// The card says what the switch does, and when it rests.
     #[test]
-    fn krea_2_says_why_the_character_cant() {
+    fn krea_2_says_what_the_character_does_with_it() {
         let mut rig = menu(true);
-        // Not set up yet: said before it's switched on, too.
-        rig.state.llm.advanced.no_pictures = Some("Krea 2 isn't downloaded yet.".into());
         let s = krea(&rig);
-        assert!(!s.on && s.usable && s.ink == Ink::Muted);
-        assert_eq!(s.problem.as_deref(), Some("Krea 2 isn't downloaded yet."));
+        assert!(!s.on && s.usable && s.line == "Prompts by your character" && s.problem.is_none());
         rig.state.llm.roleplay.pictures = true;
         let s = krea(&rig);
-        assert!(s.on && s.usable && s.ink == Ink::Warn && s.problem.is_some());
+        assert!(s.on && s.usable && s.line == "Your character writes them" && s.problem.is_none());
         // Web research: Advanced mode rests.
         rig.state.settings.ai_web_research = true;
         let s = krea(&rig);
         assert!(s.on && s.usable && s.line == "Paused by Web research");
         rig.state.settings.ai_web_research = false;
-
-        // A build that makes no pictures, and role play off: the prompt
-        // writer's own card.
-        let had = rig.state.llm.advanced.picture_settings.take();
-        assert!(!krea(&rig).on && krea(&rig).line == "Prompt generator");
-        rig.state.llm.advanced.picture_settings = had;
+        // Role play off: the prompt writer's own card.
         rig.state.llm.roleplay.enabled = false;
         assert!(!krea(&rig).on && krea(&rig).line == "Prompt generator");
     }

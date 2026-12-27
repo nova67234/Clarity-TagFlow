@@ -74,9 +74,9 @@ pub struct Settings {
     /// (src/scan/frames.rs), and the viewer has a button that looks for
     /// similar images (src/similar.rs).
     pub advanced_tools: bool,
-    /// The model that finds similar images, and the downloads of those
+    /// What finds similar images, and the downloads of the models for it
     /// started from the Advanced settings page (never persisted).
-    pub similar_model: crate::similar::Model,
+    pub similar_model: crate::similar::Pick,
     #[serde(skip)]
     pub similar_downloads: crate::similar::Downloads,
     /// Recognise extended image formats (AVIF / HEIC / RAW) that rely on heavy C-library
@@ -161,7 +161,10 @@ pub struct Settings {
     /// translucent panels. Independent of the panel colours, so changing it
     /// recolours the background without restyling the glass.
     pub glass_bg: [u8; 3],
-    /// Which animated backdrop the Glass theme paints over `glass_bg`.
+    /// Which animated backdrop the Glass theme paints over `glass_bg`. The
+    /// black hole is saved as the starfield plus `glass_black_hole`: a build
+    /// that doesn't know it then still loads these settings, as with `theme`.
+    #[serde(serialize_with = "backdrop_on_disk")]
     pub glass_backdrop: Backdrop,
     /// Light-mode Glass: the frosted panels turn translucent white with dark-grey
     /// text/icons. Off keeps the original dark glass. Liquid Glass uses it too.
@@ -169,12 +172,18 @@ pub struct Settings {
     /// The backdrop Liquid Glass paints over `glass_bg` (its own, so each
     /// glass theme keeps its pick): flowing colours by default, which real
     /// glass shows off best. Only Liquid Glass offers those, so a build
-    /// without them never finds them in `glass_backdrop`.
+    /// without them never finds them in `glass_backdrop`. The black hole is
+    /// saved as the starfield plus `liquid_black_hole`.
+    #[serde(serialize_with = "backdrop_on_disk")]
     pub liquid_backdrop: Backdrop,
     /// In the saved file only: the theme is Liquid Glass, saved as Glass
     /// (see `theme`). Set by [`Settings::for_saving`], read back by
     /// [`Settings::loaded`].
     liquid_glass: bool,
+    /// In the saved file only: the backdrop is the black hole, saved as the
+    /// starfield (see `glass_backdrop`), in Glass and in Liquid Glass.
+    glass_black_hole: bool,
+    liquid_black_hole: bool,
     /// Use a custom colour for the AI chat's message text instead of the theme's
     /// text colour — for theme combinations where the chat is hard to read
     /// (e.g. light text over Aurora's bright glow). Edited in the Appearance tab.
@@ -290,11 +299,19 @@ impl Settings {
         if self.theme == Theme::LiquidGlass { self.liquid_backdrop } else { self.glass_backdrop }
     }
 
-    /// The settings as loaded from the saved file: Liquid Glass back from
-    /// how it's saved (see `theme`).
+    /// The settings as loaded from the saved file: Liquid Glass and the
+    /// black hole back from how they're saved (see `theme`).
     pub fn loaded(mut self) -> Settings {
         if self.liquid_glass && self.theme == Theme::Glass {
             self.theme = Theme::LiquidGlass;
+        }
+        for (hole, backdrop) in [
+            (self.glass_black_hole, &mut self.glass_backdrop),
+            (self.liquid_black_hole, &mut self.liquid_backdrop),
+        ] {
+            if hole && *backdrop == Backdrop::Starfield {
+                *backdrop = Backdrop::BlackHole;
+            }
         }
         self
     }
@@ -302,6 +319,8 @@ impl Settings {
     /// The settings, ready to save (see `theme`).
     pub fn for_saving(&mut self) -> &Settings {
         self.liquid_glass = self.theme == Theme::LiquidGlass;
+        self.glass_black_hole = self.glass_backdrop == Backdrop::BlackHole;
+        self.liquid_black_hole = self.liquid_backdrop == Backdrop::BlackHole;
         self
     }
 }
@@ -311,6 +330,17 @@ fn theme_on_disk<S: serde::Serializer>(theme: &Theme, s: S) -> Result<S::Ok, S::
     use serde::Serialize as _;
     match theme {
         Theme::LiquidGlass => Theme::Glass,
+        other => *other,
+    }
+    .serialize(s)
+}
+
+/// How the backdrops are saved: the black hole as the starfield (see
+/// [`Settings::glass_backdrop`]).
+fn backdrop_on_disk<S: serde::Serializer>(backdrop: &Backdrop, s: S) -> Result<S::Ok, S::Error> {
+    use serde::Serialize as _;
+    match backdrop {
+        Backdrop::BlackHole => Backdrop::Starfield,
         other => *other,
     }
     .serialize(s)
@@ -332,7 +362,7 @@ impl Default for Settings {
             confirm_before_delete: true,
             live_file_updates: false,
             advanced_tools: false,
-            similar_model: crate::similar::Model::default(),
+            similar_model: crate::similar::Pick::default(),
             similar_downloads: crate::similar::Downloads::default(),
             enable_extended_formats: false,
             last_ai_model: "Select AI...".to_string(),
@@ -362,6 +392,8 @@ impl Default for Settings {
             glass_light: false,
             liquid_backdrop: Backdrop::Flow,
             liquid_glass: false,
+            glass_black_hole: false,
+            liquid_black_hole: false,
             ai_chat_text_enabled: false,
             // A dark ink — the useful pick for the "light text on a light
             // theme" case that motivates this setting.
@@ -775,10 +807,9 @@ fn advanced_tab(ui: &mut egui::Ui, settings: &mut Settings) {
             on,
         );
         row_sep(ui);
-        let model = settings.similar_model;
-        let model = match settings.similar_downloads.have(model) {
-            Have::Here => String::new(),
-            _ => format!(" Downloads its model the first time ({} MB).", model.mb()),
+        let model = match settings.similar_downloads.missing_mb(settings.similar_model) {
+            0 => String::new(),
+            mb => format!(" Downloads what it needs the first time ({mb} MB)."),
         };
         feature_row(
             ui,
@@ -806,40 +837,46 @@ fn advanced_tab(ui: &mut egui::Ui, settings: &mut Settings) {
     });
     ui.add_enabled_ui(on, |ui| {
         section(ui, "Model for similar images", |ui| {
-            for (i, model) in similar::Model::ALL.into_iter().enumerate() {
+            for (i, pick) in similar::Pick::ALL.into_iter().enumerate() {
                 if i > 0 {
                     row_sep(ui);
                 }
-                similar_model_row(ui, settings, model);
+                similar_model_row(ui, settings, pick);
             }
         });
     });
 }
 
-/// A model that finds similar images: what it's like, and the button to
-/// download it or to use it.
-fn similar_model_row(ui: &mut egui::Ui, settings: &mut Settings, model: similar::Model) {
-    let about = match model {
-        similar::Model::Clip => "Goes by what's in a picture, like a beach or a street.",
-        similar::Model::DinoV2 => {
+/// A model that finds similar images, or the two together: what it's like, and
+/// the button to download it or to use it.
+fn similar_model_row(ui: &mut egui::Ui, settings: &mut Settings, pick: similar::Pick) {
+    let about = match pick {
+        similar::Pick::Clip => "Goes by what's in a picture, like a beach or a street.",
+        similar::Pick::DinoV2 => {
             "Goes by how a picture looks. Pickier, and better at close matches and cropped copies. Takes 2–3× as long the \
              first time in a folder."
         }
+        similar::Pick::Both => {
+            "CLIP and DINOv2 together, for slightly better matches. Takes 3–4× as long as CLIP the first time in a folder."
+        }
     };
-    let have = settings.similar_downloads.have(model);
-    let mut sub = format!("{} MB · {about}", model.mb());
+    let have = settings.similar_downloads.have(pick);
+    let missing = settings.similar_downloads.missing_mb(pick);
+    // (One of the two is here already.)
+    let size = if (1..pick.mb()).contains(&missing) { format!("{missing} MB more") } else { format!("{} MB", pick.mb()) };
+    let mut sub = format!("{size} · {about}");
     if let Have::Failed(why) = &have {
         sub += &format!(" Couldn't download it: {why}");
     }
-    row_with(ui, model.name(), Some(&sub), 118.0, |ui| match have {
+    row_with(ui, pick.name(), Some(&sub), 118.0, |ui| match have {
         Have::Getting(pct) => {
             status_pill(ui, &format!("{pct}%"), crate::theme::ACCENT1());
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
         }
-        Have::Here if settings.similar_model == model => status_pill(ui, "Active", egui::Color32::from_rgb(46, 160, 67)),
+        Have::Here if settings.similar_model == pick => status_pill(ui, "Active", egui::Color32::from_rgb(46, 160, 67)),
         Have::Here => {
             if button(ui, "Use").clicked() {
-                settings.similar_model = model;
+                settings.similar_model = pick;
             }
         }
         Have::No | Have::Failed(_) => {
@@ -847,9 +884,9 @@ fn similar_model_row(ui: &mut egui::Ui, settings: &mut Settings, model: similar:
                 // The first one here is the one to use.
                 let in_use = settings.similar_downloads.have(settings.similar_model);
                 if !matches!(in_use, Have::Here | Have::Getting(_)) {
-                    settings.similar_model = model;
+                    settings.similar_model = pick;
                 }
-                settings.similar_downloads.start(model);
+                settings.similar_downloads.start(pick);
             }
         }
     });
@@ -992,16 +1029,17 @@ fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
             row(
                 ui,
                 "Backdrop",
-                Some(if liquid {
-                    "Animated scene refracted behind the Liquid Glass surfaces."
-                } else {
-                    "Optional animated layer over the background colour."
+                Some(match settings.backdrop() {
+                    Backdrop::BlackHole => "Stands still while images are made or a LoRA trains.",
+                    _ if liquid => "Animated scene refracted behind the Liquid Glass surfaces.",
+                    _ => "Optional animated layer over the background colour.",
                 }),
                 |ui| {
                     let options = [
                         (Backdrop::Solid, "Solid", None, None),
                         (Backdrop::Starfield, "Starfield", None, None),
                         (Backdrop::Aurora, "Aurora glow", None, None),
+                        (Backdrop::BlackHole, "Black hole", None, None),
                         (Backdrop::Flow, "Flowing colours", None, None),
                     ];
                     if liquid {
@@ -1009,7 +1047,7 @@ fn appearance_tab(ui: &mut egui::Ui, settings: &mut Settings) {
                     } else {
                         // Not flowing colours: Glass's pick is saved where
                         // older builds read it (see `liquid_backdrop`).
-                        pill_dropdown(ui, "glass_backdrop", &mut settings.glass_backdrop, &options[..3]);
+                        pill_dropdown(ui, "glass_backdrop", &mut settings.glass_backdrop, &options[..4]);
                     }
                 },
             );
@@ -2267,22 +2305,6 @@ pub(crate) fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(MUTED()).size(if fresh() { 12.0 } else { 11.0 }));
 }
 
-/// The status line in a right-panel header bar (Tag Manager, the generators,
-/// Pixal3D), in a right-to-left row: right-aligned in what the row has left
-/// once `reserve` is kept for what follows it (the orb), on two rows at most,
-/// then cut short with "…" — the whole message shows on hover. A plain label
-/// never wraps in such a row, so a long message ran over the title or the
-/// model dropdown, and a longer one widened the whole panel over the picture.
-pub(crate) fn header_status(ui: &mut egui::Ui, text: &str, color: egui::Color32, reserve: f32) -> egui::Response {
-    let room = (ui.available_width() - reserve).max(0.0);
-    let mut job = egui::text::LayoutJob::simple(text.to_string(), egui::FontId::proportional(12.0), color, room);
-    job.wrap.max_rows = 2;
-    job.halign = egui::Align::RIGHT;
-    let galley = ui.fonts_mut(|f| f.layout_job(job));
-    // A label given a cut-short galley shows the full text on hover itself.
-    ui.add(egui::Label::new(galley))
-}
-
 /// A "label: value" row of small text (`size` points, the label muted). On
 /// one line it's laid out as it always was; a value too long for that wraps
 /// in what's left of the row, beside a label kept to half of it. (Left to run
@@ -2316,13 +2338,36 @@ pub(crate) fn label_value_row(ui: &mut egui::Ui, label: &str, value: &str, size:
 /// `f32::INFINITY` (all there is).
 pub(crate) fn pill_field(ui: &mut egui::Ui, width: f32, edit: crate::emoji::TextEdit<'_>) -> egui::Response {
     let edge = if liquid_main() { EDGE() } else { egui::Color32::TRANSPARENT };
-    pill_field_in(ui, width, edit, well_fill(), edge)
+    let (fill, edge) = window_box(ui).unwrap_or((well_fill(), edge));
+    pill_field_in(ui, width, edit, fill, edge)
+}
+
+/// The fill and outline of a box to type in (and of a dropdown beside it) in
+/// a window of its own: Settings, AI Settings, Create Backup, Find Issues,
+/// Link… Lifted off the card it's on and outlined: sunk into it as on the
+/// panels, the box all but vanished, and under Liquid Glass it did (glass on
+/// a glass card is only a faint tint). `None` on the side panels and the
+/// cards that pop out of them, whose boxes keep their own look.
+pub(crate) fn window_box(ui: &egui::Ui) -> Option<(egui::Color32, egui::Color32)> {
+    let fill = if crate::theme::is_light() { egui::Color32::WHITE } else { TEXT().gamma_multiply(0.12) };
+    (ui.layer_id().order == egui::Order::Middle).then(|| (fill, TEXT().gamma_multiply(0.25)))
+}
+
+/// The outline of a box under the pointer: a little stronger than at rest.
+fn hot_edge(ui: &egui::Ui) -> egui::Color32 {
+    TEXT().gamma_multiply(if window_box(ui).is_some() { 0.4 } else { 0.18 })
 }
 
 /// [`pill_field`] in the left panel's search-bar colours (PANEL fill, faint
 /// EDGE outline), for text boxes on cards rather than in Settings rows.
 pub(crate) fn panel_pill_field(ui: &mut egui::Ui, width: f32, edit: crate::emoji::TextEdit<'_>) -> egui::Response {
     pill_field_in(ui, width, edit, PANEL(), EDGE())
+}
+
+/// The face of the text around a control (bold where a view asked for
+/// [`crate::tag_manager::use_bold`]), at `size`.
+fn face_around(ui: &egui::Ui, size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::TextStyle::Body.resolve(ui.style()).family)
 }
 
 /// A [`pill_field`] filled `fill`, outlined `edge` until it has focus.
@@ -2344,7 +2389,7 @@ fn pill_field_in(
         inner,
         edit.frame(egui::Frame::NONE)
             .margin(egui::Margin::ZERO)
-            .font(egui::FontId::proportional(13.0))
+            .font(face_around(ui, 13.0))
             // Explicit: the Light theme's widget text is white (for its blue
             // buttons), which made typed text white on a light field.
             .text_color(TEXT())
@@ -2365,6 +2410,7 @@ pub(crate) fn well_box(ui: &mut egui::Ui, edit: crate::emoji::TextEdit<'_>) -> e
     // As in pill_field: the well's slot first, filled in once the size and
     // focus are known.
     let bg = ui.painter().add(egui::Shape::Noop);
+    let (fill, edge) = window_box(ui).unwrap_or((well_fill(), egui::Color32::TRANSPARENT));
     let out = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(14, 9)).show(ui, |ui| {
         ui.add(
             edit.frame(egui::Frame::NONE)
@@ -2375,13 +2421,13 @@ pub(crate) fn well_box(ui: &mut egui::Ui, edit: crate::emoji::TextEdit<'_>) -> e
         )
     });
     let resp = out.inner;
-    let ring = if resp.has_focus() { crate::theme::selection_outline() } else { egui::Color32::TRANSPARENT };
+    let ring = if resp.has_focus() { crate::theme::selection_outline() } else { edge };
     ui.painter().set(
         bg,
         egui::epaint::RectShape::new(
             out.response.rect,
             12.0,
-            well_fill(),
+            fill,
             egui::Stroke::new(1.0_f32, ring),
             egui::StrokeKind::Inside,
         ),
@@ -2539,6 +2585,8 @@ fn segment_glass() -> crate::liquid_glass::Style {
 pub(crate) fn pill_number(ui: &mut egui::Ui, width: f32, value: egui::DragValue<'_>) -> egui::Response {
     let well = if crate::theme::liquid_markers().is_some() { PANEL() } else { well_fill() };
     let rest = if liquid_main() { EDGE() } else { egui::Color32::TRANSPARENT };
+    let (well, rest) = window_box(ui).unwrap_or((well, rest));
+    let hot = hot_edge(ui);
     // Centred both ways, shown or being typed in.
     let layout = egui::Layout::centered_and_justified(egui::Direction::TopDown);
     ui.allocate_ui_with_layout(egui::vec2(width, 32.0), layout, |ui| {
@@ -2551,7 +2599,6 @@ pub(crate) fn pill_number(ui: &mut egui::Ui, width: f32, value: egui::DragValue<
         // Explicit: the Light theme's widget text is white (for its blue
         // buttons).
         v.override_text_color = Some(TEXT());
-        let hot = TEXT().gamma_multiply(0.18);
         for (w, edge) in [(&mut v.widgets.inactive, rest), (&mut v.widgets.hovered, hot), (&mut v.widgets.active, hot)] {
             w.bg_fill = well;
             w.weak_bg_fill = well;
@@ -2820,8 +2867,9 @@ pub(crate) fn pill_combo(
 ) -> egui::Response {
     let id = egui::Id::new(("settings_dropdown", id_salt));
     let w = if width.is_finite() { width } else { ui.available_width() };
+    let font = face_around(ui, 13.0);
     let resp = dropdown_pill(ui, id, w, |p, rect, _| {
-        let text = p.layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.0), TEXT());
+        let text = p.layout_no_wrap(label.to_owned(), font, TEXT());
         // Clipped short of the chevron.
         let clip = egui::Rect::from_min_max(rect.min, egui::pos2(rect.right() - 30.0, rect.bottom()));
         p.with_clip_rect(clip.intersect(p.clip_rect()))
@@ -2877,6 +2925,7 @@ fn dropdown_pill(
         // Under Liquid Glass every dropdown is glass, as the main Settings
         // window's are.
         let well = if crate::theme::liquid_markers().is_some() { PANEL() } else { well_fill() };
+        let (well, rest) = window_box(ui).unwrap_or((well, hairline()));
         let fill = if open {
             sunk_deeper(well)
         } else if hot {
@@ -2887,9 +2936,9 @@ fn dropdown_pill(
         let edge = if open {
             drop_accent_ink().gamma_multiply(0.65)
         } else if hot {
-            TEXT().gamma_multiply(0.18)
+            hot_edge(ui)
         } else {
-            hairline()
+            rest
         };
         p.rect_filled(rect, r, fill);
         p.rect_stroke(rect, r, egui::Stroke::new(1.0_f32, edge), egui::StrokeKind::Inside);
@@ -3119,6 +3168,59 @@ mod tests {
     use super::settings_window_size;
     use eframe::egui;
 
+    /// The boxes to type in stand out from their card in a window of its own,
+    /// lighter and outlined; on the side panels they keep their sunk look.
+    #[test]
+    fn boxes_in_windows_are_lifted_and_the_panels_are_left_alone() {
+        use super::{pill_choice, pill_field, pill_number, well_box, well_fill, window_box};
+        use crate::emoji::TextEdit;
+
+        fn boxes(ui: &mut egui::Ui) {
+            ui.set_max_width(300.0);
+            let (mut line, mut lines, mut port) = (String::new(), String::new(), 21);
+            pill_field(ui, 200.0, TextEdit::singleline(&mut line));
+            well_box(ui, TextEdit::multiline(&mut lines));
+            pill_number(ui, 90.0, egui::DragValue::new(&mut port));
+            pill_choice(ui, "a_box", 150.0, &mut 0, &[(0, "One")]);
+        }
+        /// The fill and outline of every box painted.
+        fn looks(shape: &egui::Shape, found: &mut Vec<(egui::Color32, egui::Color32)>) {
+            match shape {
+                egui::Shape::Rect(r) if r.rect.height() > 25.0 => found.push((r.fill, r.stroke.color)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| looks(s, found)),
+                _ => {}
+            }
+        }
+        // (`false`: on the panel, `true`: in a window. The look they should have.)
+        type Scene = (bool, Option<(egui::Color32, egui::Color32)>);
+        let mut rig = crate::slider::rig::Rig::new((false, None), |ui: &mut egui::Ui, s: &mut Scene| {
+            if s.0 {
+                egui::Window::new("w").title_bar(false).frame(egui::Frame::NONE).show(ui.ctx(), |ui| {
+                    s.1 = window_box(ui);
+                    boxes(ui);
+                });
+            } else {
+                s.1 = window_box(ui);
+                boxes(ui);
+            }
+        });
+        for window in [false, true] {
+            rig.state.0 = window;
+            rig.idle();
+            let mut found = vec![];
+            rig.shapes.iter().for_each(|c| looks(&c.shape, &mut found));
+            assert_eq!(rig.state.1.is_some(), window);
+            let fill = rig.state.1.map_or(well_fill(), |(fill, _)| fill);
+            assert_eq!(found.iter().filter(|(f, _)| *f == fill).count(), 4, "in a window: {window}, {found:?}");
+            if let Some((fill, edge)) = rig.state.1 {
+                assert!(found.iter().filter(|(_, e)| *e == edge).count() >= 4, "outlined: {found:?}");
+                // Under Liquid Glass it's painted as it is, not swapped for
+                // glass (which doesn't show on a card).
+                assert!(fill.a() < 70);
+            }
+        }
+    }
+
     /// The Settings window (plus its 36-point frame) always fits the screen;
     /// on a normal one it keeps its 530 × 540 size.
     #[test]
@@ -3171,7 +3273,7 @@ mod tests {
     #[test]
     fn advanced_settings_is_a_page_of_its_own() {
         use super::{Settings, SettingsTab};
-        use crate::similar::{Have, Model};
+        use crate::similar::{Have, Pick};
         use crate::slider::rig::Rig;
 
         struct Window {
@@ -3249,7 +3351,7 @@ mod tests {
         assert!(rig.state.settings.advanced_tools, "switched on");
 
         // The models for similar images, further down: CLIP is here and in
-        // use; DINOv2 is downloaded, then used.
+        // use; DINOv2 is downloaded, then used, then both together.
         for _ in 0..20 {
             rig.frame(vec![
                 egui::Event::PointerMoved(egui::pos2(560.0, 400.0)),
@@ -3262,36 +3364,49 @@ mod tests {
             ]);
         }
         rig.idle();
-        let click = |rig: &mut Rig<Window>, text: &str| {
+        // The `i`th of the `of` buttons that say `text`.
+        let click = |rig: &mut Rig<Window>, text: &str, i: usize, of: usize| {
             let found = rig.texts(text);
-            assert_eq!(found.len(), 1, "{text}");
-            assert!(found[0].bottom() < 620.0 && found[0].right() < 700.0, "{text} is in the window: {found:?}");
-            rig.frame(vec![egui::Event::PointerMoved(found[0].center())]);
-            rig.click(found[0].center());
+            assert_eq!(found.len(), of, "{text}");
+            assert!(found.iter().all(|b| b.bottom() < 620.0 && b.right() < 700.0), "{text} is in the window: {found:?}");
+            rig.frame(vec![egui::Event::PointerMoved(found[i].center())]);
+            rig.click(found[i].center());
             rig.idle();
         };
+        let both = |size: &str| {
+            format!(
+                "{size} · CLIP and DINOv2 together, for slightly better matches. Takes 3–4× as long as CLIP the first \
+                 time in a folder."
+            )
+        };
         assert!(rig.texts("Active")[0].center().y < rig.texts("Download")[0].center().y);
-        click(&mut rig, "Download");
-        assert_eq!(rig.texts("0%").len(), 1);
-        assert_eq!(rig.state.settings.similar_model, Model::Clip, "still in use meanwhile");
+        assert_eq!(rig.texts(&both("347 MB more")).len(), 1);
+        click(&mut rig, "Download", 0, 2);
+        assert_eq!(rig.texts("0%").len(), 2, "both wait for it");
+        assert_eq!(rig.state.settings.similar_model, Pick::Clip, "still in use meanwhile");
         rig.state.settings.similar_downloads.pretend = Some([Have::Here, Have::Here]);
         rig.idle();
-        click(&mut rig, "Use");
-        assert_eq!(rig.state.settings.similar_model, Model::DinoV2);
+        assert_eq!(rig.texts(&both("699 MB")).len(), 1);
+        click(&mut rig, "Use", 0, 2);
+        assert_eq!(rig.state.settings.similar_model, Pick::DinoV2);
         assert!(rig.texts("Active")[0].center().y > rig.texts("Use")[0].center().y);
+        click(&mut rig, "Use", 1, 2);
+        assert_eq!(rig.state.settings.similar_model, Pick::Both);
+        assert!(rig.texts("Active")[0].center().y > rig.texts("Use")[1].center().y);
         // With neither here, the one downloaded is the one to use.
-        rig.state.settings.similar_downloads.pretend = Some([Have::No, Have::No]);
-        rig.state.settings.similar_model = Model::Clip;
-        rig.idle();
-        let second = rig.texts("Download")[1].center();
-        rig.frame(vec![egui::Event::PointerMoved(second)]);
-        rig.click(second);
-        assert_eq!(rig.state.settings.similar_model, Model::DinoV2);
-        rig.state.settings.similar_model = Model::Clip;
+        for (i, pick) in [(1, Pick::DinoV2), (2, Pick::Both)] {
+            rig.state.settings.similar_downloads.pretend = Some([Have::No, Have::No]);
+            rig.state.settings.similar_model = Pick::Clip;
+            rig.idle();
+            click(&mut rig, "Download", i, 3);
+            assert_eq!(rig.state.settings.similar_model, pick);
+        }
+        assert_eq!(rig.texts("0%").len(), 3, "the two of them");
+        rig.state.settings.similar_model = Pick::Clip;
         rig.state.settings.similar_downloads.pretend = Some([Have::Getting(3), Have::Failed("no connection".into())]);
         rig.idle();
-        click(&mut rig, "Download");
-        assert_eq!(rig.state.settings.similar_model, Model::Clip, "it's on its way");
+        click(&mut rig, "Download", 0, 1);
+        assert_eq!(rig.state.settings.similar_model, Pick::Clip, "it's on its way");
         let saved = serde_json::to_value(&rig.state.settings).unwrap();
         assert_eq!(saved["similar_model"], "Clip");
         assert!(saved.get("similar_downloads").is_none());
@@ -3357,6 +3472,30 @@ mod tests {
         for theme in [Theme::Dark, Theme::Light, Theme::Space, Theme::Aurora, Theme::Glass, Theme::LiquidGlass] {
             let back = eframe::get_value::<Settings>(&save(theme), super::STORAGE_KEY).map(Settings::loaded);
             assert_eq!(back.map(|s| s.theme), Some(theme));
+        }
+    }
+
+    /// The black hole is saved as the starfield plus a flag, for the same
+    /// reason: a build that doesn't know it finds a backdrop it does.
+    #[test]
+    fn the_black_hole_is_saved_so_older_builds_still_load() {
+        use super::{Backdrop, Settings};
+        let all = [Backdrop::Solid, Backdrop::Starfield, Backdrop::Aurora, Backdrop::BlackHole, Backdrop::Flow];
+        for glass in all {
+            for liquid in all {
+                let mut s = Settings { glass_backdrop: glass, liquid_backdrop: liquid, ..Settings::default() };
+                let saved = serde_json::to_string(s.for_saving()).unwrap();
+                assert!(!saved.contains("BlackHole"), "{saved}");
+                let back = serde_json::from_str::<Settings>(&saved).unwrap().loaded();
+                assert_eq!((back.glass_backdrop, back.liquid_backdrop), (glass, liquid));
+                // Saved again by a build that drops what it doesn't know.
+                let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
+                let fields = older.as_object_mut().unwrap();
+                assert!(fields.remove("glass_black_hole").is_some() && fields.remove("liquid_black_hole").is_some());
+                let back = serde_json::from_value::<Settings>(older).unwrap().loaded();
+                let known = |b| if b == Backdrop::BlackHole { Backdrop::Starfield } else { b };
+                assert_eq!((back.glass_backdrop, back.liquid_backdrop), (known(glass), known(liquid)));
+            }
         }
     }
 
@@ -3430,45 +3569,6 @@ mod tests {
         rig.click(off);
         rig.idle();
         assert_eq!((rig.state.value, rig.state.changes), (0, 2));
-    }
-
-    /// A header's status line keeps to what its row has left: a long message
-    /// takes a second row and a longer one is cut short there. It never
-    /// comes nearer the title than the room kept for the orb, and the row
-    /// keeps its width. (A plain label doesn't wrap in such a row: it ran
-    /// over the title, then widened the panel.)
-    #[test]
-    fn a_header_status_keeps_to_its_room() {
-        use crate::slider::rig::Rig;
-        struct Header {
-            status: String,
-            row: egui::Rect,
-            title: egui::Rect,
-            line: egui::Rect,
-        }
-        const ORB: f32 = 44.0;
-        fn scene(ui: &mut egui::Ui, s: &mut Header) {
-            ui.set_width(360.0);
-            let row = ui.horizontal(|ui| {
-                s.title = ui.label("Tag Manager").rect;
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    s.line = super::header_status(ui, &s.status, egui::Color32::GRAY, ORB).rect;
-                });
-            });
-            s.row = row.response.rect;
-        }
-        let none = egui::Rect::NOTHING;
-        let mut rig = Rig::new(Header { status: "Tags saved".into(), row: none, title: none, line: none }, scene);
-        let one_row = rig.state.line.height();
-        let failed = "Couldn't save the tags of this picture: the file is in use by another program. ";
-        for (repeats, rows) in [(1, 2.0), (2, 2.0), (6, 2.0)] {
-            rig.state.status = failed.repeat(repeats);
-            rig.frame(vec![]);
-            let s = &rig.state;
-            assert!(s.row.width() <= 360.5, "{repeats}: the row grew to {}", s.row.width());
-            assert!(s.line.left() >= s.title.right() + ORB, "{repeats}: {:?} runs into {:?}", s.line, s.title);
-            assert!((s.line.height() - rows * one_row).abs() < 1.0, "{repeats}: {} high", s.line.height());
-        }
     }
 
     /// A dropdown row's name stops short of the note at its end. (A long

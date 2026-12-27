@@ -41,25 +41,24 @@ fn safe_name(name: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// The next picture's number: one past the highest in use — counting files
+/// would reuse a number (and overwrite a kept picture) once any had been
+/// forgotten.
+fn next_number(dir: &Path) -> u32 {
+    let numbers = std::fs::read_dir(dir).into_iter().flatten().filter_map(|e| {
+        let name = e.ok()?.file_name().to_string_lossy().to_string();
+        name.strip_prefix("img_")?.split('.').next()?.parse::<u32>().ok()
+    });
+    numbers.max().unwrap_or(0) + 1
+}
+
 /// Copy `src` into the album, encrypted, with `why` it was kept. Returns its
 /// name in the album (e.g. "img_003.jpg").
 pub fn save(kind: MemoryKind, src: &Path, why: &str) -> Result<String, String> {
     let dir = dir(kind);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_ascii_lowercase();
-    // One past the highest number in use — counting files would reuse a
-    // number (and overwrite a kept picture) once any had been forgotten.
-    let n = std::fs::read_dir(&dir)
-        .map(|d| {
-            d.filter_map(|e| {
-                let name = e.ok()?.file_name().to_string_lossy().to_string();
-                name.strip_prefix("img_")?.split('.').next()?.parse::<u32>().ok()
-            })
-            .max()
-            .unwrap_or(0)
-        })
-        .unwrap_or(0)
-        + 1;
+    let n = next_number(&dir);
     let name = format!("img_{n:03}.{ext}");
 
     let bytes = std::fs::read(src).map_err(|e| format!("read image: {e}"))?;
@@ -101,6 +100,42 @@ pub fn remove(kind: MemoryKind, name: &str) {
     let _ = std::fs::remove_file(dir.join(format!("{name}.enc")));
     let _ = std::fs::remove_file(dir.join(format!("{stem}.txt.enc")));
     let _ = std::fs::remove_file(temp_dir(kind).join(&name));
+}
+
+/// A picture taken out of the album, as it was stored (still encrypted):
+/// what [`put_back`] puts back.
+pub struct Taken {
+    picture: Vec<u8>,
+    why: Option<Vec<u8>>,
+}
+
+/// [`remove`] picture `name`, for a removal that may be undone.
+pub fn take(kind: MemoryKind, name: &str) -> Option<Taken> {
+    let name = safe_name(name)?;
+    let stem = name.split('.').next().unwrap_or(&name);
+    let dir = dir(kind);
+    let picture = std::fs::read(dir.join(format!("{name}.enc"))).ok();
+    let why = std::fs::read(dir.join(format!("{stem}.txt.enc"))).ok();
+    remove(kind, &name);
+    Some(Taken { picture: picture?, why })
+}
+
+/// Put a picture that was taken out back in. Returns its name in the album:
+/// the one it had, unless another picture has that now.
+pub fn put_back(kind: MemoryKind, name: &str, taken: &Taken) -> Option<String> {
+    let name = safe_name(name)?;
+    let dir = dir(kind);
+    std::fs::create_dir_all(&dir).ok()?;
+    let (stem, ext) = name.split_once('.').unwrap_or((&name, "jpg"));
+    let free = !dir.join(format!("{stem}.txt.enc")).exists() && !dir.join(format!("{name}.enc")).exists();
+    let stem = if free { stem.to_string() } else { format!("img_{:03}", next_number(&dir)) };
+    let name = format!("{stem}.{ext}");
+    // (Stored as it was read: it's encrypted already.)
+    crate::secret::write_private(dir.join(format!("{name}.enc")), &taken.picture).ok()?;
+    if let Some(why) = &taken.why {
+        let _ = crate::secret::write_private(dir.join(format!("{stem}.txt.enc")), why);
+    }
+    Some(name)
 }
 
 /// Delete the whole album (all its memories were cleared).

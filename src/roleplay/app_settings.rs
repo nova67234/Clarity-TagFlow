@@ -23,8 +23,7 @@ use crate::settings::{Layout, Settings, UI_SCALE_STEPS};
 use crate::theme::{Backdrop, Theme};
 use crate::train::krea2::{Optimizer, TrainPreset};
 
-/// The Krea 2 view's own settings the character's pictures are made with
-/// (`GenerateState::picture_settings`).
+/// The Krea 2 view's own settings (`GenerateState::picture_settings`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PictureSettings {
     /// The edge a square picture has; the other shapes scale with it.
@@ -39,6 +38,9 @@ pub struct App<'a> {
     /// `None` where nothing generates (the macOS build).
     pub picture: Option<&'a mut PictureSettings>,
 }
+
+/// The settings that are only there where something generates.
+const KREA_2: &str = "Text to Image with Krea 2";
 
 /// What the character may do with a setting.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,9 +137,10 @@ const ROLE_PLAY: &str = "Role play";
 const THEMES: [&str; 6] = ["dark", "light", "space", "aurora", "glass", "liquid glass"];
 const THEME_OF: [Theme; 6] =
     [Theme::Dark, Theme::Light, Theme::Space, Theme::Aurora, Theme::Glass, Theme::LiquidGlass];
-const BACKDROPS: [&str; 4] = ["solid", "starfield", "aurora", "flowing colours"];
-const BACKDROP_OF: [Backdrop; 4] = [Backdrop::Solid, Backdrop::Starfield, Backdrop::Aurora, Backdrop::Flow];
-const SIMILAR: [&str; 2] = ["clip", "dinov2"];
+const BACKDROPS: [&str; 5] = ["solid", "starfield", "aurora", "black hole", "flowing colours"];
+const BACKDROP_OF: [Backdrop; 5] =
+    [Backdrop::Solid, Backdrop::Starfield, Backdrop::Aurora, Backdrop::BlackHole, Backdrop::Flow];
+const SIMILAR: [&str; 3] = ["clip", "dinov2", "both"];
 const LAYOUTS: [&str; 2] = ["panels", "gallery"];
 const PANES: [&str; 2] = ["dark", "light"];
 const THINKING: [&str; 5] = ["off", "low", "medium", "high", "max"];
@@ -222,9 +225,9 @@ static ENTRIES: &[Entry] = &[
     switch!("General", "live_file_updates", "Live file updates", Free, "new files in the open folder show up by themselves", a => a.settings.live_file_updates),
     switch!("General", "advanced_tools", "Advanced settings", Free, "Find Issues can turn videos into images; the viewer and gallery get a button to find similar images; pictures in Text to Image get one that shows how they were made", a => a.settings.advanced_tools),
     Entry {
-        group: "General", key: "similar_model", label: "Model for similar images", kind: Kind::Choice(&SIMILAR), rule: Rule::Free, about: "clip goes by what's in a picture, dinov2 by its looks; for the advanced settings",
-        get: |a| name_of(&a.settings.similar_model, &crate::similar::Model::ALL, &SIMILAR),
-        set: |a, v| a.settings.similar_model = crate::similar::Model::ALL[at(&SIMILAR, v)],
+        group: "General", key: "similar_model", label: "Model for similar images", kind: Kind::Choice(&SIMILAR), rule: Rule::Free, about: "clip goes by what's in a picture, dinov2 by its looks, both is a little better but slower; for the advanced settings",
+        get: |a| name_of(&a.settings.similar_model, &crate::similar::Pick::ALL, &SIMILAR),
+        set: |a, v| a.settings.similar_model = crate::similar::Pick::ALL[at(&SIMILAR, v)],
     },
     #[cfg(feature = "avif")]
     switch!("General", "extended_formats", "Extended formats", Free, "opens AVIF, HEIC and camera RAW", a => a.settings.enable_extended_formats),
@@ -264,7 +267,7 @@ static ENTRIES: &[Entry] = &[
     },
     Entry {
         // (Not flowing colours: see `Settings::liquid_backdrop`.)
-        group: "Appearance", key: "glass_backdrop", label: "Glass backdrop", kind: Kind::Choice(BACKDROPS.split_at(3).0), rule: Rule::Free, about: "theme glass only",
+        group: "Appearance", key: "glass_backdrop", label: "Glass backdrop", kind: Kind::Choice(BACKDROPS.split_at(4).0), rule: Rule::Free, about: "theme glass only",
         get: |a| name_of(&a.settings.glass_backdrop, &BACKDROP_OF, &BACKDROPS),
         set: |a, v| a.settings.glass_backdrop = BACKDROP_OF[at(&BACKDROPS, v)],
     },
@@ -335,15 +338,20 @@ static ENTRIES: &[Entry] = &[
     switch!("Role play", "own_goals", "Goals of its own", Free, "", a => a.rp.own_goals),
     switch!("Role play", "grows_on_its_own", "Grows on its own", Free, "your traits and persona change with the story", a => a.rp.own_growth),
     fact!("Role play", "advanced_mode", "Advanced mode", "what lets you do this; AI Settings → Role play", a => on_off(a.rp.advanced)),
+    fact!("Role play", "regular_memories", "Regular memories", "whether you may use what the ordinary AI remembers; AI Settings → Role play", a => match (a.rp.regular_memories, a.rp.regular_always) {
+        (false, _) => "off".to_string(),
+        (true, false) => "on, asks first".to_string(),
+        (true, true) => "on, always allowed".to_string(),
+    }),
+    fact!("Role play", "krea_prompts", "Krea 2 prompts", "whether you may write them; the switch is in the chat's Tools menu", a => on_off(a.rp.pictures)),
     // --- Text to Image, on Krea 2 ---
-    fact!("Your pictures", "makes_pictures", "Krea 2 for the character", "whether you may make pictures; the Krea 2 prompts switch in the chat's Tools menu", a => on_off(a.rp.pictures)),
     Entry {
-        group: "Your pictures", key: "picture_size", label: "Krea 2 picture size", kind: Kind::Number(512.0, 2048.0, 64.0), rule: Rule::Free, about: "pixels; bigger is slower",
+        group: KREA_2, key: "picture_size", label: "Krea 2 picture size", kind: Kind::Number(512.0, 2048.0, 64.0), rule: Rule::Free, about: "pixels; bigger is slower",
         get: |a| a.picture.as_ref().map(|p| p.size.to_string()).unwrap_or_default(),
         set: |a, v| if let Some(p) = &mut a.picture { p.size = num(v) as i32 },
     },
     Entry {
-        group: "Your pictures", key: "picture_steps", label: "Krea 2 steps", kind: Kind::Number(1.0, 50.0, 1.0), rule: Rule::Free, about: "more is slower",
+        group: KREA_2, key: "picture_steps", label: "Krea 2 steps", kind: Kind::Number(1.0, 50.0, 1.0), rule: Rule::Free, about: "more is slower",
         get: |a| a.picture.as_ref().map(|p| p.steps.to_string()).unwrap_or_default(),
         set: |a, v| if let Some(p) = &mut a.picture { p.steps = num(v) as i32 },
     },
@@ -426,7 +434,7 @@ impl Entry {
     /// It is there to be seen: the picture settings only where there are
     /// pictures.
     fn shown(&self, app: &App) -> bool {
-        self.group != "Your pictures" || app.picture.is_some()
+        self.group != KREA_2 || app.picture.is_some()
     }
 
     /// The values it takes, as the list has them (a switch's go without
@@ -803,6 +811,8 @@ mod tests {
             ("ai_voice_ref_text", "goes with the file"),
             ("last_ai_model", "looked at (tagger)"),
             ("liquid_glass", "how the theme is saved"),
+            ("glass_black_hole", "how the backdrop is saved"),
+            ("liquid_black_hole", "how the backdrop is saved"),
             ("input_folder", "looked at (folders)"),
             ("output_folder", "looked at (folders)"),
             ("ftp_enabled", "looked at (ftp)"),
@@ -876,6 +886,8 @@ mod tests {
             ("theme", "`light`", "light"),
             ("Colour theme", "\"Space\"", "space"),
             ("liquid_glass_backdrop", "flowing", "flowing colours"),
+            ("liquid_glass_backdrop", "Black Hole", "black hole"),
+            ("glass_backdrop", "black hole", "black hole"),
             ("interface_size", "Auto", "auto"),
             ("interface_size", "120%", "125%"),
             ("interface_size", "1.5", "150%"),

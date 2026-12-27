@@ -2,10 +2,9 @@
 //! compiled out on macOS via `#[cfg(not(target_os = "macos"))]` on its `mod`
 //! declaration, since Pixal3D needs an NVIDIA CUDA GPU).
 //!
-//! UI mirrors TencentARC's Pixal3D web app (the controls map to its `/generate_3d`
-//! and `/extract_glb` API params): a source image, generation settings (seed,
-//! resolution, sparse-structure / shape / texture guidance + steps), a
-//! Generate 3D button, and GLB extraction settings. Styled after the Tag Manager.
+//! The view ([`view`]) has the generators' layout: the picture, the settings of
+//! TencentARC's Pixal3D web app (seed, resolution, the three stages' steps and
+//! guidance, the mesh's triangles and texture size) and the log.
 //!
 //! Backend status: fully wired. "Setup Requirements" provisions a self-contained
 //! runtime (standalone Python + cu128 PyTorch + prebuilt CUDA-kernel wheels +
@@ -13,21 +12,19 @@
 //! from public sources — no Hugging Face login needed (DINOv3 comes from the open
 //! camenduru mirror; the gated RMBG-2.0 is swapped for ZhengPeng7/BiRefNet).
 //! Generate runs real inference and writes a PNG-textured GLB, shown in the centre
-//! viewer (src/scene3d.rs). Requires an NVIDIA GPU + CUDA Toolkit + MSVC (the
-//! latter two only for nvdiffrast's first-use compile, as with NATTEN).
+//! viewer (src/scene3d.rs), through a runner of our own ([`RUNNER_PY`]): Pixal3D's
+//! command line has no flags for most of the settings. Requires an NVIDIA GPU +
+//! CUDA Toolkit + MSVC (the latter two only for nvdiffrast's first-use compile, as
+//! with NATTEN).
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::SystemTime;
 
 use eframe::egui;
-use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText};
 
-use crate::slider::PillSlider;
-use crate::theme::{ACCENT1, EDGE, MUTED, PANEL, TEXT};
-
-const GREEN: Color32 = Color32::from_rgb(46, 160, 67);
-const RED: Color32 = Color32::from_rgb(220, 70, 70);
+mod view;
+pub use view::show;
 
 /// Messages streamed from a background runner (setup / generate) to the UI.
 enum RunnerMsg {
@@ -39,29 +36,65 @@ enum RunnerMsg {
     Done(bool),
 }
 
-pub struct Pixal3DState {
-    // --- Generation settings (match the Pixal3D /generate_3d API) ---
+/// One of the pipeline's three stages: how many steps it takes, and how
+/// closely it follows the picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Stage {
+    steps: i32,
+    guidance: f32,
+}
+
+/// What a run is made with, each at Pixal3D's own default.
+#[derive(Clone, PartialEq, Debug)]
+struct RunSettings {
     seed: i64,
-    randomize_seed: bool,
+    /// 1024 or 1536: the two its pipeline has.
     resolution: i32,
-    ss_guidance: f32,
-    ss_steps: i32,
-    shape_guidance: f32,
-    shape_steps: i32,
-    tex_guidance: f32,
-    tex_steps: i32,
-    // --- GLB extraction (match /extract_glb) ---
-    decimation: i32,
-    texture_size: i32,
-    /// Hugging Face token (for gated models like briaai/RMBG-2.0). Session-only.
-    hf_token: String,
-    /// Low-VRAM mode (loads models on-demand; ~fits 16 GB vs ~18 GB standard).
+    /// Load the models one at a time (~10-12 GB of VRAM, not ~18).
     low_vram: bool,
-    /// Whether the gear's settings popup (runtime setup + HF token) is open.
-    settings_open: bool,
-    // --- Log (collapsible, Z-Image style) ---
+    /// The rough form, then the surface, then its colours and materials.
+    structure: Stage,
+    shape: Stage,
+    texture: Stage,
+    /// The most triangles the GLB keeps, and the size of its texture.
+    triangles: i32,
+    texture_size: i32,
+}
+
+const STRUCTURE: Stage = Stage { steps: 12, guidance: 7.5 };
+const SHAPE: Stage = Stage { steps: 12, guidance: 7.5 };
+const TEXTURE: Stage = Stage { steps: 12, guidance: 1.0 };
+const TRIANGLES: i32 = 1_000_000;
+const TEXTURE_SIZE: i32 = 4096;
+
+impl Default for RunSettings {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            resolution: 1024,
+            low_vram: true,
+            structure: STRUCTURE,
+            shape: SHAPE,
+            texture: TEXTURE,
+            triangles: TRIANGLES,
+            texture_size: TEXTURE_SIZE,
+        }
+    }
+}
+
+pub struct Pixal3DState {
+    settings: RunSettings,
+    randomize_seed: bool,
+    /// The setting open over the settings bar, if one is.
+    open_setting: Option<view::Setting>,
+    /// The chosen picture, as the view shows it.
+    preview: view::Preview,
+    /// Hugging Face token, for a gated model of one's own (kept encrypted).
+    hf_token: String,
+    /// The setup button's card is open.
+    show_setup: bool,
     show_log: bool,
-    /// Brief green/red flash on the copy-log button after a click.
+    /// When the log was last copied, and whether it could be.
     copy_flash: Option<(std::time::Instant, bool)>,
     // --- Status / background runner ---
     status: String,
@@ -75,31 +108,15 @@ pub struct Pixal3DState {
     pub last_glb: Option<PathBuf>,
 }
 
-/// The Pixal3D space's defaults for the quality and GLB knobs — also where
-/// their sliders' notches sit.
-const DEFAULT_GUIDANCE: f32 = 7.5;
-const DEFAULT_TEX_GUIDANCE: f32 = 1.0;
-const DEFAULT_STEPS: i32 = 12;
-const DEFAULT_DECIMATION: i32 = 50_000;
-
 impl Default for Pixal3DState {
     fn default() -> Self {
         Self {
-            // Defaults from the Pixal3D space.
-            seed: 0,
+            settings: RunSettings::default(),
             randomize_seed: true,
-            resolution: 1024,
-            ss_guidance: DEFAULT_GUIDANCE,
-            ss_steps: DEFAULT_STEPS,
-            shape_guidance: DEFAULT_GUIDANCE,
-            shape_steps: DEFAULT_STEPS,
-            tex_guidance: DEFAULT_TEX_GUIDANCE,
-            tex_steps: DEFAULT_STEPS,
-            decimation: DEFAULT_DECIMATION,
-            texture_size: 1024,
+            open_setting: None,
+            preview: view::Preview::default(),
             hf_token: load_hf_token(),
-            low_vram: true,
-            settings_open: false,
+            show_setup: false,
             show_log: false,
             copy_flash: None,
             status: "Ready".to_string(),
@@ -116,7 +133,7 @@ impl Default for Pixal3DState {
 /// Newest `.glb` in the Pixal3D outputs dir, so a previously generated model is
 /// shown in the centre viewer when the app restarts.
 fn latest_glb() -> Option<PathBuf> {
-    let dir = crate::tagger::models_root().join("pixal3d").join("outputs");
+    let dir = base_dir().join("outputs");
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(Result::ok)
@@ -125,9 +142,8 @@ fn latest_glb() -> Option<PathBuf> {
         .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
-/// Render the Pixal3D generation view into the right panel.
-pub fn show(ui: &mut egui::Ui, state: &mut Pixal3DState, current_image: Option<&Path>) {
-    // Drain any background-runner messages (the Setup Requirements job).
+/// Take in what the background job (the setup or a run) has said since.
+fn drain_runner(state: &mut Pixal3DState, ctx: &egui::Context) {
     if let Some(rx) = &state.rx {
         let mut finished = false;
         while let Ok(msg) = rx.try_recv() {
@@ -146,417 +162,186 @@ pub fn show(ui: &mut egui::Ui, state: &mut Pixal3DState, current_image: Option<&
             state.rx = None;
         }
         if state.running {
-            ui.ctx().request_repaint();
+            ctx.request_repaint();
         }
     }
-
-    // The column is taller than short windows — scroll the whole view, with
-    // the scrollbar riding the panel edge (same treatment as the generator
-    // views and the Settings window).
-    const SCROLL_GUTTER: f32 = 12.0;
-    let mut scroll_ui = crate::edge_scroll_ui(ui, SCROLL_GUTTER);
-    egui::ScrollArea::vertical()
-        .id_salt("pixal3d_scroll")
-        .auto_shrink([false, false])
-        .show(&mut scroll_ui, |ui| {
-            ui.set_max_width(ui.available_width() - SCROLL_GUTTER);
-            show_body(ui, state, current_image);
-        });
-    crate::edge_scroll_done(ui, &scroll_ui, SCROLL_GUTTER);
 }
 
-/// The scrollable column: header bar, the Setup / Generation / Quality / GLB
-/// cards, the Generate button, and the collapsible log.
-fn show_body(ui: &mut egui::Ui, state: &mut Pixal3DState, current_image: Option<&Path>) {
-    // --- Header bar (title + status + orb), mirroring the Tag Manager. ---
-    egui::Frame::new()
-        .fill(PANEL())
-        .stroke(egui::Stroke::new(1.0_f32, EDGE()))
-        .corner_radius(CornerRadius::same(18))
-        .inner_margin(Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            ui.set_height(40.0);
-            ui.horizontal_centered(|ui| {
-                ui.label(RichText::new("Pixal3D").color(TEXT()).strong().size(14.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let color = if state.status_err { RED } else if state.running { ACCENT1() } else { GREEN };
-                    // The text keeps to the room the title and the orb
-                    // (30 + the 6 before it) leave it.
-                    let orb_room = 36.0 + ui.spacing().item_spacing.x;
-                    crate::settings::header_status(ui, &state.status, color, orb_room);
-                    ui.add_space(6.0);
-                    state.orb.set_state(if state.status_err {
-                        crate::ai_orb::OrbState::Error
-                    } else if state.running {
-                        crate::ai_orb::OrbState::Thinking
-                    } else {
-                        crate::ai_orb::OrbState::Idle
-                    });
-                    state.orb.show(ui, 30.0, None);
-                });
-            });
-        });
-
-    ui.add_space(6.0);
-
-    // --- Settings gear (Tag Manager style): opens the popup holding the
-    // one-time runtime setup + the optional HF token. ---
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let gear = egui::include_image!("../icons/settings.svg");
-            let gear_resp = crate::svg_button(ui, gear, "Setup & settings", 18.0, MUTED());
-            if gear_resp.clicked() {
-                state.settings_open = !state.settings_open;
-            }
-            settings_popup(&gear_resp, state);
-        });
-    });
-
-    ui.add_space(6.0);
-
-    // --- Generation card: source, VRAM mode, resolution, seed. ---
-    crate::settings::section(ui, "Generation", |ui| {
-        let name = current_image
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned());
-        crate::settings::row(ui, "Source image", None, |ui| {
-            match &name {
-                Some(n) => ui.add(
-                    egui::Label::new(RichText::new(n).color(TEXT()).size(12.0)).truncate(),
-                ),
-                None => ui.label(
-                    RichText::new("None — pick one in the browser").color(MUTED()).size(12.0),
-                ),
-            };
-        });
-        crate::settings::row_sep(ui);
-        crate::settings::row(
-            ui,
-            "Low VRAM mode",
-            Some("Recommended for 16 GB of VRAM or less."),
-            |ui| {
-                crate::settings::switch(ui, &mut state.low_vram);
-            },
-        );
-        crate::settings::row_sep(ui);
-        crate::settings::row(ui, "Resolution", None, |ui| {
-            crate::settings::pill_choice(
-                ui,
-                "pixal3d_res",
-                110.0,
-                &mut state.resolution,
-                &[(512, "512"), (1024, "1024"), (1536, "1536")],
-            );
-        });
-        crate::settings::row_sep(ui);
-        crate::settings::row(
-            ui,
-            "Randomize seed",
-            Some("Off lets you re-run the exact same generation."),
-            |ui| {
-                crate::settings::switch(ui, &mut state.randomize_seed);
-            },
-        );
-        if !state.randomize_seed {
-            crate::settings::row_sep(ui);
-            crate::settings::row(ui, "Seed", None, |ui| {
-                ui.add(egui::DragValue::new(&mut state.seed).range(0..=i64::MAX));
-            });
-        }
-    });
-
-    // --- Quality card: guidance/steps for the three pipeline stages. ---
-    crate::settings::section(ui, "Quality", |ui| {
-        slider_row(ui, "Sparse guidance", &mut state.ss_guidance, 0.0..=12.0, DEFAULT_GUIDANCE);
-        crate::settings::row_sep(ui);
-        int_slider_row(ui, "Sparse steps", &mut state.ss_steps, 1..=50, DEFAULT_STEPS);
-        crate::settings::row_sep(ui);
-        slider_row(ui, "Shape guidance", &mut state.shape_guidance, 0.0..=12.0, DEFAULT_GUIDANCE);
-        crate::settings::row_sep(ui);
-        int_slider_row(ui, "Shape steps", &mut state.shape_steps, 1..=50, DEFAULT_STEPS);
-        crate::settings::row_sep(ui);
-        slider_row(ui, "Texture guidance", &mut state.tex_guidance, 0.0..=12.0, DEFAULT_TEX_GUIDANCE);
-        crate::settings::row_sep(ui);
-        int_slider_row(ui, "Texture steps", &mut state.tex_steps, 1..=50, DEFAULT_STEPS);
-    });
-
-    // --- GLB extraction card. ---
-    crate::settings::section(ui, "GLB Extraction", |ui| {
-        int_slider_row(ui, "Simplify (tris)", &mut state.decimation, 5_000..=200_000, DEFAULT_DECIMATION);
-        crate::settings::row_sep(ui);
-        crate::settings::row(ui, "Texture size", None, |ui| {
-            crate::settings::pill_choice(
-                ui,
-                "pixal3d_texsize",
-                110.0,
-                &mut state.texture_size,
-                &[(512, "512"), (1024, "1024"), (2048, "2048")],
-            );
-        });
-        crate::settings::row_sep(ui);
-        crate::settings::row(
-            ui,
-            "Extract from the last run",
-            None,
-            |ui| {
-                let extract = egui::Button::new(RichText::new("Extract GLB").color(TEXT())).corner_radius(crate::PILL);
-                if ui.add_enabled(!state.running, extract).clicked() {
-                    state.status = "Pixal3D runtime not installed — Extract GLB unavailable".into();
-                    state.status_err = true;
-                }
-            },
-        );
-    });
-
-    // --- Generate (primary), after the settings like Z-Image. ---
-    let gen_btn = egui::Button::new(RichText::new("Generate 3D").color(Color32::WHITE).strong())
-        .fill(ACCENT1())
-        .corner_radius(crate::PILL);
-    let enabled = !state.running && current_image.is_some();
-    if ui.add_enabled_ui(enabled, |ui| ui.add_sized(egui::vec2(ui.available_width(), 34.0), gen_btn)).inner.clicked() {
-        start_generate(state, ui.ctx(), current_image);
-    }
-
-    ui.add_space(8.0);
-
-    ui.add_space(8.0);
-
-    // --- Log (collapsible, Z-Image style: disclosure pill + flashing copy). ---
-    ui.horizontal(|ui| {
-        // SVG disclosure arrow: drop-down when open, right when collapsed.
-        let arrow_src = if state.show_log {
-            egui::include_image!("../icons/arrow_drop_down.svg")
-        } else {
-            egui::include_image!("../icons/arrow_right.svg")
-        };
-        // Fixed-size pill drawn by hand so it never resizes with the content.
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(46.0, 18.0), egui::Sense::click());
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-        if ui.is_rect_visible(rect) {
-            let visuals = *ui.style().interact(&resp);
-            let txt = visuals.text_color();
-            ui.painter().rect(
-                rect,
-                egui::CornerRadius::same(10),
-                visuals.weak_bg_fill,
-                visuals.bg_stroke,
-                egui::StrokeKind::Inside,
-            );
-            // Lay out the "Log" label, then centre [icon | gap | text] as a group.
-            let icon = 14.0_f32;
-            let gap = 3.0_f32;
-            let galley = ui.painter().layout_no_wrap("Log".to_owned(), egui::FontId::proportional(11.0), txt);
-            let content_w = icon + gap + galley.size().x;
-            let x0 = rect.center().x - content_w / 1.7;
-            let cy = rect.center().y;
-            let icon_rect = egui::Rect::from_min_size(egui::pos2(x0, cy - icon / 2.0), egui::vec2(icon, icon));
-            egui::Image::new(arrow_src)
-                .tint(crate::theme::icon_tint(txt))
-                .paint_at(ui, icon_rect);
-            ui.painter()
-                .galley(egui::pos2(x0 + icon + gap, cy - galley.size().y / 2.0), galley, txt);
-        }
-        if resp.clicked() {
-            state.show_log = !state.show_log;
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Flash the copy icon green (copied) or red (failed) for ~0.9s.
-            const COPY_FLASH_SECS: f32 = 0.9;
-            let flash_tint = match state.copy_flash {
-                Some((when, ok)) if when.elapsed().as_secs_f32() < COPY_FLASH_SECS => {
-                    ui.ctx().request_repaint();
-                    Some(if ok { GREEN } else { RED })
-                }
-                _ => None,
-            };
-            let tint = flash_tint.unwrap_or_else(|| crate::theme::icon_tint(MUTED()));
-            let copy_icon = egui::Image::new(egui::include_image!("../icons/copy.svg"))
-                .fit_to_exact_size(egui::vec2(16.0, 16.0))
-                .tint(tint);
-            let copy = egui::Button::image(copy_icon).frame(false);
-            let tip = match state.copy_flash {
-                Some((_, true)) if flash_tint.is_some() => "Copied!",
-                Some((_, false)) if flash_tint.is_some() => "Copy failed",
-                _ => "Copy the log",
-            };
-            if ui.add_enabled(!state.log.is_empty(), copy).on_hover_text(tip).clicked() {
-                let ok = arboard::Clipboard::new()
-                    .and_then(|mut c| c.set_text(state.log.join("\n")))
-                    .is_ok();
-                state.copy_flash = Some((std::time::Instant::now(), ok));
-            }
-        });
-    });
-    if state.show_log {
-        let log_bg = crate::theme::console_bg();
-        egui::Frame::new()
-            .fill(log_bg)
-            .corner_radius(CornerRadius::same(22))
-            .inner_margin(Margin::same(10))
-            .stroke(egui::Stroke::new(1.0_f32, EDGE()))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .id_salt("pixal3d_log")
-                    .max_height(180.0)
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        // Keep scrolling while a text selection is dragged past the edge.
-                        crate::drag_select_autoscroll(ui);
-                        if state.log.is_empty() {
-                            ui.label(RichText::new("Output will appear here.").color(MUTED()).monospace().size(12.0));
-                        } else {
-                            for line in &state.log {
-                                ui.label(RichText::new(line).color(TEXT()).monospace().size(12.0));
-                            }
-                        }
-                    });
-            });
-    }
+/// The install folder, and the Python in it.
+fn base_dir() -> PathBuf {
+    crate::tagger::models_root().join("pixal3d")
 }
 
-/// The gear's settings popup, dropping down under the anchor (the Tag Manager
-/// pattern): the one-time runtime install and the optional HF token. Values
-/// apply live; a click outside or Escape closes it.
-fn settings_popup(anchor: &egui::Response, state: &mut Pixal3DState) {
-    if !state.settings_open {
-        return;
-    }
-    let mut open = true;
-    let mut esc = false;
-
-    egui::Popup::from_response(anchor)
-        .open_bool(&mut open)
-        .align(egui::RectAlign::BOTTOM_END)
-        .width(340.0)
-        .gap(6.0)
-        .frame(crate::float_card_frame(22))
-        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
-            esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-
-            crate::settings::section(ui, "Setup", |ui| {
-                crate::settings::row(
-                    ui,
-                    "Runtime",
-                    Some("One-time install — NVIDIA GPU required."),
-                    |ui| {
-                        let setup =
-                            egui::Button::new(RichText::new("Setup Requirements").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(96, 99, 105))
-                                .corner_radius(crate::PILL);
-                        if ui
-                            .add_enabled_ui(!state.running, |ui| {
-                                ui.add_sized(egui::vec2(150.0, 28.0), setup)
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            start_setup(state, ui.ctx());
-                        }
-                    },
-                );
-                crate::settings::row_sep(ui);
-                // Setup pulls every model from public sources (DINOv3 via the
-                // open camenduru mirror, BiRefNet for background removal), so no
-                // Hugging Face login is needed — the field only exists for
-                // gated models.
-                crate::settings::row(
-                    ui,
-                    "HF token",
-                    Some("Optional — every model comes from public sources."),
-                    |ui| {
-                        let resp = crate::settings::pill_field(
-                            ui,
-                            150.0,
-                            crate::emoji::TextEdit::singleline(&mut state.hf_token).password(true),
-                        )
-                        .on_hover_ui(|ui| {
-                                ui.set_max_width(260.0);
-                                ui.label(
-                                    "Only add a token if you want to use your own gated model — \
-                                     \"Setup Requirements\" needs no Hugging Face login.",
-                                );
-                                crate::arrow_link(
-                                    ui,
-                                    "Manage Hugging Face tokens",
-                                    "https://huggingface.co/settings/tokens",
-                                    None,
-                                );
-                            });
-                        // Persist (encrypted) once the user finishes editing.
-                        if resp.lost_focus() {
-                            save_hf_token(&state.hf_token);
-                        }
-                    },
-                );
-            });
-        });
-
-    state.settings_open = open && !esc;
-}
-
-/// A Settings-style row holding a right-aligned float slider (its notch at
-/// `default`).
-fn slider_row(ui: &mut egui::Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, default: f32) {
-    crate::settings::row(ui, label, None, |ui| {
-        ui.spacing_mut().slider_width = 90.0;
-        ui.add(PillSlider::new(value, range).fixed_decimals(1).default_value(default as f64));
-    });
-}
-
-/// A Settings-style row holding a right-aligned integer slider (its notch at
-/// `default`).
-fn int_slider_row(ui: &mut egui::Ui, label: &str, value: &mut i32, range: std::ops::RangeInclusive<i32>, default: i32) {
-    crate::settings::row(ui, label, None, |ui| {
-        ui.spacing_mut().slider_width = 90.0;
-        ui.add(PillSlider::new(value, range).default_value(default as f64));
-    });
-}
-
-/// Run Pixal3D inference on the selected image: `inference.py --image … --output
-/// …`, streaming output to the log. Produces a GLB under `tools/pixal3d/outputs`.
-/// `ATTN_BACKEND=sdpa` avoids the flash-attn dependency.
-fn start_generate(state: &mut Pixal3DState, ctx: &egui::Context, current_image: Option<&Path>) {
-    let Some(img) = current_image else {
-        state.status = "No image selected".into();
-        state.status_err = true;
-        return;
-    };
-    let base = crate::tagger::models_root().join("pixal3d");
-    let src = base.join("Pixal3D-master");
-    let py = if cfg!(windows) {
+fn python_in(base: &Path) -> PathBuf {
+    if cfg!(windows) {
         base.join("python").join("python.exe")
     } else {
         base.join("python").join("bin").join("python3")
-    };
-    if !src.join("inference.py").exists() || !py.exists() {
-        state.status = "Requirements not installed — click Setup Requirements".into();
-        state.status_err = true;
-        return;
     }
+}
+
+/// Where that Python's packages are.
+fn site_packages(base: &Path) -> PathBuf {
+    if cfg!(windows) {
+        base.join("python").join("Lib").join("site-packages")
+    } else {
+        base.join("python").join("lib").join("python3.12").join("site-packages")
+    }
+}
+
+/// How far the setup got.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Installed {
+    /// Not run yet, or it stopped before it was through.
+    No,
+    /// All but nvdiffrast, which has to be compiled: a run would do all its
+    /// work and then have nothing to save the model with.
+    NoExporter,
+    Yes,
+}
+
+/// What is there of what a run needs. (The setup carries on past a step that
+/// failed, so having the source and the Python says little: each step's own
+/// package is looked for.)
+fn installed() -> Installed {
+    #[cfg(test)]
+    if let Some(installed) = INSTALLED_FOR_TEST.get() {
+        return installed;
+    }
+    installed_in(&base_dir())
+}
+
+fn installed_in(base: &Path) -> Installed {
+    let src = base.join("Pixal3D-master");
+    let site = site_packages(base);
+    let core = [
+        python_in(base),
+        src.join("inference.py"),
+        src.join("weights").join("pipeline.json"),
+        site.join("torch"),
+        // (Pixal3D's own requirements go in all together or not at all.)
+        site.join("moge"),
+        site.join("trimesh"),
+        site.join("cumesh"),
+        site.join("o_voxel_vb_ap").join("postprocess.py"),
+    ];
+    if !core.iter().all(|part| part.exists()) {
+        Installed::No
+    } else if !site.join("nvdiffrast").exists() {
+        Installed::NoExporter
+    } else {
+        Installed::Yes
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`installed`] answers in a test, whatever this machine has.
+    static INSTALLED_FOR_TEST: std::cell::Cell<Option<Installed>> = const { std::cell::Cell::new(None) };
+    /// The runs a test's clicks would have started, as their arguments.
+    static RUNS_FOR_TEST: std::cell::RefCell<Vec<Vec<String>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Pixal3D's own `inference.py`, run with everything the view sets. Its
+/// command line takes only the seed, the resolution and Low VRAM, but the
+/// function under it takes each stage's steps and guidance; the mesh's size
+/// is written into its call to the GLB exporter, so it's changed there.
+const RUNNER_PY: &str = r#"# Written by Clarity TagFlow before each run: changes here are lost.
+import argparse, os, sys
+sys.path.insert(0, os.getcwd())
+
+p = argparse.ArgumentParser()
+for name in ("image", "output", "model_path"):
+    p.add_argument("--" + name, required=True)
+for name in ("seed", "resolution", "triangles", "texture_size", "ss_steps", "shape_steps", "tex_steps"):
+    p.add_argument("--" + name, type=int, required=True)
+for name in ("ss_guidance", "shape_guidance", "tex_guidance"):
+    p.add_argument("--" + name, type=float, required=True)
+p.add_argument("--low_vram", action="store_true")
+a = p.parse_args()
+
+import inference
+
+exporter = getattr(inference.o_voxel, "postprocess", None)
+if exporter is None:
+    sys.exit("ERROR: the GLB exporter is missing (nvdiffrast): run Setup Requirements again. "
+             "It needs the CUDA Toolkit and the MSVC Build Tools.")
+to_glb = exporter.to_glb
+
+
+def sized(*args, **kwargs):
+    kwargs.update(decimation_target=a.triangles, texture_size=a.texture_size)
+    return to_glb(*args, **kwargs)
+
+
+exporter.to_glb = sized
+inference.run_inference(
+    image_path=a.image, output_path=a.output, seed=a.seed, model_path=a.model_path,
+    low_vram=a.low_vram, resolution=a.resolution,
+    ss_sampling_steps=a.ss_steps, ss_guidance_strength=a.ss_guidance,
+    shape_slat_sampling_steps=a.shape_steps, shape_slat_guidance_strength=a.shape_guidance,
+    tex_slat_sampling_steps=a.tex_steps, tex_slat_guidance_strength=a.tex_guidance,
+)
+"#;
+
+/// [`RUNNER_PY`]'s arguments for a run.
+fn run_args(image: &Path, out: &Path, weights: &Path, s: &RunSettings) -> Vec<String> {
+    let mut args: Vec<String> = [
+        ("--image", image.to_string_lossy().into_owned()),
+        ("--output", out.to_string_lossy().into_owned()),
+        ("--model_path", weights.to_string_lossy().into_owned()),
+        ("--seed", s.seed.to_string()),
+        ("--resolution", s.resolution.to_string()),
+        ("--triangles", s.triangles.to_string()),
+        ("--texture_size", s.texture_size.to_string()),
+        ("--ss_steps", s.structure.steps.to_string()),
+        ("--shape_steps", s.shape.steps.to_string()),
+        ("--tex_steps", s.texture.steps.to_string()),
+        ("--ss_guidance", s.structure.guidance.to_string()),
+        ("--shape_guidance", s.shape.guidance.to_string()),
+        ("--tex_guidance", s.texture.guidance.to_string()),
+    ]
+    .into_iter()
+    .flat_map(|(name, value)| [name.to_string(), value])
+    .collect();
+    if s.low_vram {
+        args.push("--low_vram".to_string());
+    }
+    args
+}
+
+/// Run Pixal3D on `img` ([`RUNNER_PY`]), streaming output to the log. Produces a
+/// GLB under `tools/pixal3d/outputs`. `ATTN_BACKEND=sdpa` avoids the flash-attn
+/// dependency.
+fn start_generate(state: &mut Pixal3DState, ctx: &egui::Context, img: &Path) {
+    let base = base_dir();
+    let src = base.join("Pixal3D-master");
+    let py = python_in(&base);
 
     if state.randomize_seed {
         // Derive a fresh seed; no rng crate, so fold the wall clock.
         let n = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0);
-        state.seed = (n.unsigned_abs() % 1_000_000) as i64;
+        state.settings.seed = (n.unsigned_abs() % 1_000_000) as i64;
     }
-    // Persist the token (encrypted) whenever a run starts, in case it was typed
-    // and the user hit Generate without the field losing focus first.
-    save_hf_token(&state.hf_token);
-
-    let seed = state.seed;
-    let resolution = state.resolution;
-    let low_vram = state.low_vram;
     let token = state.hf_token.trim().to_string();
     let img = img.to_path_buf();
-    let weights = src.join("weights");
     let out_dir = base.join("outputs");
-    let _ = std::fs::create_dir_all(&out_dir);
     let stem = img.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
-    let out = out_dir.join(format!("{stem}_{seed}.glb"));
+    let out = out_dir.join(format!("{stem}_{}.glb", state.settings.seed));
+    let runner = base.join("run_pixal3d.py");
+    let mut args = vec![runner.to_string_lossy().into_owned()];
+    args.extend(run_args(&img, &out, &src.join("weights"), &state.settings));
+    #[cfg(test)]
+    if INSTALLED_FOR_TEST.get().is_some() {
+        RUNS_FOR_TEST.with_borrow_mut(|runs| runs.push(args));
+        return;
+    }
+    let _ = std::fs::create_dir_all(&out_dir);
+    if let Err(e) = std::fs::write(&runner, RUNNER_PY) {
+        state.status = format!("Could not start: {e}");
+        state.status_err = true;
+        return;
+    }
 
     let (tx, rx) = mpsc::channel();
     state.rx = Some(rx);
@@ -575,27 +360,11 @@ fn start_generate(state: &mut Pixal3DState, ctx: &egui::Context, current_image: 
         send(format!("Output: {}", out.display()));
 
         let py = py.to_string_lossy().to_string();
-        let img_s = img.to_string_lossy().to_string();
-        let out_s = out.to_string_lossy().to_string();
-        let res_s = resolution.to_string();
-        let seed_s = seed.to_string();
-        let weights_s = weights.to_string_lossy().to_string();
-
         let mut env: Vec<(&str, &str)> = vec![("ATTN_BACKEND", "sdpa")];
         if !token.is_empty() {
             env.push(("HF_TOKEN", &token));
         }
-        let mut args: Vec<&str> = vec![
-            "inference.py",
-            "--image", &img_s,
-            "--output", &out_s,
-            "--seed", &seed_s,
-            "--resolution", &res_s,
-            "--model_path", &weights_s,
-        ];
-        if low_vram {
-            args.push("--low_vram");
-        }
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let ok = run_streamed(&tx, &ctx, &src, &py, &args, &env);
 
         if ok {
@@ -625,6 +394,21 @@ const TORCH_INDEX: &str = "https://download.pytorch.org/whl/cu128";
 /// utils3d wheel required by Pixal3D (per its README).
 const UTILS3D_WHL: &str =
     "https://github.com/LDYang694/Storages/releases/download/20260430/utils3d-0.0.2-py3-none-any.whl";
+
+/// MoGe (the depth model's code) as Pixal3D's requirements ask for it — whatever
+/// its newest is — and its last commit before version 3 (August 2026). That one
+/// needs a newer trimesh than the one Pixal3D pins, so pip refused the whole list
+/// and nothing on it was installed.
+const MOGE_NEWEST: &str = "git+https://github.com/microsoft/MoGe.git";
+const MOGE_PINNED: &str = "git+https://github.com/microsoft/MoGe.git@925b8ed835a7a9cdb7578ba15c658a0afc969030";
+
+/// Pixal3D's `requirements` with MoGe pinned; `None` if there's nothing to change.
+fn pin_moge(requirements: &str) -> Option<String> {
+    let newest = |line: &&str| line.trim() == MOGE_NEWEST;
+    requirements.lines().find(newest)?;
+    let pinned = requirements.lines().map(|line| if newest(&line) { MOGE_PINNED } else { line });
+    Some(pinned.collect::<Vec<_>>().join("\n") + "\n")
+}
 
 /// Prebuilt Pixal3D CUDA-kernel wheels (cumesh, o_voxel, drtk, flex_gemm) from
 /// PozzettiAndrea/cuda-wheels — the set the official ComfyUI installer uses,
@@ -728,7 +512,7 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
         ctx.request_repaint();
     };
 
-    let base = crate::tagger::models_root().join("pixal3d");
+    let base = base_dir();
     if let Err(e) = std::fs::create_dir_all(&base) {
         send(format!("ERROR: could not create {}: {e}", base.display()));
         return false;
@@ -736,11 +520,7 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
     send(format!("== Install dir: {}", base.display()));
 
     // Step 1 — standalone Python (fatal if it fails).
-    let py = if cfg!(windows) {
-        base.join("python").join("python.exe")
-    } else {
-        base.join("python").join("bin").join("python3")
-    };
+    let py = python_in(&base);
     if py.exists() {
         send("== Python already present, skipping download".into());
     } else {
@@ -809,6 +589,13 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
         if s2 != s && std::fs::write(&inf, s2).is_ok() {
             send("== Set GLB export to PNG textures (in-app viewer can't read WebP)".into());
         }
+    }
+
+    let list = src.join("requirements.txt");
+    if let Some(pinned) = std::fs::read_to_string(&list).ok().and_then(|s| pin_moge(&s))
+        && std::fs::write(&list, pinned).is_ok()
+    {
+        send("== Set MoGe to the version Pixal3D was made with".into());
     }
 
     let src = src.to_string_lossy().to_string();
@@ -1039,11 +826,7 @@ fn download(url: &str, dest: &Path, tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Co
 /// Create alias shim packages so Pixal3D's `import cumesh` / `o_voxel` /
 /// `flex_gemm` resolve to the installed `*_vb` / `*_ap` wheels.
 fn write_kernel_shims(base: &Path) -> std::io::Result<()> {
-    let site = if cfg!(windows) {
-        base.join("python").join("Lib").join("site-packages")
-    } else {
-        base.join("python").join("lib").join("python3.12").join("site-packages")
-    };
+    let site = site_packages(base);
     for (alias, target) in [
         ("cumesh", "cumesh_vb"),
         ("o_voxel", "o_voxel_vb_ap"),
@@ -1065,11 +848,7 @@ fn write_kernel_shims(base: &Path) -> std::io::Result<()> {
 /// Drops `postprocess.py` into the package and rewrites its `__init__.py` to
 /// expose it, so `import o_voxel; o_voxel.postprocess.to_glb(...)` resolves.
 fn vendor_o_voxel_postprocess(base: &Path, tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> Result<(), String> {
-    let site = if cfg!(windows) {
-        base.join("python").join("Lib").join("site-packages")
-    } else {
-        base.join("python").join("lib").join("python3.12").join("site-packages")
-    };
+    let site = site_packages(base);
     let pkg = site.join("o_voxel_vb_ap");
     if !pkg.exists() {
         return Err("o_voxel_vb_ap is not installed".into());

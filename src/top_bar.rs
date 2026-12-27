@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Color32, CornerRadius, Stroke};
 
+use crate::tag_manager::bold;
 use crate::theme::*;
 use crate::{card_frame, svg_button};
 
@@ -875,6 +876,7 @@ pub fn folder_popup(
             crate::popup_drag_strip(ui, 30.0);
             // Width pinned; the height hugs the content.
             ui.set_width(win_w - 36.0);
+            crate::tag_manager::use_bold(ui);
 
             // Title row: folder icon + "Open Folder" (no close button — click
             // anywhere outside the popup, or press Escape, to dismiss).
@@ -885,7 +887,7 @@ pub fn folder_popup(
                         .fit_to_exact_size(egui::vec2(20.0, 20.0))
                         .tint(icon_tint(TEXT())),
                 );
-                ui.heading(egui::RichText::new("Open Folder").color(TEXT()).strong().size(17.0));
+                ui.heading(egui::RichText::new("Open Folder").color(TEXT()).size(17.0));
             });
             ui.add_space(10.0);
 
@@ -975,10 +977,10 @@ fn menu_row_value(ui: &mut egui::Ui, label: &str, value: &str, enabled: bool) ->
     let resp = menu_row(ui, label, enabled);
     let rect = resp.rect;
     if ui.is_rect_visible(rect) {
-        let font = egui::FontId::proportional(12.0);
+        let font = bold(12.0);
         let label_w = ui
             .painter()
-            .layout_no_wrap(label.to_string(), egui::FontId::proportional(14.0), TEXT())
+            .layout_no_wrap(label.to_string(), bold(14.0), TEXT())
             .size()
             .x;
         let max_w = rect.width() - label_w - 30.0;
@@ -1021,7 +1023,7 @@ fn menu_row(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
             egui::pos2(rect.left() + 10.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             label,
-            egui::FontId::proportional(14.0),
+            bold(14.0),
             if enabled { TEXT() } else { MUTED() },
         );
     }
@@ -1032,3 +1034,32 @@ fn menu_row(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The folder menu's text is all bold, with folders chosen and without.
+    #[test]
+    fn the_folder_menu_is_bold() {
+        type Scene = (bool, FolderPopup, Option<std::path::PathBuf>, String);
+        let menu = FolderPopup { open: true, anchor: Some(egui::pos2(20.0, 20.0)), just_opened: true };
+        let mut rig = crate::slider::rig::Rig::new((false, menu, None, String::new()), |ui: &mut egui::Ui, s: &mut Scene| {
+            if s.0 {
+                folder_popup(ui.ctx(), &mut s.1, s.2.as_deref(), &mut s.3);
+            }
+        });
+        crate::install_fallback_fonts(&rig.ctx);
+        rig.state.0 = true;
+        rig.idle();
+        let rows = ["Open Folder", "Select Input", "Select Output", "Open .Zip", "Clear Input", "Clear Output"];
+        for text in rows {
+            assert_eq!(rig.texts(text).len(), 1, "{text}");
+        }
+        assert_eq!(rig.texts("No folder selected").len(), 2);
+        rig.assert_all_bold();
+        (rig.state.2, rig.state.3) = (Some("C:/Pictures/In".into()), "C:/Pictures/Out".into());
+        rig.idle();
+        assert_eq!(rig.texts("C:/Pictures/Out").len(), 1);
+        rig.assert_all_bold();
+    }
+}

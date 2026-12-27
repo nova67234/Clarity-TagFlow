@@ -727,12 +727,12 @@ mod tests {
         remake(&mut state, made.job.as_ref().unwrap(), &ctx).unwrap();
         let started = std::time::Instant::now();
         while state.busy() && started.elapsed().as_secs() < 240 {
-            state.take_in(&ctx);
+            super::super::drain_runner(&mut state, &ctx);
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        let output = state.run_output().map(Path::to_path_buf);
+        let output = state.last_image.clone();
         stop_server_if_ours();
-        let output = output.unwrap_or_else(|| panic!("no picture: {}\n{}", state.status(), state.log.join("\n")));
+        let output = output.unwrap_or_else(|| panic!("no picture: {}\n{}", state.status, state.log.join("\n")));
         let kept = std::env::temp_dir().join("ctf_remade.png");
         std::fs::copy(&output, &kept).unwrap();
         std::fs::remove_file(&output).unwrap();

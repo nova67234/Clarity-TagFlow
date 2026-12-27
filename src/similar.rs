@@ -5,7 +5,8 @@
 //!
 //! A [`Model`], run by fastembed, turns each image into a few hundred numbers
 //! that say what's in it; two images are as alike as those point the same way.
-//! An image is read once by each model: its numbers are kept in a file of the
+//! With both models picked ([`Pick`]) it's the average of what each finds. An
+//! image is read once by each model: its numbers are kept in a file of the
 //! model's with the app's data, for as long as the image doesn't change, so a
 //! folder looked through before answers at once and without loading the model.
 
@@ -14,7 +15,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use eframe::egui;
 use egui::{Color32, RichText};
@@ -27,8 +28,43 @@ use crate::theme::{MUTED, TEXT};
 /// A model's file, in its folder in the Model Manager.
 pub const MODEL_FILE: &str = "model.onnx";
 
-/// What compares the images: picked in Settings → Advanced settings.
+/// What a search goes by: picked in Settings → Advanced settings.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Pick {
+    #[default]
+    Clip,
+    DinoV2,
+    /// The two together: images are as alike as they find them on average.
+    Both,
+}
+
+impl Pick {
+    pub const ALL: [Pick; 3] = [Pick::Clip, Pick::DinoV2, Pick::Both];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Pick::Clip => Model::Clip.name(),
+            Pick::DinoV2 => Model::DinoV2.name(),
+            Pick::Both => "Both",
+        }
+    }
+
+    pub const fn models(self) -> &'static [Model] {
+        match self {
+            Pick::Clip => &[Model::Clip],
+            Pick::DinoV2 => &[Model::DinoV2],
+            Pick::Both => &Model::ALL,
+        }
+    }
+
+    /// How big a download it is.
+    pub fn mb(self) -> u32 {
+        self.models().iter().map(|m| m.mb()).sum()
+    }
+}
+
+/// A model that compares images.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Model {
     /// OpenAI's CLIP ViT-B/32: goes by what's in a picture.
     #[default]
@@ -38,9 +74,9 @@ pub enum Model {
 }
 
 impl Model {
-    pub const ALL: [Model; 2] = [Model::Clip, Model::DinoV2];
+    const ALL: [Model; 2] = [Model::Clip, Model::DinoV2];
 
-    pub const fn name(self) -> &'static str {
+    const fn name(self) -> &'static str {
         match self {
             Model::Clip => "CLIP",
             Model::DinoV2 => "DINOv2",
@@ -56,7 +92,7 @@ impl Model {
     }
 
     /// How big a download it is.
-    pub const fn mb(self) -> u32 {
+    const fn mb(self) -> u32 {
         match self {
             Model::Clip => 352,
             Model::DinoV2 => 347,
@@ -64,7 +100,7 @@ impl Model {
     }
 
     /// Where it is on this PC, if it is.
-    pub fn file(self) -> Option<PathBuf> {
+    fn file(self) -> Option<PathBuf> {
         crate::tagger::resolve(self.folder(), MODEL_FILE)
     }
 
@@ -168,9 +204,10 @@ struct Known {
 const MAGIC: &[u8; 8] = b"CTSIMIL1";
 
 impl Known {
-    fn of(&self, path: &Path) -> Option<Look> {
+    /// The look of the image at `path`, whose stamp is `now`.
+    fn of(&self, path: &Path, now: Stamp) -> Option<Look> {
         let (then, look) = self.looks.get(path)?;
-        (*then == stamp(path)).then(|| look.clone())
+        (*then == now).then(|| look.clone())
     }
 
     /// Read what earlier runs kept. A file that isn't right is started over.
@@ -284,6 +321,75 @@ fn read_all(paths: &[PathBuf]) -> Vec<Option<image::RgbImage>> {
     out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
+/// A model in a search: its file, the images it has read, and the model itself
+/// once there are more to read.
+struct Reader {
+    model: Model,
+    file: PathBuf,
+    known: Arc<Mutex<Known>>,
+    eyes: Option<Eyes>,
+}
+
+impl Reader {
+    fn new(model: Model, file: PathBuf, known: &Arc<Mutex<Known>>) -> Self {
+        Reader { model, file, known: known.clone(), eyes: None }
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn look(&mut self, images: Vec<image::RgbImage>) -> Result<Vec<Look>, String> {
+        match &mut self.eyes {
+            Some(eyes) => eyes.look(images),
+            None => self.eyes.insert(Eyes::open(self.model, &self.file)?).look(images),
+        }
+    }
+}
+
+/// An image in a search, as it was at its stamp: its look by each of the
+/// models, `None` by one that hasn't read it.
+struct Seen {
+    path: PathBuf,
+    then: Stamp,
+    looks: Vec<Option<Look>>,
+}
+
+impl Seen {
+    fn by(readers: &[Reader], path: &Path) -> Seen {
+        let then = stamp(path);
+        let looks = readers.iter().map(|r| r.known().of(path, then)).collect();
+        Seen { path: path.to_path_buf(), then, looks }
+    }
+
+    /// How alike it and `other` are: what the models find, on average. `None`
+    /// until each has read both.
+    fn alike(&self, other: &Seen, readers: &[Reader]) -> Option<f32> {
+        let mut sum = 0.0;
+        for (r, (a, b)) in readers.iter().zip(self.looks.iter().zip(&other.looks)) {
+            sum += r.model.score(alike(a.as_ref()?, b.as_ref()?));
+        }
+        Some(sum / readers.len() as f32)
+    }
+}
+
+/// Have each model read those of `images` it hasn't.
+fn read_new(readers: &mut [Reader], images: &mut [(Seen, image::RgbImage)]) -> Result<(), String> {
+    for (i, reader) in readers.iter_mut().enumerate() {
+        let mut new: Vec<_> = images.iter_mut().filter(|(seen, _)| seen.looks[i].is_none()).collect();
+        if new.is_empty() {
+            continue;
+        }
+        let looks = reader.look(new.iter().map(|(_, image)| image.clone()).collect())?;
+        let mut known = reader.known();
+        for ((seen, _), look) in new.iter_mut().zip(looks) {
+            known.looks.insert(seen.path.clone(), (seen.then, look.clone()));
+            seen.looks[i] = Some(look);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 enum Note {
     /// This many of the images still to be read, are.
@@ -294,39 +400,30 @@ enum Note {
 }
 
 /// Compare every one of `pool` with `image`, telling what's found as it goes.
-/// `file` is the model whose images `known` holds.
 fn search(
     image: &Path,
     pool: &[PathBuf],
-    file: &Path,
-    known: &Mutex<Known>,
+    readers: &mut [Reader],
     cancel: &AtomicBool,
     tell: &dyn Fn(Note),
 ) -> Result<(), String> {
-    let known = || known.lock().unwrap_or_else(|e| e.into_inner());
-    known().load();
-    let model = known().model;
+    for r in &*readers {
+        r.known().load();
+    }
 
-    let mut eyes = None;
-    // Looked up on its own: in the `match`, it would stay locked to the end.
-    let mine = known().of(image);
-    let mine = match mine {
-        Some(look) => look,
-        None => {
-            let then = stamp(image);
-            let read = read_all(&[image.to_path_buf()]).pop().flatten().ok_or("Couldn't read this image.")?;
-            let look = eyes.insert(Eyes::open(model, file)?).look(vec![read])?.pop().ok_or("Couldn't look at this image.")?;
-            known().looks.insert(image.to_path_buf(), (then, look.clone()));
-            look
-        }
-    };
+    let mut me = Seen::by(readers, image);
+    if me.looks.contains(&None) {
+        let read = read_all(&[image.to_path_buf()]).pop().flatten().ok_or("Couldn't read this image.")?;
+        let mut new = [(me, read)];
+        read_new(readers, &mut new)?;
+        [(me, _)] = new;
+    }
 
     let mut found = Vec::new();
     let mut unread = Vec::new();
     for p in pool.iter().filter(|p| *p != image) {
-        let look = known().of(p);
-        match look {
-            Some(look) => found.push((p.clone(), model.score(alike(&mine, &look)))),
+        match Seen::by(readers, p).alike(&me, readers) {
+            Some(a) => found.push((p.clone(), a)),
             None => unread.push(p.clone()),
         }
     }
@@ -339,38 +436,24 @@ fn search(
             break;
         }
         tell(Note::Read { done: read, of: unread.len() });
-        let stamps: Vec<Stamp> = batch.iter().map(|p| stamp(p)).collect();
-        let (paths, images): (Vec<_>, Vec<_>) = batch
-            .iter()
-            .zip(stamps)
-            .zip(read_all(batch))
-            .filter_map(|(p, image)| Some((p, image?)))
-            .unzip();
+        // (Their stamps from before they're read.)
+        let seen: Vec<Seen> = batch.iter().map(|p| Seen::by(readers, p)).collect();
+        let mut images: Vec<_> =
+            seen.into_iter().zip(read_all(batch)).filter_map(|(seen, image)| Some((seen, image?))).collect();
         read += batch.len();
-        if images.is_empty() {
-            continue;
+        result = read_new(readers, &mut images);
+        if result.is_err() {
+            break;
         }
-        let looks = match &mut eyes {
-            Some(e) => e.look(images),
-            None => Eyes::open(model, file).and_then(|e| eyes.insert(e).look(images)),
-        };
-        let looks = match looks {
-            Ok(l) => l,
-            Err(e) => {
-                result = Err(e);
-                break;
-            }
-        };
-        let mut found = Vec::new();
-        for ((p, then), look) in paths.into_iter().zip(looks) {
-            found.push((p.clone(), model.score(alike(&mine, &look))));
-            known().looks.insert(p.clone(), (then, look));
-        }
-        tell(Note::Found(found));
+        let found = images.into_iter().filter_map(|(seen, _)| {
+            let a = seen.alike(&me, readers)?;
+            Some((seen.path, a))
+        });
+        tell(Note::Found(found.collect()));
     }
-    if eyes.is_some() {
+    for r in readers.iter().filter(|r| r.eyes.is_some()) {
         // Not keeping them only means reading them again next time.
-        let _ = known().save(pool);
+        let _ = r.known().save(pool);
     }
     result
 }
@@ -401,7 +484,26 @@ pub struct Downloads {
 }
 
 impl Downloads {
-    pub fn have(&self, model: Model) -> Have {
+    /// How the models of `pick` stand, as one.
+    pub fn have(&self, pick: Pick) -> Have {
+        let each: Vec<Have> = pick.models().iter().map(|m| self.model(*m)).collect();
+        let on_the_way = each.iter().filter_map(|h| if let Have::Getting(pct) = h { Some(*pct) } else { None });
+        let (n, pct) = on_the_way.fold((0, 0), |(n, sum), pct| (n + 1, sum + pct));
+        // With one on its way and another not asked for, there's something to
+        // download still.
+        if n > 0 && !each.contains(&Have::No) {
+            return Have::Getting(pct / n);
+        }
+        let failed = each.iter().find(|h| matches!(h, Have::Failed(_)));
+        failed.or(each.iter().find(|h| **h == Have::No)).cloned().unwrap_or(Have::Here)
+    }
+
+    /// How much of `pick` isn't on this PC, in MB.
+    pub fn missing_mb(&self, pick: Pick) -> u32 {
+        pick.models().iter().filter(|m| self.model(**m) != Have::Here).map(|m| m.mb()).sum()
+    }
+
+    fn model(&self, model: Model) -> Have {
         #[cfg(test)]
         if let Some(have) = &self.pretend {
             return have[model as usize].clone();
@@ -416,13 +518,19 @@ impl Downloads {
         }
     }
 
-    pub fn start(&mut self, model: Model) {
-        #[cfg(test)]
-        if let Some(have) = &mut self.pretend {
-            have[model as usize] = Have::Getting(0);
-            return;
+    /// Download what's missing of `pick`.
+    pub fn start(&mut self, pick: Pick) {
+        for &model in pick.models() {
+            if matches!(self.model(model), Have::Here | Have::Getting(_)) {
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(have) = &mut self.pretend {
+                have[model as usize] = Have::Getting(0);
+                continue;
+            }
+            self.started[model as usize] = crate::ai_models::start_model_download(model.folder());
         }
-        self.started[model as usize] = crate::ai_models::start_model_download(model.folder());
     }
 }
 
@@ -431,8 +539,9 @@ impl Downloads {
 // ---------------------------------------------------------------------------
 
 enum Step {
-    /// The model is on its way; the search starts once it's here.
-    Getting(DownloadHandle),
+    /// What's missing of the models is on its way; the search starts once
+    /// it's here.
+    Getting(Vec<(Model, DownloadHandle)>),
     Looking,
     Done,
     Failed(String),
@@ -454,7 +563,7 @@ struct Search {
     place: Place,
     /// Not drawn yet: it's shown from its top.
     fresh: bool,
-    model: Model,
+    pick: Pick,
     step: Step,
     /// How far it is with images it hadn't read before.
     read: Option<(usize, usize)>,
@@ -475,18 +584,18 @@ impl Search {
         matches!(self.step, Step::Failed(_))
     }
 
-    fn go(&mut self, file: PathBuf, known: &Arc<Mutex<Known>>, ctx: &egui::Context) {
+    fn go(&mut self, mut readers: Vec<Reader>, ctx: &egui::Context) {
         let (tx, rx) = mpsc::channel();
         self.notes = Some(rx);
         self.step = Step::Looking;
-        let (image, pool, known) = (self.image.clone(), self.pool.clone(), known.clone());
+        let (image, pool) = (self.image.clone(), self.pool.clone());
         let (cancel, ctx) = (self.cancel.clone(), ctx.clone());
         std::thread::spawn(move || {
             let tell = |n| {
                 let _ = tx.send(n);
                 ctx.request_repaint();
             };
-            let why = search(&image, &pool, &file, &known, &cancel, &tell).err();
+            let why = search(&image, &pool, &mut readers, &cancel, &tell).err();
             tell(Note::Done(why));
         });
     }
@@ -524,9 +633,16 @@ pub struct Similar {
     /// before had found.
     trail: Vec<Search>,
     /// The one picked in Settings.
-    model: Model,
-    /// By model, in the order of [`Model::ALL`].
-    known: [Arc<Mutex<Known>>; 2],
+    pick: Pick,
+    known: AllKnown,
+}
+
+/// The images each model has read, in the order of [`Model::ALL`].
+type AllKnown = [Arc<Mutex<Known>>; 2];
+
+/// The models of `pick`, to search with. `None`: they aren't all on this PC.
+fn readers(pick: Pick, known: &AllKnown) -> Option<Vec<Reader>> {
+    pick.models().iter().map(|m| Some(Reader::new(*m, m.file()?, &known[*m as usize]))).collect()
 }
 
 impl Default for Similar {
@@ -542,11 +658,7 @@ impl Similar {
             let file = dir.map(|d| d.join(model.kept_as()));
             Arc::new(Mutex::new(Known { model, file, ..Default::default() }))
         });
-        Similar { search: None, trail: Vec::new(), model: Model::default(), known }
-    }
-
-    fn known(&self) -> &Arc<Mutex<Known>> {
-        &self.known[self.model as usize]
+        Similar { search: None, trail: Vec::new(), pick: Pick::default(), known }
     }
 
     /// A search that's done, for the tests that draw one.
@@ -558,7 +670,7 @@ impl Similar {
             pool: found.iter().map(|(p, _)| p.to_path_buf()).collect(),
             place,
             fresh: true,
-            model: Model::default(),
+            pick: Pick::default(),
             step: Step::Done,
             read: None,
             found: found.iter().map(|(p, a)| (p.to_path_buf(), *a)).collect(),
@@ -630,7 +742,7 @@ impl Similar {
     /// Back to the search before this one, or to the gallery.
     pub fn back(&mut self, ctx: &egui::Context) {
         self.search = self.trail.pop();
-        if self.search.as_ref().is_some_and(|s| !matches!(s.step, Step::Done) || s.model != self.model) {
+        if self.search.as_ref().is_some_and(|s| !matches!(s.step, Step::Done) || s.pick != self.pick) {
             self.again(ctx);
         }
     }
@@ -653,54 +765,56 @@ impl Similar {
     }
 
     fn start(&mut self, image: PathBuf, pool: Vec<PathBuf>, place: Place, ctx: &egui::Context) {
-        // (Tests neither load the model nor download it.)
-        let file = self.model.file().filter(|_| !cfg!(test));
-        let step = match file {
-            _ if cfg!(test) => Step::Looking,
-            Some(_) => Step::Looking,
-            None => match crate::ai_models::start_model_download(self.model.folder()) {
-                Some(download) => Step::Getting(download),
+        // (Tests neither load a model nor download one.)
+        let readers = readers(self.pick, &self.known).filter(|_| !cfg!(test));
+        let step = if cfg!(test) || readers.is_some() {
+            Step::Looking
+        } else {
+            let missing = self.pick.models().iter().filter(|m| m.file().is_none());
+            let get = |m: &Model| Some((*m, crate::ai_models::start_model_download(m.folder())?));
+            match missing.map(get).collect() {
+                Some(downloads) => Step::Getting(downloads),
                 None => Step::Failed("The model that compares images isn't available.".to_string()),
-            },
+            }
         };
         let mut search = Search {
             image,
             pool,
             place,
             fresh: true,
-            model: self.model,
+            pick: self.pick,
             step,
             read: None,
             found: Vec::new(),
             notes: None,
             cancel: Arc::default(),
         };
-        if let Some(file) = file {
-            search.go(file, self.known(), ctx);
+        if let Some(readers) = readers {
+            search.go(readers, ctx);
         }
         self.search = Some(search);
     }
 
     /// Every frame, before it's drawn: takes the search's news, and closes it
-    /// when it was on show somewhere else than `place`. `model` is the one
+    /// when it was on show somewhere else than `place`. `pick` is what's
     /// picked in Settings: another one looks again.
-    pub fn tick(&mut self, place: &Place, model: Model, ctx: &egui::Context) {
-        self.model = model;
+    pub fn tick(&mut self, place: &Place, pick: Pick, ctx: &egui::Context) {
+        self.pick = pick;
         if self.search.as_ref().is_some_and(|s| s.place != *place) {
             self.close();
         }
-        if self.search.as_ref().is_some_and(|s| s.model != model) {
+        if self.search.as_ref().is_some_and(|s| s.pick != pick) {
             self.again(ctx);
         }
-        let known = self.known().clone();
         let Some(s) = &mut self.search else { return };
         s.drain();
-        if let Step::Getting(d) = &s.step {
-            if d.done() {
-                match s.model.file().filter(|_| d.ok()) {
-                    Some(file) => s.go(file, &known, ctx),
+        if let Step::Getting(downloads) = &s.step {
+            let failed = downloads.iter().find(|(_, d)| d.done() && !d.ok());
+            if failed.is_some() || downloads.iter().all(|(_, d)| d.done()) {
+                match readers(s.pick, &self.known).filter(|_| failed.is_none()) {
+                    Some(readers) => s.go(readers, ctx),
                     None => {
-                        let why = d.error().unwrap_or_else(|| "unknown".to_string());
+                        let why = failed.and_then(|(_, d)| d.error()).unwrap_or_else(|| "unknown".to_string());
                         s.step = Step::Failed(format!("Couldn't get the model: {why}"));
                     }
                 }
@@ -792,10 +906,15 @@ const TILE_H: f32 = 104.0;
 fn status(s: &Search) -> (String, Option<Option<f32>>) {
     let n = s.found.len();
     match &s.step {
-        Step::Getting(d) => {
-            let pct = d.pct();
-            let what = format!("{} ({} MB, just this once)", s.model.name(), s.model.mb());
-            (format!("Getting the model that compares images, {what}: {pct}%"), Some(Some(pct as f32 / 100.0)))
+        Step::Getting(downloads) => {
+            let pct = downloads.iter().map(|(_, d)| d.pct()).sum::<u32>() / downloads.len().max(1) as u32;
+            let names = downloads.iter().map(|(m, _)| m.name()).collect::<Vec<_>>().join(" and ");
+            let mb: u32 = downloads.iter().map(|(m, _)| m.mb()).sum();
+            let what = if downloads.len() > 1 { "models that compare" } else { "model that compares" };
+            (
+                format!("Getting the {what} images, {names} ({mb} MB, just this once): {pct}%"),
+                Some(Some(pct as f32 / 100.0)),
+            )
         }
         Step::Looking => match s.read {
             Some((done, of)) => (format!("Looking through the folder: {done} of {of}"), Some(Some(done as f32 / of.max(1) as f32))),
@@ -930,6 +1049,20 @@ mod tests {
         pack(&v)
     }
 
+    /// A model that isn't there to be loaded, with what `similar` knows by it.
+    fn unopened(model: Model, similar: &Similar) -> Reader {
+        Reader::new(model, "no such model.onnx".into(), &similar.known[model as usize])
+    }
+
+    /// For the search to end.
+    fn wait(s: &mut Search) {
+        let since = std::time::Instant::now();
+        while s.notes.is_some() && since.elapsed().as_secs() < 20 {
+            s.drain();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn the_button_is_in_the_images_corner() {
         let rect = |x0, y0, x1, y1| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
@@ -966,8 +1099,8 @@ mod tests {
         assert!(dino(0.19) < ALIKE && dino(-0.1) > 0.0);
     }
 
-    /// Each model keeps its own numbers, and picking the other one looks
-    /// again, in the search on show and in the ones Back leads to.
+    /// Picking something else looks again, in the search on show and in the
+    /// ones Back leads to; each model keeps its own numbers.
     #[test]
     fn picking_another_model_looks_again() {
         let ctx = egui::Context::default();
@@ -975,15 +1108,18 @@ mod tests {
         let place = Place { folder: None, gallery: true };
         let mut similar = Similar::stand_in(&a, &[(&b, 0.9)], place.clone());
         similar.find(&b, &[a.clone(), b.clone()], place.clone(), &ctx);
-        let clips = similar.known().clone();
-        similar.tick(&place, Model::DinoV2, &ctx);
-        assert!(!Arc::ptr_eq(&clips, similar.known()));
-        assert_eq!(similar.known().lock().unwrap().model, Model::DinoV2);
-        let s = similar.search.as_ref().unwrap();
-        assert!(s.image == b && s.model == Model::DinoV2 && s.pool.len() == 2 && matches!(s.step, Step::Looking));
+        for pick in [Pick::DinoV2, Pick::Both] {
+            similar.search.as_mut().unwrap().step = Step::Done;
+            similar.tick(&place, pick, &ctx);
+            let s = similar.search.as_ref().unwrap();
+            assert!(s.image == b && s.pick == pick && s.pool.len() == 2 && matches!(s.step, Step::Looking));
+        }
         similar.back(&ctx);
         let s = similar.search.as_ref().unwrap();
-        assert!(s.image == a && s.model == Model::DinoV2 && s.found.is_empty());
+        assert!(s.image == a && s.pick == Pick::Both && s.found.is_empty());
+        for model in Model::ALL {
+            assert_eq!(similar.known[model as usize].lock().unwrap().model, model);
+        }
 
         // What's kept on disk goes by the model too.
         let dir = scratch("models");
@@ -997,7 +1133,7 @@ mod tests {
             known.save(&[]).unwrap();
             let mut again = Known { model, file: known.file.clone(), ..Default::default() };
             again.load();
-            assert_eq!(again.of(&image), Some(look), "{}", model.name());
+            assert_eq!(again.of(&image, stamp(&image)), Some(look), "{}", model.name());
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1023,11 +1159,12 @@ mod tests {
         assert_eq!(parse(&kept, Model::Clip.dim()).unwrap()[0].0, b, "the ones just looked through come first");
         let mut again = Known { file: Some(file.clone()), ..Default::default() };
         again.load();
-        assert_eq!((again.of(&a), again.of(&b)), (Some(look(0, 0.0)), Some(look(1, 0.5))));
-        assert_eq!((again.looks.len(), again.of(&zipped)), (2, None));
+        let of = |path: &Path| again.of(path, stamp(path));
+        assert_eq!((of(&a), of(&b)), (Some(look(0, 0.0)), Some(look(1, 0.5))));
+        assert_eq!((again.looks.len(), of(&zipped)), (2, None));
         // Another picture under the same name.
         std::fs::write(&a, "another").unwrap();
-        assert_eq!(again.of(&a), None);
+        assert_eq!(of(&a), None);
 
         for damaged in [&kept[..kept.len() - 3], b"something else", b""] {
             std::fs::write(&file, damaged).unwrap();
@@ -1049,7 +1186,7 @@ mod tests {
         let mut similar = Similar::kept_in(None);
         for (p, l) in paths.iter().zip(looks) {
             std::fs::write(p, "x").unwrap();
-            similar.known().lock().unwrap().looks.insert(p.clone(), (stamp(p), l));
+            similar.known[Model::Clip as usize].lock().unwrap().looks.insert(p.clone(), (stamp(p), l));
         }
         let ctx = egui::Context::default();
         let mut s = Search {
@@ -1057,19 +1194,15 @@ mod tests {
             pool: paths.clone(),
             place: here(&dir),
             fresh: false,
-            model: Model::Clip,
+            pick: Pick::Clip,
             step: Step::Looking,
             read: None,
             found: vec![],
             notes: None,
             cancel: Arc::default(),
         };
-        s.go(dir.join("no such model.onnx"), similar.known(), &ctx);
-        let since = std::time::Instant::now();
-        while s.notes.is_some() && since.elapsed().as_secs() < 20 {
-            s.drain();
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        s.go(vec![unopened(Model::Clip, &similar)], &ctx);
+        wait(&mut s);
         assert!(matches!(s.step, Step::Done));
         let found: Vec<&PathBuf> = s.found.iter().map(|(p, _)| p).collect();
         assert_eq!(found, [&paths[3], &paths[2]]);
@@ -1080,11 +1213,83 @@ mod tests {
         similar.search = Some(s);
         similar.forget(&paths[2]);
         assert_eq!(similar.search.as_ref().unwrap().found.len(), 1);
-        similar.tick(&here(&dir), Model::Clip, &ctx);
+        similar.tick(&here(&dir), Pick::Clip, &ctx);
         assert!(similar.is_about(&paths[0]));
-        similar.tick(&here(Path::new("elsewhere")), Model::Clip, &ctx);
+        similar.tick(&here(Path::new("elsewhere")), Pick::Clip, &ctx);
         assert!(!similar.is_open());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Both models together: as alike as they find two images on average, and
+    /// only once each has read them. One they don't agree on comes after one
+    /// they do.
+    #[test]
+    fn both_together_is_the_average() {
+        let dir = scratch("both");
+        let [me, agreed, split, half] = ["me.png", "agreed.png", "split.png", "half.png"].map(|n| dir.join(n));
+        let mut similar = Similar::kept_in(None);
+        let turned = |model: Model, a: f32| -> Look {
+            let mut v = vec![0.0; model.dim()];
+            (v[0], v[1]) = (a, (1.0 - a * a).sqrt());
+            pack(&v)
+        };
+        // How alike the image on show CLIP finds them, and DINOv2.
+        for (path, clip, dino) in
+            [(&me, 1.0, Some(1.0)), (&agreed, 0.9, Some(0.8)), (&split, 0.95, Some(0.4)), (&half, 1.0, None)]
+        {
+            std::fs::write(path, "not a picture").unwrap();
+            for (model, a) in [(Model::Clip, Some(clip)), (Model::DinoV2, dino)] {
+                if let Some(a) = a {
+                    let mut known = similar.known[model as usize].lock().unwrap();
+                    known.looks.insert(path.clone(), (stamp(path), turned(model, a)));
+                }
+            }
+        }
+        let ctx = egui::Context::default();
+        let pool = [&me, &agreed, &split, &half].map(PathBuf::clone);
+        similar.pick = Pick::Both;
+        similar.find(&me, &pool, here(&dir), &ctx);
+        let by = Model::ALL.map(|m| unopened(m, &similar)).into();
+        let s = similar.search.as_mut().unwrap();
+        s.go(by, &ctx);
+        wait(s);
+        assert!(matches!(s.step, Step::Done), "{}", status(s).0);
+        let average = |clip: f32, dino: f32| (clip + Model::DinoV2.score(dino)) / 2.0;
+        let paths: Vec<&PathBuf> = s.found.iter().map(|(p, _)| p).collect();
+        assert_eq!(paths, [&agreed, &split], "the last one can't be read, and CLIP alone doesn't count");
+        for ((_, a), want) in s.found.iter().zip([average(0.9, 0.8), average(0.95, 0.4)]) {
+            assert!((a - want).abs() < 1e-3, "{a} {want}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// How the two models stand together, and what's left to download.
+    #[test]
+    fn both_are_here_once_each_is() {
+        let failed = || Have::Failed("no connection".into());
+        for (clip, dino, both, missing) in [
+            (Have::Here, Have::Here, Have::Here, 0),
+            (Have::Here, Have::No, Have::No, 347),
+            (Have::No, Have::No, Have::No, 699),
+            (Have::Here, Have::Getting(40), Have::Getting(40), 347),
+            (Have::Getting(20), Have::Getting(40), Have::Getting(30), 699),
+            // The other one can still be asked for.
+            (Have::Getting(20), Have::No, Have::No, 699),
+            (Have::Getting(20), failed(), Have::Getting(20), 699),
+            (Have::Here, failed(), failed(), 347),
+            (failed(), Have::No, failed(), 699),
+        ] {
+            let mut d = Downloads { pretend: Some([clip.clone(), dino.clone()]), ..Default::default() };
+            assert_eq!((d.have(Pick::Clip), d.have(Pick::DinoV2)), (clip.clone(), dino.clone()));
+            assert_eq!((d.have(Pick::Both), d.missing_mb(Pick::Both)), (both, missing), "{clip:?} {dino:?}");
+            // Only what's missing and not on its way is started.
+            d.start(Pick::Both);
+            let started = |h: Have| if matches!(h, Have::Here | Have::Getting(_)) { h } else { Have::Getting(0) };
+            assert_eq!(d.pretend, Some([started(clip), started(dino)]));
+        }
+        // What's picked is kept under these names.
+        let names = Pick::ALL.map(|p| serde_json::to_value(p).unwrap());
+        assert_eq!(names, ["Clip", "DinoV2", "Both"]);
     }
 
     /// In the gallery a search started from an image another one found leads
@@ -1133,7 +1338,7 @@ mod tests {
         assert_eq!((about(&similar), similar.images().count(), similar.has_trail()), (Some(a.clone()), 1, false));
 
         // The other layout, or no gallery to begin with.
-        similar.tick(&Place { gallery: false, ..gallery }, Model::Clip, &ctx);
+        similar.tick(&Place { gallery: false, ..gallery }, Pick::Clip, &ctx);
         assert!(!similar.is_open());
         let mut similar = Similar::stand_in(&a, &[(&b, 0.9)], Place::default());
         similar.pressed(&b, &pool, Place::default(), &ctx);
@@ -1151,22 +1356,33 @@ mod tests {
             pool: vec![],
             place: Place::default(),
             fresh: false,
-            model: Model::Clip,
-            step: Step::Getting(DownloadHandle::stand_in(40, None)),
+            pick: Pick::Clip,
+            step: Step::Getting(vec![(Model::Clip, DownloadHandle::stand_in(40, None))]),
             read: None,
             found: vec![],
             notes: None,
             cancel: Arc::default(),
         });
-        similar.tick(&Place::default(), Model::Clip, &ctx);
+        similar.tick(&Place::default(), Pick::Clip, &ctx);
         let s = similar.search.as_mut().unwrap();
         assert_eq!(
             status(s).0,
             "Getting the model that compares images, CLIP (352 MB, just this once): 40%"
         );
         assert_eq!(status(s).1, Some(Some(0.4)));
-        s.step = Step::Getting(DownloadHandle::stand_in(40, Some("no connection")));
-        similar.tick(&Place::default(), Model::Clip, &ctx);
+        // Both of them, one further than the other.
+        let two = |other| vec![(Model::Clip, DownloadHandle::stand_in(40, None)), (Model::DinoV2, other)];
+        s.step = Step::Getting(two(DownloadHandle::stand_in(20, None)));
+        assert_eq!(
+            status(s),
+            (
+                "Getting the models that compare images, CLIP and DINOv2 (699 MB, just this once): 30%".to_string(),
+                Some(Some(0.3))
+            )
+        );
+        // One that failed is enough to say so.
+        s.step = Step::Getting(two(DownloadHandle::stand_in(20, Some("no connection"))));
+        similar.tick(&Place::default(), Pick::Clip, &ctx);
         let s = similar.search.as_ref().unwrap();
         assert_eq!(status(s).0, "Couldn't get the model: no connection");
         assert!(s.notes.is_none());
@@ -1207,7 +1423,7 @@ mod tests {
             pool: vec![],
             place: Place::default(),
             fresh: false,
-            model: Model::Clip,
+            pick: Pick::Clip,
             step: Step::Looking,
             read: Some((32, 900)),
             found: (0..30).map(|i| (PathBuf::from(format!("/p/{i}.png")), 0.98 - i as f32 / 200.0)).collect(),
@@ -1232,37 +1448,51 @@ mod tests {
         assert!(!rig.state.similar.is_open());
     }
 
-    /// The real model on the pictures under `SIMILAR_DIR`: the best matches
-    /// of a few of them, as numbers and as a sheet to look at.
+    /// The real models on the pictures under `SIMILAR_DIR`: the best matches
+    /// of a few of them, as numbers and as a sheet to look at. `SIMILAR_CLIP`
+    /// and `SIMILAR_DINOV2` are the models' files: one of them, or both.
     #[test]
-    #[ignore = "needs the model at SIMILAR_MODEL"]
+    #[ignore = "needs a model at SIMILAR_CLIP or SIMILAR_DINOV2"]
     fn real_pictures() {
-        let file = PathBuf::from(std::env::var("SIMILAR_MODEL").expect("SIMILAR_MODEL"));
-        let model = if std::env::var("SIMILAR_KIND").is_ok_and(|k| k == "dinov2") { Model::DinoV2 } else { Model::Clip };
+        let similar = Similar::kept_in(None);
+        let files = [(Model::Clip, "SIMILAR_CLIP"), (Model::DinoV2, "SIMILAR_DINOV2")];
+        let mut by: Vec<Reader> = files
+            .into_iter()
+            .filter_map(|(m, var)| Some(Reader::new(m, std::env::var_os(var)?.into(), &similar.known[m as usize])))
+            .collect();
+        assert!(!by.is_empty(), "SIMILAR_CLIP or SIMILAR_DINOV2");
         let root = PathBuf::from(std::env::var("SIMILAR_DIR").expect("SIMILAR_DIR"));
         let sheet = PathBuf::from(std::env::var("SIMILAR_SHEET").expect("SIMILAR_SHEET"));
         let mut pool: Vec<PathBuf> =
             crate::scan::gather_files(&root).into_iter().filter(|p| crate::is_image(p)).collect();
         pool.sort();
-        let known = Mutex::new(Known { model, loaded: true, ..Default::default() });
         let began = std::time::Instant::now();
-        search(&pool[0], &pool, &file, &known, &AtomicBool::new(false), &|_| {}).unwrap();
-        let known = known.into_inner().unwrap();
-        println!("{} of {} images read in {:.1?}", known.looks.len(), pool.len(), began.elapsed());
-        let pool: Vec<&PathBuf> = pool.iter().filter(|p| known.looks.contains_key(*p)).collect();
+        search(&pool[0], &pool, &mut by, &AtomicBool::new(false), &|_| {}).unwrap();
+        let took = began.elapsed();
+        let all = pool.len();
+        let pool: Vec<Seen> =
+            pool.iter().map(|p| Seen::by(&by, p)).filter(|seen| !seen.looks.contains(&None)).collect();
+        println!("{} of {all} images read in {took:.1?}", pool.len());
 
-        let asked: Vec<&PathBuf> = pool.iter().step_by((pool.len() / 9).max(1)).take(9).copied().collect();
+        let asked: Vec<&Seen> = pool.iter().step_by((pool.len() / 9).max(1)).take(9).collect();
         let (cell, across) = (150u32, 9u32);
         let mut out = image::RgbImage::from_pixel(cell * across, cell * asked.len() as u32, image::Rgb([40, 40, 40]));
         for (row, me) in asked.iter().enumerate() {
-            let mine = known.of(me).unwrap();
-            let mut best: Vec<(f32, &PathBuf)> =
-                pool.iter().filter(|p| *p != me).map(|p| (alike(&mine, &known.of(p).unwrap()), *p)).collect();
+            let mut best: Vec<(f32, &PathBuf)> = pool
+                .iter()
+                .filter(|p| p.path != me.path)
+                .map(|p| (p.alike(me, &by).unwrap(), &p.path))
+                .collect();
             best.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let similar = best.iter().filter(|b| b.0 >= ALIKE).count();
             let scores: Vec<String> = best.iter().take(8).map(|b| format!("{:.2}", b.0)).collect();
             let middle = best[best.len() / 2].0;
-            println!("{}: {} … middle {middle:.2}", me.strip_prefix(&root).unwrap().display(), scores.join(" "));
-            for (col, p) in std::iter::once(*me).chain(best.iter().map(|b| b.1)).take(across as usize).enumerate() {
+            println!(
+                "{}: {} … middle {middle:.2}, {similar} similar",
+                me.path.strip_prefix(&root).unwrap().display(),
+                scores.join(" ")
+            );
+            for (col, p) in std::iter::once(&me.path).chain(best.iter().map(|b| b.1)).take(across as usize).enumerate() {
                 if let Some(img) = crate::image_cache::decode_small(p, cell - 6) {
                     image::imageops::overlay(&mut out, &img, i64::from(col as u32 * cell + 3), i64::from(row as u32 * cell + 3));
                 }

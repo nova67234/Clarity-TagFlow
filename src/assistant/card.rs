@@ -97,6 +97,11 @@ fn doing(llm: &LlmState) -> Option<Doing> {
         Some(secs) => format!("{what} {secs} s"),
         None => what.to_string(),
     };
+    // The words are all there: its prompt is being read back.
+    if let Some(checking) = &llm.assistant.check {
+        let what = if checking.check.fixing() { "Fixing the prompt…" } else { "Checking the prompt…" };
+        return Some(Doing { what: timed(what), thought: None });
+    }
     let dressing = |c: char| c.is_whitespace() || matches!(c, '`' | '*' | '_' | '-' | '•' | '>');
     Some(if said.lines().any(|line| {
         let t = line.trim_start_matches(dressing);
@@ -572,8 +577,9 @@ fn reply(
         crate::ai_chat::app_notes(ui, llm, m.chat_id, m.index);
     }
     // Its words are there, and more is coming that isn't for reading: the
-    // prompt of the image it's about to make or tags being written.
-    if let Some(coming) = coming.filter(|c| c.what.starts_with("Writing the prompt") || c.what.starts_with("Updating tags")) {
+    // prompt of the image it's about to make (then read back, and fixed) or
+    // tags being written.
+    if let Some(coming) = coming.filter(|c| c.what != "Writing…" && c.thought.is_none()) {
         waiting(ui, coming);
     }
 }
@@ -807,6 +813,7 @@ mod tests {
             shared_with: vec![],
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         }
     }

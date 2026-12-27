@@ -231,11 +231,11 @@ impl Source {
     /// match, or query-level exclusion) even though the field is shared.
     fn blacklist_hint(self) -> &'static str {
         match self {
-            Source::Pexels => "comma-separated words to skip (matched against the description)",
-            Source::Pixabay => "comma-separated words to skip (matched against the tags)",
+            Source::Pexels => "words to skip in descriptions, comma-separated",
+            Source::Pixabay => "words to skip in the tags, comma-separated",
             Source::Wallhaven => "comma-separated tags to exclude from the search",
             Source::Gelbooru | Source::Safebooru | Source::Danbooru => {
-                "comma-separated tags or words to skip (gore also skips blood_and_gore)"
+                "comma-separated; gore skips blood_and_gore too"
             }
         }
     }
@@ -653,6 +653,10 @@ pub fn show(ui: &mut egui::Ui, state: &mut DownloaderState) {
         }
     }
 
+    // All the view's text in the Tag Manager's bold, as in Details & Actions:
+    // labels, buttons, number boxes, hints and the log take it from here.
+    crate::tag_manager::use_bold(ui);
+
     // Round every widget in this view; text fields get the theme FIELD well
     // via `field_edit` so they read against the PANEL section cards.
     let radius = egui::CornerRadius::same(10);
@@ -809,12 +813,11 @@ pub fn show(ui: &mut egui::Ui, state: &mut DownloaderState) {
                                     ui.label(
                                         egui::RichText::new("Log output will appear here.")
                                             .color(MUTED())
-                                            .monospace()
                                             .size(12.0),
                                     );
                                 } else {
                                     for line in &state.log {
-                                        ui.label(egui::RichText::new(line).color(TEXT()).monospace().size(12.0));
+                                        ui.label(egui::RichText::new(line).color(TEXT()).size(12.0));
                                     }
                                 }
                             });
@@ -832,7 +835,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut DownloaderState) {
                 ("Start Download", ACCENT1())
             };
             // Round ends, like the text boxes above it.
-            let btn = egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE).strong())
+            let btn = egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE).size(14.0))
                 .fill(fill)
                 .corner_radius(egui::CornerRadius::same((size.y / 2.0) as u8));
             if ui.add_sized(size, btn).clicked() {
@@ -1326,7 +1329,7 @@ fn section_card(
 /// A file-type toggle capsule: icon + label, accent-filled with white ink when
 /// on, a quiet FIELD well when off.
 fn type_chip(ui: &mut egui::Ui, on: &mut bool, icon: egui::ImageSource<'_>, label: &str) -> egui::Response {
-    let font = egui::FontId::proportional(12.0);
+    let font = crate::tag_manager::bold(12.0);
     let icon_s = 13.0;
     let (pad_x, pad_y, gap) = (10.0, 6.0, 5.0);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), egui::Color32::PLACEHOLDER));
@@ -1370,7 +1373,7 @@ fn type_chip(ui: &mut egui::Ui, on: &mut bool, icon: egui::ImageSource<'_>, labe
 /// A text-only toggle capsule matching [`type_chip`]'s look, for filter rows
 /// that don't have a natural icon (Wallhaven's categories/purity).
 fn opt_chip(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
-    let font = egui::FontId::proportional(12.0);
+    let font = crate::tag_manager::bold(12.0);
     let (pad_x, pad_y) = (11.0, 6.0);
     let galley = ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font, egui::Color32::PLACEHOLDER));
     let size = egui::vec2(pad_x * 2.0 + galley.size().x, pad_y * 2.0 + galley.size().y);
@@ -1397,6 +1400,29 @@ fn opt_chip(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
         ui.painter().galley(text_pos, galley, ink);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The width of the control in an [`option_row`].
+const OPTION_W: f32 = 150.0;
+
+/// One of Wallhaven's options on a line of its own, the controls lined up
+/// under each other. (Two to a line ran past the panel's edge.) `tip` shows
+/// over the label ("" = none).
+fn option_row(ui: &mut egui::Ui, enabled: bool, label: &str, tip: &str, control: impl FnOnce(&mut egui::Ui)) {
+    const LABEL_W: f32 = 56.0;
+    // As tall as a dropdown, for the label to be centred on it.
+    const ROW_H: f32 = 34.0;
+    ui.add_space(8.0);
+    let row = egui::vec2(ui.available_width(), ROW_H);
+    ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        let left = ui.cursor().left();
+        let label = ui.label(egui::RichText::new(label).color(TEXT()));
+        if !tip.is_empty() {
+            label.on_hover_text(tip);
+        }
+        ui.add_space((left + LABEL_W - ui.cursor().left()).max(0.0));
+        ui.add_enabled_ui(enabled, control);
+    });
 }
 
 /// Wallhaven's slice of the Options card: category and purity chips, the sort
@@ -1426,35 +1452,28 @@ fn wallhaven_options(ui: &mut egui::Ui, enabled: bool, wh: &mut crate::wallhaven
                 .on_hover_text("NSFW results require a Wallhaven API key (free — see Account).");
         });
     });
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Sort").color(TEXT()));
-        ui.add_enabled_ui(enabled, |ui| {
-            let options: Vec<(String, &str)> =
-                crate::wallhaven::SORTINGS.iter().map(|(v, l)| (v.to_string(), *l)).collect();
-            crate::settings::pill_choice(ui, "wallhaven_sorting", 140.0, &mut wh.sorting, &options);
-        });
-        if wh.sorting == "toplist" {
-            ui.add_space(12.0);
-            ui.label(egui::RichText::new("Range").color(TEXT()));
-            ui.add_enabled_ui(enabled, |ui| {
-                let options: Vec<(String, &str)> =
-                    crate::wallhaven::TOP_RANGES.iter().map(|(v, l)| (v.to_string(), *l)).collect();
-                crate::settings::pill_choice(ui, "wallhaven_toprange", 140.0, &mut wh.top_range, &options);
-            });
-        }
+    let choices = |of: &[(&'static str, &'static str)]| -> Vec<(String, &'static str)> {
+        of.iter().map(|(v, l)| (v.to_string(), *l)).collect()
+    };
+    option_row(ui, enabled, "Sort", "", |ui| {
+        let options = choices(&crate::wallhaven::SORTINGS);
+        crate::settings::pill_choice(ui, "wallhaven_sorting", OPTION_W, &mut wh.sorting, &options);
     });
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.add_enabled_ui(enabled, |ui| {
-            ui.label(egui::RichText::new("Min res").color(TEXT()))
-                .on_hover_text("Only wallpapers at least this large, e.g. 1920x1080. Blank = any size.");
-            crate::settings::panel_pill_field(ui, 100.0, crate::emoji::TextEdit::singleline(&mut wh.atleast).hint_text("any"));
-            ui.add_space(12.0);
-            ui.label(egui::RichText::new("Ratios").color(TEXT()))
-                .on_hover_text("Comma-separated aspect ratios, e.g. 16x9,16x10. Blank = any shape.");
-            crate::settings::panel_pill_field(ui, 112.0, crate::emoji::TextEdit::singleline(&mut wh.ratios).hint_text("any"));
+    if wh.sorting == "toplist" {
+        option_row(ui, enabled, "Range", "", |ui| {
+            let options = choices(&crate::wallhaven::TOP_RANGES);
+            crate::settings::pill_choice(ui, "wallhaven_toprange", OPTION_W, &mut wh.top_range, &options);
         });
+    }
+    let tip = "Only wallpapers at least this large, e.g. 1920x1080. Blank = any size.";
+    option_row(ui, enabled, "Min res", tip, |ui| {
+        let edit = crate::emoji::TextEdit::singleline(&mut wh.atleast).hint_text("any");
+        crate::settings::panel_pill_field(ui, OPTION_W, edit);
+    });
+    let tip = "Comma-separated aspect ratios, e.g. 16x9,16x10. Blank = any shape.";
+    option_row(ui, enabled, "Ratios", tip, |ui| {
+        let edit = crate::emoji::TextEdit::singleline(&mut wh.ratios).hint_text("any");
+        crate::settings::panel_pill_field(ui, OPTION_W, edit);
     });
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -3001,6 +3020,45 @@ fn append_download_log(md5: &str, set: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slider::rig::Rig;
+
+    /// All the downloader's text is in the Tag Manager's bold, for every
+    /// source, with the log open and during a run; it stays within the panel
+    /// (Wallhaven's Toplist range once widened it), and the hints show whole.
+    #[test]
+    fn all_its_text_is_bold() {
+        let scene = |ui: &mut egui::Ui, s: &mut (bool, DownloaderState)| {
+            if s.0 {
+                show(ui, &mut s.1);
+            }
+        };
+        // (Loaded and watched already: the user's settings and the network
+        // stay out of it.)
+        let state = DownloaderState { loaded: true, monitor_started: true, log_shown: true, ..Default::default() };
+        let mut rig = Rig::new((false, state), scene);
+        crate::install_fallback_fonts(&rig.ctx);
+        rig.state.0 = true;
+        // (The width the panel gives it.)
+        rig.screen = egui::vec2(374.0, 1400.0);
+        for source in Source::ALL {
+            for running in [false, true] {
+                let s = &mut rig.state.1;
+                (s.source, s.running, s.progress) = (source, running, (3, 10));
+                s.wh.sorting = "toplist".into();
+                (s.tags, s.blacklist, s.output_dir) = Default::default();
+                s.log = if running { vec!["Saved a file".into()] } else { Default::default() };
+                rig.idle();
+                assert_eq!(rig.texts(source.name()).len(), 1);
+                // (The 18+ question some sources ask first has its own look.)
+                if !matches!(source, Source::Gelbooru | Source::Danbooru) || crate::age_gate::acknowledged() {
+                    rig.assert_all_bold();
+                }
+                let right = |c: &egui::epaint::ClippedShape| c.shape.visual_bounding_rect().right();
+                let widest = rig.shapes.iter().map(right).filter(|r| r.is_finite()).fold(0.0, f32::max);
+                assert!(widest <= rig.screen.x + 0.5, "{}: {widest}", source.name());
+            }
+        }
+    }
 
     #[test]
     fn booru_blacklist_matches_whole_tags() {

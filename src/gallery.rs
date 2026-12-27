@@ -53,13 +53,7 @@ pub fn show(
         )
         .show_inside(ui, |ui| {
             if filtered.is_empty() {
-                ui.centered_and_justified(|ui| {
-                    ui.label(
-                        egui::RichText::new("Open a folder to see the gallery")
-                            .size(18.0)
-                            .color(MUTED()),
-                    );
-                });
+                crate::theme::empty_hint(ui, "Open a folder to see the gallery");
                 return;
             }
 
@@ -302,8 +296,8 @@ pub fn show_similar(
     done
 }
 
-/// The image similar ones are shown for, in the middle and as tall as leaves
-/// some of those in view; `room` is the height there is. True when clicked.
+/// The image similar ones are shown for, in the middle and as big as leaves the
+/// first of those in view; `room` is the height there is. True when clicked.
 fn asked_about(
     ui: &mut egui::Ui,
     drawn: &mut Drawn,
@@ -313,7 +307,7 @@ fn asked_about(
     action: &mut crate::left_browser::TileAction,
 ) -> bool {
     let aspect = viewer.aspect(path).or_else(|| drawn.thumbs.aspect(path)).unwrap_or(DEFAULT_ASPECT).max(0.01);
-    let h = (room * 0.48).clamp(160.0, 640.0).min(ui.available_width() * aspect);
+    let h = (room * 0.75).max(160.0).min(ui.available_width() * aspect);
     let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
     let rect = egui::Rect::from_center_size(row.center(), egui::vec2(h / aspect, h));
     let resp = ui.interact(rect, egui::Id::new(("gallery_tile", path)), egui::Sense::click());
@@ -713,6 +707,8 @@ mod tests {
         let mut first: Vec<_> = tiles.iter().filter(|t| (t.top() - tiles[0].top()).abs() < 1.0).collect();
         first.sort_by(|a, b| a.left().total_cmp(&b.left()));
         assert_eq!(first.len(), 3);
+        // Most of the view is its own, and they show under it.
+        assert!(top.height() > 500.0 && first[0].top() < 700.0, "{top:?} {first:?}");
 
         // The first row holds the three most alike, from the left. (There
         // first: moving while pressing would drag the page along.)

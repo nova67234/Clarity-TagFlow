@@ -11,7 +11,7 @@ use eframe::egui;
 
 use crate::theme::*;
 use crate::card_frame;
-use crate::tag_manager::TagManagerState;
+use crate::tag_manager::{TagManagerState, bold};
 
 /// Width of the right details panel.
 pub const PANEL_WIDTH: f32 = 420.0;
@@ -261,7 +261,8 @@ impl RightPanelState {
                     format!("{} prompt box is empty.", state.family_title())
                 } else {
                     let safe = crate::research::neutralize(prompt);
-                    let capped: String = safe.chars().take(320).collect();
+                    // (Whole, as a rule: the assistant may be asked to rewrite it.)
+                    let capped: String = safe.chars().take(2400).collect();
                     format!("{} prompt box currently has: \"{capped}\".", state.family_title())
                 }
             }
@@ -1024,7 +1025,7 @@ pub fn show(
                                     ui.spacing_mut().item_spacing.x = gap;
                                     let btn_w = (ui.available_width() - gap * 3.0) / 4.0;
                                     let size = egui::vec2(btn_w, 35.0);
-                                    let label = |t: &str| egui::RichText::new(t).size(15.0);
+                                    let label = |t: &str| egui::RichText::new(t).font(bold(14.0));
 
                                     // Pills: half the 35-point height (rounded up).
                                     let r = egui::CornerRadius::same(18);
@@ -1141,7 +1142,7 @@ pub fn show(
                                 // 1. Header
                                 ui.vertical_centered(|ui| {
                                     ui.add_space(4.0);
-                                    ui.heading(egui::RichText::new("Details & Actions").color(TEXT()).strong());
+                                    ui.heading(egui::RichText::new("Details & Actions").font(bold(17.0)).color(TEXT()));
                                     ui.add_space(8.0);
                                 });
 
@@ -1160,7 +1161,7 @@ pub fn show(
                                             .tint(TEXT()),
                                     );
                                     let title = if state.showing_meta { "Metadata" } else { "Tags" };
-                                    ui.label(egui::RichText::new(title).color(TEXT()).strong());
+                                    ui.label(egui::RichText::new(title).font(bold(14.0)).color(TEXT()));
 
                                     // Only offer the switch when there are two views to
                                     // flip between — i.e. the image has both .txt tags
@@ -1180,7 +1181,7 @@ pub fn show(
                                                     egui::Image::new(switch_icon)
                                                         .fit_to_exact_size(egui::vec2(16.0, 16.0))
                                                         .tint(TEXT()),
-                                                    egui::RichText::new(to).size(13.0),
+                                                    egui::RichText::new(to).font(bold(13.0)),
                                                 )
                                                 .frame(false);
                                                 if ui
@@ -1220,7 +1221,7 @@ pub fn show(
                                             "{e} — editing is off so the file isn't overwritten."
                                         ))
                                         .color(egui::Color32::from_rgb(210, 70, 70))
-                                        .size(12.0),
+                                        .font(bold(12.0)),
                                     );
                                     ui.add_space(4.0);
                                 }
@@ -1299,11 +1300,11 @@ pub fn show(
                                                     // width in egui 0.34 — the minimum height
                                                     // comes from `desired_rows`, so convert
                                                     // the box height into a row count.
-                                                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+                                                    let row_h = ui.fonts_mut(|f| f.row_height(&box_font()));
                                                     let fill_rows = (inner_h / row_h).floor().max(4.0) as usize;
                                                     let mut text_edit = crate::emoji::TextEdit::multiline(&mut display_text)
                                                         .desired_width(f32::INFINITY)
-                                                        .font(egui::TextStyle::Monospace)
+                                                        .font(box_font())
                                                         .frame(egui::Frame::NONE) // the Frame above is the box
                                                         .desired_rows(fill_rows);
                                                     if highlight_roles {
@@ -1328,7 +1329,7 @@ pub fn show(
                                                     let mut read_only = display_text.as_str();
                                                     let mut text_edit = crate::emoji::TextEdit::multiline(&mut read_only)
                                                         .desired_width(f32::INFINITY)
-                                                        .font(egui::TextStyle::Monospace)
+                                                        .font(box_font())
                                                         .frame(egui::Frame::NONE) // the Frame above is the box
                                                         .text_color(meta_color);
                                                     if highlight_roles {
@@ -1350,9 +1351,9 @@ pub fn show(
                         // --- Empty State ---
                         ui.vertical_centered(|ui| {
                             ui.add_space(4.0);
-                            ui.heading(egui::RichText::new("Details & Actions").color(TEXT()).strong());
+                            ui.heading(egui::RichText::new("Details & Actions").font(bold(17.0)).color(TEXT()));
                             ui.add_space(20.0);
-                            ui.label(egui::RichText::new("No image selected").color(MUTED()).size(13.0));
+                            ui.label(egui::RichText::new("No image selected").font(bold(13.0)).color(MUTED()));
                         });
                     }
                 });
@@ -1384,6 +1385,12 @@ pub fn show(
 const DETAIL_LABEL_W: f32 = 110.0;
 const DETAIL_ROW_VPAD: f32 = 3.0;
 
+/// The face of the Tags / Metadata box: the Tag Manager's bold, like all the
+/// text of Details & Actions.
+pub(crate) fn box_font() -> egui::FontId {
+    bold(13.0)
+}
+
 pub(crate) fn image_details_section(ui: &mut egui::Ui, meta: &ImageMeta) {
     // Swap the heading + icon to match the selection: "Video Info" (video icon)
     // for videos, "GIF Info" (gif icon) for animated GIFs, else "Image Info".
@@ -1409,7 +1416,7 @@ pub(crate) fn image_details_section(ui: &mut egui::Ui, meta: &ImageMeta) {
         } else {
             "Image Info"
         };
-        ui.label(egui::RichText::new(heading).color(TEXT()).strong().size(15.0));
+        ui.label(egui::RichText::new(heading).font(bold(14.0)).color(TEXT()));
     });
     ui.add_space(8.0);
 
@@ -1457,7 +1464,7 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
             egui::vec2(DETAIL_LABEL_W, 18.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(egui::RichText::new(label).color(TEXT()).strong());
+                ui.label(egui::RichText::new(label).font(bold(13.0)).color(TEXT()));
             },
         );
 
@@ -1465,7 +1472,7 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: &str) {
         let color = if unknown { MUTED() } else { TEXT() };
         // A truncated `Label` already shows the full text as a tooltip on hover, so
         // don't add a second `on_hover_text` — that produced two stacked tooltips.
-        ui.add(egui::Label::new(egui::RichText::new(value).color(color)).truncate());
+        ui.add(egui::Label::new(egui::RichText::new(value).font(bold(13.0)).color(color)).truncate());
     });
     ui.add_space(DETAIL_ROW_VPAD);
 }
@@ -1478,12 +1485,12 @@ fn detail_color_row(ui: &mut egui::Ui, label: &str, colors: &[egui::Color32]) {
             egui::vec2(DETAIL_LABEL_W, 18.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(egui::RichText::new(label).color(TEXT()).strong());
+                ui.label(egui::RichText::new(label).font(bold(13.0)).color(TEXT()));
             },
         );
 
         if colors.is_empty() {
-            ui.label(egui::RichText::new("---").color(MUTED()));
+            ui.label(egui::RichText::new("---").font(bold(13.0)).color(MUTED()));
         } else {
             // CHANGED HERE: Use horizontal_wrapped so colors wrap to the next line if there are many!
             ui.horizontal_wrapped(|ui| {
@@ -1874,7 +1881,7 @@ pub(crate) fn highlight_tags(
     default_color: egui::Color32,
     wrap_width: f32,
 ) -> std::sync::Arc<egui::Galley> {
-    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+    let font_id = box_font();
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width;
     // Keep the commas with their token so spacing/positions are preserved exactly.
@@ -1913,7 +1920,7 @@ pub(crate) fn highlight_app_stamp(
     wrap_width: f32,
 ) -> std::sync::Arc<egui::Galley> {
     const APP: &str = "Clarity TagFlow";
-    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+    let font_id = box_font();
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width;
     let fmt = |color: egui::Color32| egui::TextFormat {
@@ -2001,7 +2008,7 @@ pub(crate) fn edit_flash_fill(ui: &egui::Ui, start: Option<Instant>) -> egui::Co
     fill
 }
 
-/// The delete-confirmation modal (warning icon, "Don't ask again" checkbox,
+/// The delete-confirmation modal (warning icon, "Don't ask again" toggle,
 /// Cancel / Delete) — shared by the right panel and the gallery detail popup.
 /// Returns `Some(true)` when Delete is clicked, `Some(false)` on Cancel, and
 /// `None` while the dialog stays open.
@@ -2034,23 +2041,30 @@ pub(crate) fn delete_confirm_dialog(
 
                 ui.label(
                     egui::RichText::new("Are you sure you want to delete this file?")
-                        .size(15.0)
-                        .strong()
+                        .font(bold(15.0))
                         .color(TEXT())
                 );
 
                 ui.add_space(16.0);
 
-                // Scope for checkbox to ensure it acts as a true square
-                // with slightly rounded 4px edges (instead of inheriting the pill curves)
-                ui.scope(|ui| {
-                    let r = egui::CornerRadius::same(4);
-                    ui.visuals_mut().widgets.inactive.corner_radius = r;
-                    ui.visuals_mut().widgets.hovered.corner_radius = r;
-                    ui.visuals_mut().widgets.active.corner_radius = r;
-                    ui.visuals_mut().widgets.noninteractive.corner_radius = r;
-
-                    ui.checkbox(skip_confirm, "Don't ask again");
+                // "Don't ask again" and the app's toggle, centred as one. The
+                // words flip it too.
+                const TOGGLE: egui::Vec2 = egui::vec2(40.0, 22.0); // `settings::switch`, in every theme
+                let row = egui::vec2(ui.available_width(), TOGGLE.y);
+                ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    const GAP: f32 = 10.0;
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let words = ui.painter().layout_no_wrap("Don't ask again".to_string(), bold(13.0), TEXT());
+                    let total = words.size().x + GAP + TOGGLE.x;
+                    ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+                    let words = ui
+                        .add(egui::Label::new(words).selectable(false).sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if words.clicked() {
+                        *skip_confirm = !*skip_confirm;
+                    }
+                    ui.add_space(GAP);
+                    crate::settings::switch(ui, skip_confirm);
                 });
 
                 ui.add_space(20.0);
@@ -2070,13 +2084,14 @@ pub(crate) fn delete_confirm_dialog(
                     ui.visuals_mut().widgets.hovered.corner_radius = r;
                     ui.visuals_mut().widgets.active.corner_radius = r;
 
-                    if ui.add_sized(egui::vec2(btn_w, 30.0), egui::Button::new("Cancel")).clicked() {
+                    let cancel = egui::Button::new(egui::RichText::new("Cancel").font(bold(13.0)));
+                    if ui.add_sized(egui::vec2(btn_w, 30.0), cancel).clicked() {
                         result = Some(false);
                     }
 
                     let danger_bg = egui::Color32::from_rgb(180, 40, 40);
                     let del_btn = egui::Button::new(
-                        egui::RichText::new("Delete").color(egui::Color32::WHITE)
+                        egui::RichText::new("Delete").font(bold(13.0)).color(egui::Color32::WHITE)
                     ).fill(danger_bg);
 
                     if ui.add_sized(egui::vec2(btn_w, 30.0), del_btn).clicked() {
@@ -2098,4 +2113,58 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
         mix(a.g(), b.g()),
         mix(a.b(), b.b()),
     )
+}
+
+#[cfg(test)]
+mod delete_dialog_tests {
+    use super::*;
+    use crate::slider::rig::Rig;
+
+    #[derive(Default)]
+    struct Open {
+        fonts: bool,
+        skip: bool,
+        answer: Option<bool>,
+    }
+
+    fn scene(ui: &mut egui::Ui, s: &mut Open) {
+        if s.fonts
+            && let Some(answer) = delete_confirm_dialog(ui.ctx(), "test_confirm_delete", &mut s.skip)
+        {
+            s.answer = Some(answer);
+        }
+    }
+
+    /// "Don't ask again" is a toggle beside its words, centred as one; either
+    /// flips it, and neither answers the question.
+    #[test]
+    fn dont_ask_again_is_a_toggle() {
+        let mut rig = Rig::new(Open::default(), scene);
+        crate::install_fallback_fonts(&rig.ctx);
+        rig.state.fonts = true;
+        rig.idle();
+        let words = rig.texts("Don't ask again")[0];
+        let toggle = egui::pos2(words.right() + 10.0 + 20.0, words.center().y);
+        let middle = (words.left() + toggle.x + 20.0) / 2.0;
+        assert!((middle - rig.screen.x / 2.0).abs() < 2.0, "{words:?}");
+        let knob = rig.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Circle(c) if c.radius == 8.0 => Some(c.center),
+            _ => None,
+        });
+        // (The words' box goes 3 points below the line, for the g.)
+        assert!((knob.unwrap().y - (words.center().y - 1.5)).abs() <= 1.0, "{knob:?} {words:?}");
+
+        rig.click(toggle);
+        assert!(rig.state.skip);
+        rig.idle();
+        rig.click(words.center());
+        assert!(!rig.state.skip);
+        rig.idle();
+        assert_eq!(rig.state.answer, None);
+
+        rig.click(toggle);
+        let delete = rig.texts("Delete")[0].center();
+        rig.click(delete);
+        assert!(rig.state.skip && rig.state.answer == Some(true));
+    }
 }

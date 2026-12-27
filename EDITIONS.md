@@ -40,7 +40,7 @@
 | 🤖 **LLM captioning** | ✅ | 🚧 *Coming soon* |
 | 🪄 **Image generation** (Flux · Z-Image Turbo + LoRA) | ✅ | ✅ *(self-installing ComfyUI backend)* |
 | 🏋️ **LoRA training** (Krea 2 · Z-Image experimental) — live previews, checkpoints, continue a run, Link hand-off | — | ✅ *(Settings → AI Training)* |
-| 🎭 **Role play, Advanced mode** — the character changes app settings when asked, and makes Krea 2 pictures once you turn that on | — | ✅ *(AI Settings → Role play)* |
+| 🎭 **Role play, Advanced mode** — the character changes app settings when asked, writes Krea 2 prompts once you turn that on, and can look after your regular memories if you let it | — | ✅ *(AI Settings → Role play)* |
 
 > ✅ available · 🚧 planned · ❌ not present · — not applicable / N-A
 

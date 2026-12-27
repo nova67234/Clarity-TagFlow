@@ -914,8 +914,16 @@ impl LlmState {
     }
 
     /// Memory is on, and its store can be read and written.
-    pub(super) fn memory_on(&self) -> bool {
+    pub fn memory_on(&self) -> bool {
         self.mem_pass.enabled == Some(true) && !self.memory.load_failed
+    }
+
+    /// The role-play character looks after these memories, too
+    /// (src/roleplay/regular.rs): the user has switched that on, and they're
+    /// in use.
+    pub fn regular_memories(&self) -> bool {
+        let rp = &self.roleplay;
+        rp.enabled && rp.advanced && rp.regular_memories && !rp.load_failed && self.memory_on()
     }
 
     /// What's said now may go into memory: it's on, and no conversation mode
@@ -1485,6 +1493,7 @@ mod tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         }
     }

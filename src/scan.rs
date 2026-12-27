@@ -622,8 +622,10 @@ fn path_pill(
     let focused = ui.memory(|m| m.has_focus(id));
     let h = 40.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), egui::Sense::hover());
-    let ring = if focused { accent() } else { Color32::TRANSPARENT };
-    ui.painter().rect(rect, h / 2.0, well_fill(), egui::Stroke::new(1.0_f32, ring), egui::StrokeKind::Inside);
+    // Lifted off the card, as the text boxes in the other windows.
+    let (fill, edge) = crate::settings::window_box(ui).unwrap_or((well_fill(), Color32::TRANSPARENT));
+    let ring = if focused { accent() } else { edge };
+    ui.painter().rect(rect, h / 2.0, fill, egui::Stroke::new(1.0_f32, ring), egui::StrokeKind::Inside);
 
     let icon_at = egui::pos2(rect.left() + 24.0, rect.center().y);
     let icon_rect = egui::Rect::from_center_size(icon_at, egui::vec2(16.0, 16.0));

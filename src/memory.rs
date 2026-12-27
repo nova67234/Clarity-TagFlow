@@ -42,7 +42,7 @@ pub enum MemoryKind {
 }
 
 /// One remembered thing.
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Memory {
     pub id: u64,
     /// A short headline ("Sister lives in Lisbon").
@@ -462,6 +462,52 @@ impl MemoryStore {
         Some(removed)
     }
 
+    /// Memory `id`, with its topic's index.
+    pub(crate) fn numbered(&self, id: u64) -> Option<(usize, &Memory)> {
+        self.topics.iter().enumerate().find_map(|(ti, t)| t.memories.iter().find(|m| m.id == id).map(|m| (ti, m)))
+    }
+
+    /// The memory titled `title` in `topic` (`None`: in any), with its
+    /// topic's name — both matched as forgivingly as topics are.
+    pub(crate) fn titled(&self, topic: Option<&str>, title: &str) -> Option<(&str, &Memory)> {
+        self.topics
+            .iter()
+            .filter(|t| topic.is_none_or(|name| normalize(name) == normalize(&t.name)))
+            .find_map(|t| t.memories.iter().find(|m| same_words(&m.title, title)).map(|m| (t.name.as_str(), m)))
+    }
+
+    /// Put a memory back the way it was: over what it has become since, or,
+    /// deleted, into `topic` again (made anew if it's gone, too).
+    pub(crate) fn put_back(&mut self, topic: &str, mut memory: Memory) {
+        if self.load_failed {
+            return;
+        }
+        let there = self.numbered(memory.id).filter(|(_, m)| m.created == memory.created).map(|(ti, _)| ti);
+        let ti = match there {
+            Some(ti) => {
+                if let Some(m) = self.topics[ti].memories.iter_mut().find(|m| m.id == memory.id) {
+                    *m = memory;
+                }
+                ti
+            }
+            None => {
+                memory.title = self.unique_title(topic, &memory.title);
+                if self.numbered(memory.id).is_some() {
+                    // (Its number was given out again: Start fresh.)
+                    self.header.next_id += 1;
+                    memory.id = self.header.next_id;
+                }
+                let ti = self.topic_mut_or_create(topic);
+                self.topics[ti].memories.push(memory);
+                ti
+            }
+        };
+        self.reindex(ti);
+        self.save_topic(ti);
+        self.save_header();
+        self.touch();
+    }
+
     /// Forget a whole topic.
     pub fn delete_topic(&mut self, topic: usize) {
         if self.load_failed || topic >= self.topics.len() {
@@ -527,6 +573,11 @@ const NOTE_TOPICS: usize = 250;
 const NOTE_MEMORIES: usize = 450;
 /// Memories in one note, at most.
 const NOTE_MAX_MEMORIES: usize = 12;
+/// The same for a role-play character that looks after them (see
+/// [`MemoryStore::character_brief`]): tokens and memories, and more of both
+/// while they're what's being talked about.
+const CHARACTER_MEMORIES: (usize, usize) = (700, 30);
+const CHARACTER_MEMORIES_ASKED: (usize, usize) = (2000, 100);
 /// A pass reads at most this much of a chat (approximate tokens): the oldest
 /// unread messages that fit. What's left waits for the next pass.
 pub(crate) const PASS_CHAT: usize = 2500;
@@ -541,7 +592,7 @@ const PASS_TITLES: usize = 80;
 const PASS_DETAILS: usize = 1000;
 /// A memory's details as a pass writes them, at most (characters) — so a
 /// pass is only shown details this long whole, to write back changed.
-const MEMORY_TEXT: usize = 400;
+pub(crate) const MEMORY_TEXT: usize = 400;
 /// What one pass may change, at most.
 const PASS_MAX_REMEMBER: usize = 12;
 const PASS_MAX_FORGET: usize = 12;
@@ -1126,9 +1177,13 @@ fn each_term(text: &str, mut f: impl FnMut(&str)) {
     }
 }
 
+/// `text` speaks of the memory itself ("what do you remember about me?").
+fn about_memory(text: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric()).any(|w| RECALL_WORDS.iter().any(|r| w.eq_ignore_ascii_case(r)))
+}
+
 /// The terms of `text` (see [`each_term`]), each once, in order.
-#[cfg(test)]
-fn terms(text: &str) -> Vec<String> {
+pub(crate) fn terms(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     each_term(text, |t| {
         if !out.iter().any(|o| o == t) {
@@ -1143,10 +1198,14 @@ pub(crate) fn head_chars(s: &str, max: usize) -> &str {
     s.char_indices().nth(max).map_or(s, |(i, _)| &s[..i])
 }
 
+/// A memory's title and details in a prompt line, at most (characters).
+const LINE_TITLE: usize = 120;
+const LINE_TEXT: usize = 300;
+
 /// A memory as one prompt line: `- [Topic] Title: details`.
 fn memory_line(topic: &str, m: &Memory) -> String {
-    let title = clean(&m.title, 120);
-    let text = clean(&m.text, 300);
+    let title = clean(&m.title, LINE_TITLE);
+    let text = clean(&m.text, LINE_TEXT);
     if text.is_empty() || same_words(&title, &text) {
         format!("- [{}] {title}", clean(topic, 60))
     } else {
@@ -1824,9 +1883,7 @@ impl MemoryStore {
         let mut weights: Vec<f32> = Vec::new();
         let mut asks_memory = false;
         for (text, weight) in query {
-            if text.split(|c: char| !c.is_alphanumeric()).any(|w| RECALL_WORDS.iter().any(|r| w.eq_ignore_ascii_case(r))) {
-                asks_memory = true;
-            }
+            asks_memory |= about_memory(text);
             each_term(text, |t| match wanted.get(t) {
                 Some(&i) => weights[i] = weights[i].max(*weight),
                 None => {
@@ -1941,6 +1998,56 @@ impl MemoryStore {
         picked
     }
 
+    /// The topics with how many memories each has, the newest first, as far
+    /// as a note has room for them: `Family (3), Work (2)`.
+    fn topic_line(&self) -> String {
+        let mut index: Vec<&IndexEntry> = self.header.index.iter().filter(|e| e.count > 0).collect();
+        index.sort_by_key(|e| std::cmp::Reverse(e.updated));
+        let mut topics = String::new();
+        for e in index {
+            let item = format!("{} ({})", clean(&e.name, 60), e.count);
+            if approx_tokens(&topics) + approx_tokens(&item) + 1 > NOTE_TOPICS {
+                break;
+            }
+            if !topics.is_empty() {
+                topics.push_str(", ");
+            }
+            topics.push_str(&item);
+        }
+        topics
+    }
+
+    /// What a role-play character that looks after these memories
+    /// (src/roleplay/regular.rs) is shown of them: the topics, and those that
+    /// may matter for what's being said, then the newest while there's room.
+    /// Also the memories it's shown, each with whether that's all of it.
+    pub(crate) fn character_brief(&self, said: &[(&str, f32)]) -> (String, Vec<(&Memory, bool)>) {
+        use std::fmt::Write as _;
+        if self.is_empty() {
+            return ("(there are none yet)\n".to_string(), Vec::new());
+        }
+        let asked = said.iter().any(|(text, _)| about_memory(text));
+        let (budget, max) = if asked { CHARACTER_MEMORIES_ASKED } else { CHARACTER_MEMORIES };
+        // (Asked about the memory itself, `relevant` fills up with the
+        // newest: here they always do.)
+        let mut said = said.to_vec();
+        said.push((RECALL_WORDS[0], 0.0));
+        let memories = self.relevant(&said, budget, max);
+        let mut s = format!("Topics: {}\n", self.topic_line());
+        for (topic, m) in &memories {
+            let _ = writeln!(s, "{}", memory_line(topic, m));
+        }
+        let more = self.topics.iter().map(|t| t.memories.len()).sum::<usize>() - memories.len();
+        if more > 0 {
+            let _ = writeln!(
+                s,
+                "({more} more aren't listed; they come up when they're spoken of. Never make up what one you can't see says.)"
+            );
+        }
+        let whole = |m: &Memory| m.title.chars().count() <= LINE_TITLE && m.text.chars().count() <= LINE_TEXT;
+        (s, memories.into_iter().map(|(_, m)| (m, whole(m))).collect())
+    }
+
     /// The memory note a reply starts with (pinned before the chat, as role
     /// play's is): what the memory is and how to use it, today's date, the
     /// AI's notes, the last chat's summary (left out when it's about this very
@@ -1966,19 +2073,7 @@ impl MemoryStore {
         } else {
             sanitize(&clip_tokens(&self.header.summary, NOTE_SUMMARY))
         };
-        let mut index: Vec<&IndexEntry> = self.header.index.iter().filter(|e| e.count > 0).collect();
-        index.sort_by_key(|e| std::cmp::Reverse(e.updated));
-        let mut topics = String::new();
-        for e in index {
-            let item = format!("{} ({})", clean(&e.name, 60), e.count);
-            if approx_tokens(&topics) + approx_tokens(&item) + 1 > NOTE_TOPICS {
-                break;
-            }
-            if !topics.is_empty() {
-                topics.push_str(", ");
-            }
-            topics.push_str(&item);
-        }
+        let topics = self.topic_line();
         let memories = self.relevant(query, NOTE_MEMORIES, NOTE_MAX_MEMORIES);
         let mut shown: Vec<String> = Vec::new();
         for (topic, _) in &memories {

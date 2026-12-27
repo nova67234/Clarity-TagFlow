@@ -20,7 +20,7 @@ Browse and tag thousands of images, auto-tag them with built-in AI models, read 
 - **Stable Diffusion metadata reader** — see the prompt, seed, sampler, and model of generated images at a glance.
 - **Deep Scan** — find corrupt images and duplicates in your library.
 - **Video to images** — with *Settings → General → Advanced settings* on, *Find Issues* can save **every frame** of a video, or of every video in a folder, as JPG or PNG. Uses `ffmpeg`, downloaded the first time if you don't have it.
-- **Find similar images** — the same switch adds a button to the picture on show, in the viewer and in the Gallery, that finds the ones in the folder most like it. Runs on your PC, offline once its model is downloaded (via fastembed). Two models to pick from on the same page: **CLIP** (352 MB) goes by what's in a picture, **DINOv2** (347 MB) by how it looks.
+- **Find similar images** — the same switch adds a button to the picture on show, in the viewer and in the Gallery, that finds the ones in the folder most like it. Runs on your PC, offline once its model is downloaded (via fastembed). Two models to pick from on the same page: **CLIP** (352 MB) goes by what's in a picture, **DINOv2** (347 MB) by how it looks. Or use **both** together, for slightly better matches that take longer to find the first time in a folder.
 - **See how an image was made** — the same switch gives the pictures in Text to Image an info button: the picture turns into a see-through card with its prompt, model, LoRAs and settings, and **Remake image** makes it again with a new seed.
 
 ### 🖼️ Viewing
@@ -28,7 +28,7 @@ Browse and tag thousands of images, auto-tag them with built-in AI models, read 
 - **Gallery layout** with quick search and a detail popup.
 - **Wide format support** — JPG, PNG, WebP, **AVIF, HEIC, HDR**, and camera RAW (**DNG, ARW, CR2, NEF**) with proper color handling.
 - **Video playback** via your system's VLC (Windows), with thumbnails.
-- **Five themes** — Dark, Light, frosted **Glass**, animated **Space**, and **Aurora**. Full CJK + color-emoji rendering.
+- **Five themes** — Dark, Light, frosted **Glass**, animated **Space**, and **Aurora**. The glass themes can have a moving **black hole** behind them, drawn by your graphics card. Full CJK + color-emoji rendering.
 
 ### 🤖 AI tools
 - **Image generation** — Flux (schnell/dev) and **Z-Image Turbo** with LoRA support, driven by a self-installing ComfyUI backend. Click *Setup Requirements* and it downloads everything.
@@ -40,7 +40,7 @@ Browse and tag thousands of images, auto-tag them with built-in AI models, read 
   - captions written for you by the built-in chat model (saved as `.caption` files; your `.txt` tags are never touched);
   - AVIF / HEIC / RAW images and subfolders accepted, with warnings about tiny, unreadable or duplicate images;
   - a PC without enough VRAM hands the run to a paired **Link** PC, which streams previews and checkpoints back.
-- **Role play, Advanced mode** — with the switch on in *AI Settings → Role play*, your character can look through the app's settings to fix or change what you ask for, and make pictures for you with **Krea 2** once you turn that on in the chat's *Tools*. Every change is listed under the reply with an **Undo** button, and the sensitive ones wait for your click.
+- **Role play, Advanced mode** — with the switch on in *AI Settings → Role play*, your character can look through the app's settings to fix or change what you ask for, and write **Krea 2** prompts for you once you turn those on in the chat's *Tools*. Every change is listed under the reply with an **Undo** button, and the sensitive ones wait for your click. A switch of its own, **Regular memories** (off by default), lets the character read, add and remove what the regular AI remembers about you — asking first, or always allowed — while its own role play memories stay separate.
 - **Background removal** — one-click subject cutouts (BiRefNet).
 - **Pixal3D** — turn a single image into a textured **3D model** (GLB), with an interactive orbit/zoom viewer and Apple-style spatial depth parallax.
 - **Prompt spell-check** — squiggles and right-click suggestions in the prompt boxes.

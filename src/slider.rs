@@ -657,6 +657,27 @@ pub(crate) mod rig {
             found
         }
 
+        /// Every piece of text in the last frame is in the Tag Manager's
+        /// bold, and none of it is cut short.
+        pub fn assert_all_bold(&self) {
+            fn check(shape: &egui::Shape, found: &mut usize) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let job = &t.galley.job;
+                        assert!(!t.galley.elided, "cut short: {}", job.text);
+                        let bold = crate::tag_manager::bold(1.0).family;
+                        assert!(job.sections.iter().all(|s| s.format.font_id.family == bold), "not bold: {}", job.text);
+                        *found += 1;
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| check(s, found)),
+                    _ => {}
+                }
+            }
+            let mut found = 0;
+            self.shapes.iter().for_each(|c| check(&c.shape, &mut found));
+            assert!(found > 0, "nothing was drawn");
+        }
+
         pub fn frame(&mut self, events: Vec<Event>) {
             self.time += 1.0 / 60.0;
             let input = egui::RawInput {

@@ -17,7 +17,8 @@
 
 use super::*;
 use crate::settings::hairline;
-use crate::tag_manager::{HEADER_H, at, bold, chip_fill, faint, medium, semibold, view_header, well};
+use crate::tag_manager::{HEADER_H, at, chip_fill, faint, medium, semibold, view_header, well};
+use crate::view_parts::*;
 
 /// The settings of the bar under the prompt box.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -58,14 +59,10 @@ pub(super) fn settings_of(state: &GenerateState) -> Vec<Setting> {
 const FAMILIES: [GenFamily; 5] =
     [GenFamily::Sdxl, GenFamily::Anima, GenFamily::Krea2, GenFamily::Flux, GenFamily::ZImage];
 
-/// The heights of the view's rows, and the gap between them.
-const BAR_H: f32 = 52.0;
-const GAP: f32 = 12.0;
+/// The heights of the view's own rows, and the gap between them (what it
+/// shares with the other generators' views is in [`crate::view_parts`]).
 const SESSION_GAP: f32 = 10.0;
 const SESSION_H: f32 = 16.0;
-const LOG_ROW_H: f32 = 24.0;
-const CONSOLE_GAP: f32 = 8.0;
-const CONSOLE_H: f32 = 140.0;
 /// The prompt box is never shorter: three lines over its buttons.
 const PROMPT_MIN_H: f32 = 148.0;
 /// The prompt box's row of buttons.
@@ -73,17 +70,9 @@ const FOOTER_H: f32 = extras::PILL_H;
 /// What an import says, over the row of buttons.
 const NOTE_H: f32 = 16.0;
 
-/// What a bar holds sits this far in from its edge: 40 tall.
-const INSET: f32 = 6.0;
-
-/// An open setting, over the bar's segments: where its first row starts
-/// under the bar's top edge, a row's height, the shapes' height, and what's
-/// under its last row (space, the hairline, space).
-const EDITOR_TOP: f32 = 12.0;
-const EDITOR_ROW_H: f32 = 32.0;
+/// The height of the shapes in the open Image setting, and the gap under them.
 const SHAPES_H: f32 = 62.0;
 const SHAPES_GAP: f32 = 8.0;
-const EDITOR_FOOT: f32 = 10.0 + 1.0 + 5.0;
 
 /// How much taller the settings bar is with `setting` open, in `family`'s
 /// view (a video's length is its frames and, where the model leaves it
@@ -94,7 +83,7 @@ fn editor_height(setting: Setting, family: GenFamily) -> f32 {
         Setting::Length if family.fixed_fps().is_none() => 2.0 * EDITOR_ROW_H,
         Setting::Length | Setting::Steps | Setting::Guidance | Setting::Seed => EDITOR_ROW_H,
     };
-    EDITOR_TOP - INSET + rows + EDITOR_FOOT
+    editor_room(rows)
 }
 
 /// The view, in what's left of the right panel's card. `current_image`: the
@@ -148,10 +137,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GenerateState, current_image: 
             session_line(ui, state);
         }
         ui.add_space(GAP);
-        log_row(ui, state);
+        log_row(ui, state.family.title(), &mut state.show_log, &mut state.copy_flash, &state.log);
         if log {
             ui.add_space(CONSOLE_GAP);
-            console(ui, state);
+            console(ui, state.family.title(), &state.log);
         }
     };
     if above + prompt_h + below > room + 0.5 {
@@ -223,11 +212,7 @@ fn header(ui: &mut egui::Ui, state: &mut GenerateState) {
     let title = if state.family.is_video() { "Text to Video" } else { "Text to Image" };
     let gear = view_header(ui, &mut state.orb, orb_color, title, &status, color, "Setup", state.show_setup);
     if (needs_setup || needs_token(state)) && ui.is_rect_visible(gear.rect) {
-        // On the button's shoulder, ringed in the panel's colour so it reads
-        // as a dot on the button rather than a bite out of it.
-        let at = gear.rect.center() + egui::vec2(12.5, -12.5);
-        ui.painter().circle_filled(at, 5.0, PANEL());
-        ui.painter().circle_filled(at, 3.5, selection_outline());
+        setup_dot(ui, gear.rect);
     }
     if gear.clicked() {
         state.show_setup = !state.show_setup;
@@ -352,30 +337,6 @@ fn remote_card(ui: &mut egui::Ui, state: &GenerateState, host: &str) {
         Some(_) => "Its GPU and models",
     };
     ui.add(egui::Label::new(RichText::new(note).font(medium(11.5)).color(MUTED())).wrap());
-}
-
-/// A pill-shaped button as wide as its column, 36 tall. Not `enabled`, it
-/// only shows.
-fn wide_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), sense);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    if ui.is_rect_visible(rect) {
-        let ink = if enabled { TEXT() } else { faint() };
-        let fill = if !enabled {
-            FIELD().gamma_multiply(0.6)
-        } else if resp.is_pointer_button_down_on() {
-            FIELD2().lerp_to_gamma(ink, 0.05)
-        } else if resp.hovered() || resp.has_focus() {
-            FIELD2().lerp_to_gamma(ink, 0.12)
-        } else {
-            FIELD2()
-        };
-        ui.painter().rect_filled(rect, 18.0, fill);
-        let text = ui.painter().layout_no_wrap(label.to_string(), semibold(12.5), ink);
-        ui.painter().galley(rect.center() - text.size() / 2.0, text, ink);
-    }
-    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
 /// The family picker's width in the model bar, and its list's.
@@ -661,45 +622,27 @@ fn import_note(state: &GenerateState, drag_over: bool) -> Option<(String, Color3
 /// length — each with its value under its name. A click on one opens it over
 /// the segments (`open`: the one that is), and the bar is that much taller.
 fn settings_bar(ui: &mut egui::Ui, state: &mut GenerateState, settings: &[Setting], open: Option<Setting>) {
-    let family = state.family;
-    let height = BAR_H + open.map_or(0.0, |open| editor_height(open, family));
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
-    ui.painter().rect(rect, BAR_H / 2.0, well(), egui::Stroke::new(1.0_f32, hairline()), egui::StrokeKind::Inside);
-    let row = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + INSET, rect.bottom() - BAR_H + INSET),
-        egui::pos2(rect.right() - INSET, rect.bottom() - INSET),
-    );
-    if let Some(setting) = open {
-        let y = row.top() - 5.5;
-        ui.painter().line_segment(
-            [egui::pos2(rect.left() + 16.0, y), egui::pos2(rect.right() - 16.0, y)],
-            egui::Stroke::new(1.0_f32, hairline()),
-        );
-        let editor = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 14.0, rect.top() + EDITOR_TOP),
-            egui::pos2(rect.right() - 14.0, row.top() - EDITOR_FOOT),
-        );
-        let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(editor).layout(Layout::top_down(Align::Min)));
-        ui.spacing_mut().item_spacing.y = 0.0;
-        match setting {
-            Setting::Image => image_editor(&mut ui, state),
-            Setting::Length => video::length_editor(&mut ui, state),
-            Setting::Steps => {
-                let default = state.model.default_steps() as f64;
-                slider_row(&mut ui, None, PillSlider::new(&mut state.steps, 1..=50).default_value(default));
-            }
-            Setting::Guidance => {
-                let default = state.model.default_cfg() as f64;
-                slider_row(&mut ui, None, PillSlider::new(&mut state.cfg, 1.0..=8.0).default_value(default));
-            }
-            Setting::Seed => seed_editor(&mut ui, state),
+    let row = settings_well(ui, open.map(|open| editor_height(open, state.family)), |ui| match open {
+        Some(Setting::Image) => image_editor(ui, state),
+        Some(Setting::Length) => video::length_editor(ui, state),
+        Some(Setting::Steps) => {
+            let default = state.model.default_steps() as f64;
+            slider_row(ui, None, PillSlider::new(&mut state.steps, 1..=50).default_value(default));
         }
-    }
+        Some(Setting::Guidance) => {
+            let default = state.model.default_cfg() as f64;
+            slider_row(ui, None, PillSlider::new(&mut state.cfg, 1.0..=8.0).default_value(default));
+        }
+        Some(Setting::Seed) => {
+            seed_editor(ui, &mut state.randomize_seed, &mut state.seed, "A new seed for each image", "The seed every image starts from");
+        }
+        None => {}
+    });
 
     // The segments: the first is wider, for the image's size — and with
     // five of them (a video's) the steps, whose number is short, give way.
     let crowded = settings.len() > 4;
-    let weight = |setting: Setting| match setting {
+    let weight = |setting: &Setting| match setting {
         Setting::Image if crowded => 1.5,
         Setting::Image => 1.7,
         Setting::Length if crowded => 0.95,
@@ -707,26 +650,36 @@ fn settings_bar(ui: &mut egui::Ui, state: &mut GenerateState, settings: &[Settin
         Setting::Seed if crowded => 1.05,
         _ => 1.0,
     };
-    // Between two: a hairline with 2 either side.
-    const BETWEEN: f32 = 5.0;
-    let between = BETWEEN * (settings.len() as f32 - 1.0);
-    let unit = (row.width() - between) / settings.iter().map(|s| weight(*s)).sum::<f32>();
-    let mut left = row.left();
-    for (i, &setting) in settings.iter().enumerate() {
-        let segment_rect = egui::Rect::from_min_size(egui::pos2(left, row.top()), egui::vec2(unit * weight(setting), row.height()));
-        // (No line beside the open one: its pill is the edge.)
-        if i > 0 && open != Some(setting) && open != Some(settings[i - 1]) {
-            let x = left - BETWEEN / 2.0;
-            ui.painter().line_segment(
-                [egui::pos2(x, row.top() + 10.0), egui::pos2(x, row.bottom() - 10.0)],
-                egui::Stroke::new(1.0_f32, hairline()),
-            );
-        }
-        if segment(ui, state, segment_rect, setting, open == Some(setting)).clicked() {
-            state.open_setting = if open == Some(setting) { None } else { Some(setting) };
-        }
-        left = segment_rect.right() + BETWEEN;
+    let weights: Vec<f32> = settings.iter().map(weight).collect();
+    let open_at = open.and_then(|open| settings.iter().position(|s| *s == open));
+    let clicked = segments(ui, row, &weights, open_at, |ui, i, rect, is_open| {
+        segment(ui, rect, ("t2i_setting", state.family.title()), segment_of(state, settings[i]), is_open)
+    });
+    if let Some(i) = clicked {
+        state.open_setting = if open_at == Some(i) { None } else { Some(settings[i]) };
     }
+}
+
+/// What `setting`'s segment says.
+fn segment_of(state: &GenerateState, setting: Setting) -> Segment {
+    let (name, value, tip) = match setting {
+        Setting::Image if state.family.is_video() => {
+            ("Video", format!("{} × {}", state.width, state.height), "Shape and size")
+        }
+        Setting::Image => ("Image", format!("{} × {}", state.width, state.height), "Shape and size"),
+        Setting::Length => ("Length", video::length_text(state), "Length"),
+        Setting::Steps => ("Steps", state.steps.to_string(), "Steps"),
+        Setting::Guidance => ("Guidance", guidance_text(state.cfg), "Guidance (CFG)"),
+        Setting::Seed => ("Seed", seed_text(state.randomize_seed, state.seed), "Seed"),
+    };
+    let hover = match setting {
+        // (The seconds it shows, as the frames they are.)
+        Setting::Length => Some(video::length_hover(state)),
+        Setting::Steps | Setting::Seed => None,
+        Setting::Image | Setting::Guidance => Some(tip.to_string()),
+    };
+    let icon = (setting == Setting::Image).then(|| shapes()[aspect_idx(state.width, state.height)].0.clone());
+    Segment { name, value, tip, hover, icon }
 }
 
 /// The three shapes, as the editor's tiles and the Image segment's icon
@@ -744,73 +697,6 @@ fn shapes() -> [(egui::ImageSource<'static>, &'static str); 3] {
 fn guidance_text(cfg: f32) -> String {
     let text = format!("{cfg:.2}");
     text.strip_suffix('0').map(str::to_string).unwrap_or(text)
-}
-
-/// One segment of the settings bar over `rect`: the setting's name over its
-/// value (cut short, if it must be, with the whole of it on hover), on a
-/// raised pill while it's the `open` one.
-fn segment(ui: &mut egui::Ui, state: &GenerateState, rect: egui::Rect, setting: Setting, open: bool) -> egui::Response {
-    let (name, value, tip) = match setting {
-        Setting::Image if state.family.is_video() => {
-            ("Video", format!("{} × {}", state.width, state.height), "Shape and size")
-        }
-        Setting::Image => ("Image", format!("{} × {}", state.width, state.height), "Shape and size"),
-        Setting::Length => ("Length", video::length_text(state), "Length"),
-        Setting::Steps => ("Steps", state.steps.to_string(), "Steps"),
-        Setting::Guidance => ("Guidance", guidance_text(state.cfg), "Guidance (CFG)"),
-        Setting::Seed if state.randomize_seed => ("Seed", "Random".to_string(), "Seed"),
-        Setting::Seed => ("Seed", state.seed.to_string(), "Seed"),
-    };
-    let id = egui::Id::new(("t2i_setting", state.family.title(), name));
-    let mut resp = ui.interact(rect, id, egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, format!("{tip}: {value}"))
-    });
-    let ring = ui.ctx().animate_bool(id.with("ring"), open);
-    if !ui.is_rect_visible(rect) {
-        return resp;
-    }
-    let hot = resp.hovered() || resp.has_focus();
-    if open {
-        ui.painter().rect_filled(rect, rect.height() / 2.0, chip_fill(hot));
-    } else if hot {
-        ui.painter().rect_filled(rect, rect.height() / 2.0, TEXT().gamma_multiply(0.05));
-    }
-    // The open one is ringed, as an open Settings dropdown is.
-    crate::settings::paint_open_ring(ui.painter(), rect, rect.height() / 2.0, ring);
-    // The image's value starts with its shape, where there's room for both
-    // (a video's five segments leave its size none).
-    let whole = ui.painter().layout_no_wrap(value.clone(), bold(13.0), TEXT()).size().x;
-    let icon = (setting == Setting::Image && whole + 18.0 + 6.0 <= rect.width() - 12.0)
-        .then(|| shapes()[aspect_idx(state.width, state.height)].0.clone());
-    let (icon_w, icon_gap) = if icon.is_some() { (18.0, 6.0) } else { (0.0, 0.0) };
-    let room = (rect.width() - 12.0 - icon_w - icon_gap).max(0.0);
-    let name_ink = if open { MUTED() } else { faint() };
-    let (name, text, name_h, text_h) = ui.fonts_mut(|f| {
-        let name = f.layout_no_wrap(name.to_string(), semibold(10.5), name_ink);
-        let mut job = egui::text::LayoutJob::simple_singleline(value.clone(), bold(13.0), TEXT());
-        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-        (name, f.layout_job(job), f.row_height(&semibold(10.5)), f.row_height(&bold(13.0)))
-    });
-    if text.elided {
-        resp = resp.on_hover_text(format!("{tip}: {value}"));
-    } else if setting == Setting::Length {
-        // (The seconds it shows, as the frames they are.)
-        resp = resp.on_hover_text(video::length_hover(state));
-    } else if setting != Setting::Steps && setting != Setting::Seed {
-        resp = resp.on_hover_text(tip);
-    }
-    let top = rect.center().y - (name_h + text_h) / 2.0;
-    ui.painter().galley(egui::pos2(rect.center().x - name.size().x / 2.0, top), name, name_ink);
-    let mut x = rect.center().x - (icon_w + icon_gap + text.size().x) / 2.0;
-    let mid = top + name_h + text_h / 2.0;
-    if let Some(icon) = icon {
-        let slot = egui::Rect::from_min_size(egui::pos2(x, mid - icon_w / 2.0), egui::Vec2::splat(icon_w));
-        egui::Image::new(icon).tint(icon_tint(MUTED())).paint_at(ui, slot);
-        x += icon_w + icon_gap;
-    }
-    ui.painter().galley(egui::pos2(x, mid - text.size().y / 2.0), text, TEXT());
-    resp
 }
 
 /// The Image setting, open: the three shapes, then the size they scale to.
@@ -876,62 +762,6 @@ fn shape_tile(
     resp
 }
 
-/// A row of an open setting holding `slider` — its pill, then its track
-/// across what's left — after `label`, if it has one.
-pub(super) fn slider_row(ui: &mut egui::Ui, label: Option<&str>, slider: PillSlider<'_>) {
-    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), EDITOR_ROW_H), egui::Sense::hover());
-    let mut ui = at(ui, row);
-    ui.spacing_mut().item_spacing.x = 12.0;
-    if let Some(label) = label {
-        ui.add(egui::Label::new(RichText::new(label).font(medium(12.5)).color(MUTED())));
-    }
-    // (The track takes the row: the slider keeps it to what's there.)
-    ui.spacing_mut().slider_width = f32::INFINITY;
-    ui.add(slider);
-}
-
-/// The Seed setting, open: a new seed each run or, with that off, the one
-/// in the number box.
-fn seed_editor(ui: &mut egui::Ui, state: &mut GenerateState) {
-    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), EDITOR_ROW_H), egui::Sense::hover());
-    let mut ui = at(ui, row);
-    ui.spacing_mut().item_spacing.x = 12.0;
-    ui.add(egui::Label::new(RichText::new("Random").font(medium(12.5)).color(MUTED())));
-    crate::settings::switch(&mut ui, &mut state.randomize_seed)
-        .on_hover_text("A new seed for each image");
-    if !state.randomize_seed {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| seed_field(ui, &mut state.seed));
-    }
-}
-
-/// The seed's number box, in the look of the sliders' value pills: click it
-/// to type, or drag across it.
-fn seed_field(ui: &mut egui::Ui, seed: &mut i64) {
-    const SIZE: egui::Vec2 = egui::vec2(150.0, 24.0);
-    let (fill, edge, ink) = crate::slider::pill_colors();
-    ui.allocate_ui_with_layout(SIZE, Layout::centered_and_justified(egui::Direction::TopDown), |ui| {
-        let style = ui.style_mut();
-        style.spacing.interact_size = SIZE;
-        style.spacing.button_padding = egui::vec2(10.0, 0.0);
-        style.override_font_id = Some(egui::FontId::proportional(13.0));
-        let visuals = &mut style.visuals;
-        visuals.text_edit_bg_color = Some(fill);
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, selection_outline());
-        // Explicit: the Light theme's widget text is white (for its blue
-        // buttons).
-        visuals.override_text_color = Some(ink);
-        for widget in [&mut visuals.widgets.inactive, &mut visuals.widgets.hovered, &mut visuals.widgets.active] {
-            widget.bg_fill = fill;
-            widget.weak_bg_fill = fill;
-            widget.bg_stroke = egui::Stroke::new(1.0_f32, edge);
-            widget.fg_stroke.color = ink;
-            widget.corner_radius = CornerRadius::same(12);
-            widget.expansion = 0.0;
-        }
-        ui.add(egui::DragValue::new(seed)).on_hover_text("The seed every image starts from")
-    });
-}
-
 /// How many images this session made, and where they are: in the left
 /// browser and the centre viewer while this view is open.
 fn session_line(ui: &mut egui::Ui, state: &GenerateState) {
@@ -939,107 +769,6 @@ fn session_line(ui: &mut egui::Ui, state: &GenerateState) {
     let noun = if state.family.is_video() { "video" } else { "image" };
     let text = format!("{} {noun}(s) this session — browse them on the left.", state.gen_images.len());
     at(ui, row).add(egui::Label::new(RichText::new(text).font(medium(11.5)).color(MUTED())).truncate());
-}
-
-/// The row under the settings: "Log", which opens the console under it,
-/// and at the row's end the icon that copies the log.
-fn log_row(ui: &mut egui::Ui, state: &mut GenerateState) {
-    let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), LOG_ROW_H), egui::Sense::hover());
-
-    // (The arrow's picture is smaller than its square: the pill starts
-    // before the row, so the arrow lines up with what's over it.)
-    let label = ui.painter().layout_no_wrap("Log".to_string(), semibold(12.0), MUTED());
-    let pill = egui::Rect::from_min_size(
-        egui::pos2(row.left() - 4.0, row.top()),
-        egui::vec2(2.0 + 16.0 + 2.0 + label.size().x + 10.0, LOG_ROW_H),
-    );
-    let toggle = ui
-        .interact(pill, ui.id().with(("t2i_log", state.family.title())), egui::Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    toggle.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, state.show_log, "Log"));
-    let hot = toggle.hovered() || toggle.has_focus();
-    if hot {
-        ui.painter().rect_filled(pill, LOG_ROW_H / 2.0, TEXT().gamma_multiply(0.06));
-    }
-    let ink = if hot { TEXT() } else { MUTED() };
-    let arrow = if state.show_log {
-        egui::include_image!("../../icons/arrow_drop_down.svg")
-    } else {
-        egui::include_image!("../../icons/arrow_right.svg")
-    };
-    let slot = egui::Rect::from_min_size(egui::pos2(pill.left() + 2.0, pill.center().y - 8.0), egui::Vec2::splat(16.0));
-    egui::Image::new(arrow).tint(icon_tint(ink)).paint_at(ui, slot);
-    let label = ui.painter().layout_no_wrap("Log".to_string(), semibold(12.0), ink);
-    ui.painter().galley(egui::pos2(slot.right() + 2.0, pill.center().y - label.size().y / 2.0), label, ink);
-    if toggle.clicked() {
-        state.show_log = !state.show_log;
-    }
-
-    // Copy: the icon is green (copied) or red (it failed) for a moment
-    // after a click. With nothing logged it only shows.
-    const COPY_FLASH_SECS: f32 = 0.9;
-    let flash = match state.copy_flash {
-        Some((when, ok)) if when.elapsed().as_secs_f32() < COPY_FLASH_SECS => {
-            ui.ctx().request_repaint(); // so the flash ends by itself
-            Some(ok)
-        }
-        _ => None,
-    };
-    let enabled = !state.log.is_empty();
-    let button = egui::Rect::from_min_max(egui::pos2(row.right() - 26.0, row.top()), row.max);
-    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
-    let copy = ui.interact(button, ui.id().with(("t2i_copy_log", state.family.title())), sense).on_hover_text(match flash {
-        Some(true) => "Copied!",
-        Some(false) => "Copy failed",
-        None => "Copy the log",
-    });
-    copy.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Copy the log"));
-    let hot = enabled && (copy.hovered() || copy.has_focus());
-    if hot {
-        ui.painter().rect_filled(button, 12.0, TEXT().gamma_multiply(0.08));
-    }
-    let tint = match flash {
-        Some(true) => GREEN,
-        Some(false) => RED,
-        None if !enabled => icon_tint(MUTED()).gamma_multiply(0.45),
-        None => icon_tint(if hot { TEXT() } else { MUTED() }),
-    };
-    let icon = egui::Rect::from_center_size(button.center(), egui::Vec2::splat(16.0));
-    egui::Image::new(egui::include_image!("../../icons/copy.svg")).tint(tint).paint_at(ui, icon);
-    if copy.clicked() {
-        copy_log(state);
-    }
-}
-
-/// The log's console: a well that holds its height whatever is logged,
-/// following the last line as lines come.
-fn console(ui: &mut egui::Ui, state: &GenerateState) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), CONSOLE_H), egui::Sense::hover());
-    ui.painter().rect(
-        rect,
-        16.0,
-        crate::theme::console_bg(),
-        egui::Stroke::new(1.0_f32, hairline()),
-        egui::StrokeKind::Inside,
-    );
-    let inner = rect.shrink(10.0);
-    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
-    egui::ScrollArea::vertical()
-        .id_salt(("t2i_console", state.family.title()))
-        .max_height(inner.height())
-        .auto_shrink([false, false])
-        .stick_to_bottom(true)
-        .show(&mut ui, |ui| {
-            // Keep scrolling while a text selection is dragged past the edge.
-            crate::drag_select_autoscroll(ui);
-            if state.log.is_empty() {
-                ui.label(RichText::new("Log output will appear here.").color(MUTED()).monospace().size(12.0));
-            } else {
-                for line in &state.log {
-                    ui.label(RichText::new(line).color(TEXT()).monospace().size(12.0));
-                }
-            }
-        });
 }
 
 mod enhance;

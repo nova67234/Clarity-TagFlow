@@ -12,6 +12,7 @@ use eframe::egui;
 
 use crate::image_cache::{Cached, ImageCache};
 use crate::right_details::{self, ImageMeta};
+use crate::tag_manager::bold;
 use crate::theme::*;
 
 /// Which view the popup's right side shows (switchable via the menu).
@@ -581,7 +582,7 @@ fn right_column(
             if popup.view == PopupView::Details {
                 ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                     ui.set_width(ui.available_width());
-                    ui.heading(egui::RichText::new("Details & Actions").color(TEXT()).strong());
+                    ui.heading(egui::RichText::new("Details & Actions").font(bold(17.0)).color(TEXT()));
                 });
             }
         });
@@ -643,7 +644,7 @@ fn details_content(
                         .tint(TEXT()),
                 );
                 let title = if popup.showing_meta { "Metadata" } else { "Tags" };
-                ui.label(egui::RichText::new(title).color(TEXT()).strong());
+                ui.label(egui::RichText::new(title).font(bold(14.0)).color(TEXT()));
 
                 let has_tags = !popup.tags.trim().is_empty();
                 let has_meta = popup.metadata.is_some();
@@ -657,7 +658,7 @@ fn details_content(
                             egui::Image::new(switch_icon)
                                 .fit_to_exact_size(egui::vec2(16.0, 16.0))
                                 .tint(TEXT()),
-                            egui::RichText::new(to).size(13.0),
+                            egui::RichText::new(to).font(bold(13.0)),
                         )
                         .frame(false);
                         if ui
@@ -684,7 +685,7 @@ fn details_content(
                 ui.label(
                     egui::RichText::new(format!("{e} — editing is off so the file isn't overwritten."))
                         .color(egui::Color32::from_rgb(210, 70, 70))
-                        .size(12.0),
+                        .font(bold(12.0)),
                 );
                 ui.add_space(4.0);
             }
@@ -697,7 +698,7 @@ fn details_content(
                 ui.label(
                     egui::RichText::new(format!("Couldn't save the tags — {e}.{hint}"))
                         .color(egui::Color32::from_rgb(210, 70, 70))
-                        .size(12.0),
+                        .font(bold(12.0)),
                 );
                 ui.add_space(4.0);
             }
@@ -719,7 +720,7 @@ fn actions_row(
         ui.spacing_mut().item_spacing.x = gap;
         let bw = (ui.available_width() - gap * 3.0) / 4.0;
         let size = egui::vec2(bw, 35.0);
-        let label = |t: &str| egui::RichText::new(t).size(15.0);
+        let label = |t: &str| egui::RichText::new(t).font(bold(14.0));
 
         // Copy flashes green when it copies, amber when there's nothing to copy.
         let mut copy_btn = egui::Button::new(label("Copy")).corner_radius(crate::PILL);
@@ -811,7 +812,7 @@ fn actions_row(
 }
 
 /// The tags / metadata box, filling the remaining central height — mirrors the
-/// right panel: a frameless monospace `TextEdit` (interactive only in edit mode),
+/// right panel: a frameless `TextEdit` (interactive only in edit mode),
 /// with artist (orange) / character (green) colouring.
 fn tags_box_fill(ui: &mut egui::Ui, popup: &mut DetailPopup) {
     let showing_meta = popup.showing_meta && popup.metadata.is_some();
@@ -862,11 +863,11 @@ fn tags_box_fill(ui: &mut egui::Ui, popup: &mut DetailPopup) {
                         // Fill the whole box so clicking anywhere inside it (not just
                         // on the first lines) focuses the editor. egui 0.34 ignores
                         // TextEdit::min_size's height — desired_rows is the only lever.
-                        let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+                        let row_h = ui.fonts_mut(|f| f.row_height(&right_details::box_font()));
                         let fill_rows = (inner_h / row_h).floor().max(4.0) as usize;
                         let mut text_edit = crate::emoji::TextEdit::multiline(&mut display_text)
                             .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace)
+                            .font(right_details::box_font())
                             .frame(egui::Frame::NONE)
                             .desired_rows(fill_rows);
                         if highlight_roles {
@@ -886,7 +887,7 @@ fn tags_box_fill(ui: &mut egui::Ui, popup: &mut DetailPopup) {
                         let mut read_only = display_text.as_str();
                         let mut text_edit = crate::emoji::TextEdit::multiline(&mut read_only)
                             .desired_width(f32::INFINITY)
-                            .font(egui::TextStyle::Monospace)
+                            .font(right_details::box_font())
                             .frame(egui::Frame::NONE)
                             .text_color(meta_color);
                         if highlight_roles {

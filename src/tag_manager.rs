@@ -622,6 +622,15 @@ pub(crate) fn bold(size: f32) -> egui::FontId {
     egui::FontId::new(size, egui::FontFamily::Name(BOLD.into()))
 }
 
+/// Puts everything drawn in `ui` from here on in [`bold`]: labels, buttons,
+/// number boxes, text fields, dropdowns and hints, each at its own size.
+pub(crate) fn use_bold(ui: &mut egui::Ui) {
+    let face = bold(1.0).family;
+    for font in ui.style_mut().text_styles.values_mut() {
+        font.family = face.clone();
+    }
+}
+
 /// The sunk surfaces (the AI bar, the tag box, the text box): the Settings
 /// window's wells — glass under Liquid Glass, as its dropdowns are.
 pub(crate) fn well() -> Color32 {
@@ -708,7 +717,7 @@ pub(crate) fn at(ui: &mut egui::Ui, rect: egui::Rect) -> egui::Ui {
 }
 
 /// How a [`pill`] is drawn.
-struct PillLook {
+pub(crate) struct PillLook {
     fill: Color32,
     ink: Color32,
     font: egui::FontId,
@@ -717,7 +726,7 @@ struct PillLook {
 impl PillLook {
     /// White bold text on the accent: what its row is there for. Not
     /// `enabled`, it's the faded accent of the app's other accent buttons.
-    fn accent(size: f32, enabled: bool) -> Self {
+    pub(crate) fn accent(size: f32, enabled: bool) -> Self {
         if enabled {
             Self { fill: accent_fill(), ink: Color32::WHITE, font: bold(size) }
         } else {
@@ -736,7 +745,7 @@ const PILL_ICON_GAP: f32 = 6.0;
 
 /// The width of a [`pill`] saying `label`, `pad` at each end (to leave room
 /// for one that comes later in its row).
-fn pill_width(ui: &egui::Ui, label: &str, look: &PillLook, icon: bool, pad: f32) -> f32 {
+pub(crate) fn pill_width(ui: &egui::Ui, label: &str, look: &PillLook, icon: bool, pad: f32) -> f32 {
     let text = ui.painter().layout_no_wrap(label.to_string(), look.font.clone(), look.ink);
     // An icon starts 4 into the padding: its picture is smaller than its square.
     text.size().x + 2.0 * pad + if icon { 16.0 + PILL_ICON_GAP - 4.0 } else { 0.0 }
@@ -745,7 +754,7 @@ fn pill_width(ui: &egui::Ui, label: &str, look: &PillLook, icon: bool, pad: f32)
 /// A pill-shaped button `height` tall: an optional 16-point `icon`, then
 /// `label`, with `pad` at each end. It lightens under the pointer. Not
 /// `enabled`, it only shows (the caller says why with a hover text).
-fn pill(
+pub(crate) fn pill(
     ui: &mut egui::Ui,
     label: &str,
     icon: Option<egui::ImageSource<'static>>,

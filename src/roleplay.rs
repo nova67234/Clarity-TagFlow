@@ -37,9 +37,11 @@
 //! the user edits the persona and the traits too. Switched off per character
 //! (`own_growth`), nothing is asked for and a stray line is just hidden.
 //!
-//! With Advanced mode on it has the run of the app, too: it makes pictures
-//! with Krea 2 (`MAKE_IMAGE: …`) and changes the app's settings when the user
-//! wants something fixed (`APP_SETTING: …`) — src/roleplay/advanced.rs.
+//! With Advanced mode on it has the run of the app, too: it writes prompts
+//! for Krea 2 (`KREA_PROMPT: …`) and changes the app's settings when the user
+//! wants something fixed (`APP_SETTING: …`) — src/roleplay/advanced.rs. A
+//! switch of its own lets it look after the regular memories as well
+//! (`APP_MEMORY_ADD: …`) — src/roleplay/regular.rs.
 //!
 //! The character itself (names, persona, on/off) persists to a JSON sidecar
 //! in the models dir. On Windows it is **encrypted at rest** (src/secret.rs —
@@ -53,6 +55,7 @@ use crate::memory::{MemoryKind, MemoryStore};
 
 pub mod advanced;
 pub mod app_settings;
+pub mod regular;
 
 /// The marker the model is told to prefix memory lines with.
 pub const MEMORY_TAG: &str = "MEMORY:";
@@ -251,7 +254,7 @@ pub struct Memory {
 /// Persistent role-play state, owned by `LlmState` and saved to
 /// `models_root()/ai_chat_roleplay.json` on every change. (A field missing
 /// from an older file takes its value from `Default` — the switches below
-/// are on there, but for `advanced` and `pictures`.)
+/// are on there, but for `advanced` and what goes with it.)
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct RoleplayState {
@@ -279,11 +282,17 @@ pub struct RoleplayState {
     /// inner voice, first person — rather than in notes about the chat.
     pub thoughts_in_character: bool,
     /// Advanced mode: the character changes the app's settings for the user,
-    /// and may be given Krea 2 (src/roleplay/advanced.rs).
+    /// and may write prompts for Krea 2 (src/roleplay/advanced.rs).
     pub advanced: bool,
-    /// ...and it has been: with Advanced mode on, the Krea 2 switch in the
-    /// chat's Tools menu is this. Only the user flips it.
+    /// ...and it does: with Advanced mode on, the Krea 2 prompts switch in
+    /// the chat's Tools menu is this. Only the user flips it.
     pub pictures: bool,
+    /// ...and so have the regular memories, what the ordinary AI knows about
+    /// the user: with Advanced mode on, it reads, adds and removes them
+    /// (src/roleplay/regular.rs). Only the user flips it.
+    pub regular_memories: bool,
+    /// It adds and removes them without waiting for the user's Allow.
+    pub regular_always: bool,
     /// The old diary. Empty once [`migrate_diary`] has moved it into the
     /// role-play memory store.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -311,6 +320,8 @@ impl Default for RoleplayState {
             thoughts_in_character: true,
             advanced: false,
             pictures: false,
+            regular_memories: false,
+            regular_always: false,
             memories: Vec::new(),
             load_failed: false,
         }
@@ -320,9 +331,13 @@ impl Default for RoleplayState {
 fn store_path() -> std::path::PathBuf {
     if cfg!(test) {
         // Tests never read or overwrite the real character: each test thread
-        // has a file of its own in the temp folder.
+        // has a file of its own in the temp folder. (By when the run began,
+        // too: Windows gives a process number out again, and a file an old
+        // run left behind made a character out of nowhere.)
+        static RUN: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+        let run = RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_millis()));
         return std::env::temp_dir().join(
-            format!("ctf_roleplay_test_{}_{:?}.json", std::process::id(), std::thread::current().id())
+            format!("ctf_roleplay_test_{}_{run}_{:?}.json", std::process::id(), std::thread::current().id())
                 .replace(['(', ')'], ""),
         );
     }

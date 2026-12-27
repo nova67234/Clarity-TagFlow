@@ -1,19 +1,20 @@
 //! Role play's Advanced mode (AI Settings → Role play → Session): the
-//! character has the run of the app it lives in. It can make pictures with
-//! Krea 2, once the user switches that on for it in the chat's Tools menu
-//! ([`RoleplayState::pictures`]), and look through the app's settings and
-//! change them when the user wants something fixed.
+//! character has the run of the app it lives in. It can look through the
+//! app's settings and change them when the user wants something fixed, and,
+//! once the user switches Krea 2 prompts on for it in the chat's Tools menu
+//! ([`RoleplayState::pictures`]), write prompts for Krea 2.
 //!
-//! It asks for either the way it writes its diary — with a line at the end
+//! It asks for things the way it writes its diary — with a line at the end
 //! of a reply, hidden from the user:
 //!
-//! - `MAKE_IMAGE: [portrait] <a Krea 2 prompt>` — main.rs runs it on the
-//!   Krea 2 view (its model, size and LoRAs), takes turns with it on the
-//!   graphics card like the work assistant does, and the finished picture
-//!   comes into the reply that asked for it.
+//! - `KREA_PROMPT: <the prompt>` — shown under the reply as a prompt, with a
+//!   button that takes it to Text to Image. Nothing is made until the user
+//!   does so there.
 //! - `APP_SETTING: <key> = <value>` — one of the settings it was shown
 //!   (src/roleplay/app_settings.rs), changed on the spot, or once the user
 //!   allows it.
+//! - `APP_MEMORY_ADD: …` and `APP_MEMORY_REMOVE: …` — the regular memories,
+//!   once the user has switched those on for it (src/roleplay/regular.rs).
 //!
 //! Every change is noted under the reply with an Undo, and every failure
 //! says why (src/ai_chat/app_notes.rs draws them; [`Did`] is what they're
@@ -28,22 +29,22 @@
 
 use super::RoleplayState;
 use super::app_settings::{self, App, PictureSettings};
+use super::regular;
 use crate::llm::LlmState;
 use crate::settings::Settings;
-use std::collections::VecDeque;
-use std::path::PathBuf;
 
-/// Makes a picture with Krea 2: `MAKE_IMAGE: [portrait] the prompt`.
-pub const PICTURE_TAG: &str = "MAKE_IMAGE:";
+/// A prompt for Krea 2: `KREA_PROMPT: the prompt`.
+pub const PROMPT_TAG: &str = "KREA_PROMPT:";
 /// Changes a setting: `APP_SETTING: theme = dark`.
 pub const SETTING_TAG: &str = "APP_SETTING:";
 
-/// Why there's no picture while the user hasn't given the character Krea 2.
-pub const PICTURES_OFF: &str = "Krea 2 is switched off for your character. Turn on Krea 2 prompts in the chat's Tools menu first.";
+/// The tags of Advanced mode's lines.
+const TAGS: [&str; 4] = [PROMPT_TAG, SETTING_TAG, regular::ADD_TAG, regular::REMOVE_TAG];
 
 /// The longest prompt taken from a reply (the brief asks for a paragraph).
 const MAX_PROMPT_CHARS: usize = 2400;
-/// Changes one reply makes at most: more is a model listing the settings.
+/// Settings one reply changes at most: more is a model listing them all. (The
+/// regular memories have no such limit.)
 const MAX_CHANGES: usize = 8;
 
 /// `text` on one line, `most` characters long at most.
@@ -55,45 +56,20 @@ pub(super) fn one_line(text: &str, most: usize) -> String {
     }
 }
 
-/// The shape of a picture.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum Shape {
-    #[default]
-    Square,
-    Landscape,
-    Portrait,
-}
-
-impl Shape {
-    fn word(self) -> &'static str {
-        match self {
-            Shape::Square => "square",
-            Shape::Landscape => "landscape",
-            Shape::Portrait => "portrait",
-        }
-    }
-
-    fn parse(word: &str) -> Option<Shape> {
-        match word.trim().to_lowercase().as_str() {
-            "square" => Some(Shape::Square),
-            "landscape" | "wide" | "horizontal" => Some(Shape::Landscape),
-            "portrait" | "tall" | "vertical" => Some(Shape::Portrait),
-            _ => None,
-        }
-    }
-}
-
 /// What a reply's lines ask for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lines {
-    pub picture: Option<(Shape, String)>,
+    /// A prompt for Krea 2.
+    pub prompt: Option<String>,
     /// Setting and value, as written.
     pub settings: Vec<(String, String)>,
+    /// Regular memories to add and remove.
+    pub memories: Vec<regular::Ask>,
 }
 
 impl Lines {
     fn is_empty(&self) -> bool {
-        self.picture.is_none() && self.settings.is_empty()
+        *self == Lines::default()
     }
 }
 
@@ -105,7 +81,7 @@ fn dressing(c: char) -> bool {
 /// The tag `line` opens with, and what follows it.
 fn tagged(line: &str) -> Option<(&'static str, &str)> {
     let line = line.trim_start_matches(dressing);
-    [PICTURE_TAG, SETTING_TAG].into_iter().find_map(|tag| {
+    TAGS.into_iter().find_map(|tag| {
         let rest = line.strip_prefix(tag)?;
         Some((tag, rest.trim_start_matches(['*', '`', ' ']).trim_end_matches(['*', '`', ' ', '\t'])))
     })
@@ -115,7 +91,7 @@ fn tagged(line: &str) -> Option<(&'static str, &str)> {
 /// they ask for. (While a reply streams, only what's left is of use.)
 pub fn take_out(text: &str) -> (String, Lines) {
     let mut lines = Lines::default();
-    if !text.contains(PICTURE_TAG) && !text.contains(SETTING_TAG) {
+    if !TAGS.iter().any(|tag| text.contains(tag)) {
         return (text.to_string(), lines);
     }
     let mut kept: Vec<&str> = Vec::new();
@@ -132,8 +108,8 @@ pub fn take_out(text: &str) -> (String, Lines) {
         gap = taken.is_some() || (gap && blank);
         match taken {
             None => kept.push(line),
-            Some((PICTURE_TAG, first)) => {
-                let (shape, mut prompt) = picture(first);
+            Some((PROMPT_TAG, first)) => {
+                let mut prompt = unlabelled(first).to_string();
                 // The prompt under its tag instead, as a paragraph of its
                 // own: to the next blank line, or the next of any lines.
                 if prompt.is_empty() {
@@ -147,9 +123,13 @@ pub fn take_out(text: &str) -> (String, Lines) {
                     }
                 }
                 let prompt = one_line(unquoted(&prompt), MAX_PROMPT_CHARS);
-                if lines.picture.is_none() && prompt.chars().any(char::is_alphabetic) {
-                    lines.picture = Some((shape.unwrap_or_default(), prompt));
+                if lines.prompt.is_none() && prompt.chars().any(char::is_alphabetic) {
+                    lines.prompt = Some(prompt);
                 }
+            }
+            Some((tag @ (regular::ADD_TAG | regular::REMOVE_TAG), line)) => {
+                // (Said twice, it's meant once.)
+                lines.memories.extend(regular::read(tag, line).filter(|ask| !lines.memories.contains(ask)));
             }
             Some((_, change)) => {
                 let (key, value) = change.split_once('=').or_else(|| change.split_once(':')).unwrap_or((change, ""));
@@ -160,6 +140,7 @@ pub fn take_out(text: &str) -> (String, Lines) {
             }
         }
     }
+    regular::tell_apart(&mut lines.memories);
     (kept.join("\n"), lines)
 }
 
@@ -168,17 +149,14 @@ fn is_control(line: &str) -> bool {
     tagged(line).is_some() || super::TAGS.iter().any(|tag| line.trim_start().starts_with(tag))
 }
 
-/// The shape a picture line names, if it does, and its prompt.
-fn picture(line: &str) -> (Option<Shape>, String) {
+/// A prompt without a word in brackets before it ("[portrait] A fox…"), or
+/// the brackets around all of it.
+fn unlabelled(line: &str) -> &str {
     let line = line.trim();
-    let Some((word, after)) = line.strip_prefix('[').and_then(|rest| rest.split_once(']')) else {
-        return (None, line.to_string());
-    };
-    match (Shape::parse(word), after.trim()) {
-        (Some(shape), prompt) => (Some(shape), prompt.to_string()),
-        // The prompt itself in brackets, or some other word before it.
-        (None, "") => (None, word.trim().to_string()),
-        (None, prompt) => (None, prompt.to_string()),
+    match line.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        Some((word, "")) => word.trim(),
+        Some((word, prompt)) if word.len() < 20 => prompt.trim(),
+        _ => line,
     }
 }
 
@@ -188,29 +166,6 @@ fn unquoted(text: &str) -> &str {
     let text = text.trim();
     let inside = [('"', '"'), ('“', '”')].iter().find_map(|(open, close)| text.strip_prefix(*open)?.strip_suffix(*close));
     inside.filter(|inside| !inside.contains(['"', '“', '”'])).map_or(text, str::trim)
-}
-
-/// How far a picture has come.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum PictureState {
-    /// Waiting for its turn.
-    Waiting,
-    /// Being made: what Krea 2 says it's doing.
-    Making(String),
-    /// Done; the file.
-    Ready(PathBuf),
-    Failed(String),
-    Stopped,
-}
-
-/// The picture a reply asked for.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Picture {
-    /// Its own number: how the finished picture finds its reply.
-    pub id: u64,
-    pub shape: Shape,
-    pub prompt: String,
-    pub state: PictureState,
 }
 
 /// Where a change stands.
@@ -243,8 +198,11 @@ pub struct Change {
 /// What a reply did with Advanced mode: its notes are drawn from this.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Did {
-    pub picture: Option<Picture>,
+    /// The prompt for Krea 2 it wrote.
+    pub prompt: Option<String>,
     pub changes: Vec<Change>,
+    /// The regular memories it added and removed.
+    pub memories: Vec<regular::Note>,
     /// It asked for something, but was stopped or cut short: nothing was
     /// done.
     pub cut_short: bool,
@@ -262,8 +220,10 @@ pub enum Click {
     Undo(usize),
     Allow(usize),
     Decline(usize),
-    StopPicture,
-    PictureAgain,
+    /// The same for the regular memories: one, or all of the reply's.
+    UndoMemory(Option<usize>),
+    AllowMemory(Option<usize>),
+    DeclineMemory(Option<usize>),
 }
 
 /// Advanced mode's side of the chat, in `LlmState`: what the character is
@@ -278,46 +238,23 @@ pub struct Advanced {
     /// ...and as the view had them when they were last the same: what differs
     /// since is the character's doing.
     pub view_had: Option<PictureSettings>,
-    /// Why Krea 2 can't make a picture, if it can't (main.rs looks now and
-    /// then).
-    pub no_pictures: Option<String>,
     /// The reply being written may use the lines.
     pub turn: bool,
     /// Changes asked for: chat, message, setting, value.
     changes: Vec<(u64, usize, String, String)>,
     clicks: Vec<(u64, usize, Click)>,
-    /// Pictures waiting for their turn, by number.
-    waiting: VecDeque<u64>,
-    /// The picture being made.
-    pub making: Option<u64>,
-    /// ...on this PC's graphics card, with the chat model out of its way: a
-    /// message sent meanwhile waits for it to be done.
-    pub has_the_card: bool,
-    /// The message in the input card goes once the picture is done.
-    pub send_after: bool,
-    /// The user stopped the picture being made.
-    pub stop: bool,
-    last_id: u64,
+    /// The regular memories the reply being written was shown; `None`: it
+    /// has nothing to do with them.
+    pub regular: Option<regular::Shown>,
+    /// What replies want of them: chat, message, and what.
+    memories: Vec<(u64, usize, regular::Ask)>,
+    /// The pictures of those that were removed.
+    forgotten: regular::Pictures,
 }
 
 impl Advanced {
     pub fn click(&mut self, chat_id: u64, index: usize, click: Click) {
         self.clicks.push((chat_id, index, click));
-    }
-
-    /// The next picture to make.
-    pub fn next_picture(&mut self) -> Option<u64> {
-        self.waiting.pop_front()
-    }
-
-    pub fn picture_waits(&self) -> bool {
-        !self.waiting.is_empty()
-    }
-
-    fn queue_picture(&mut self) -> u64 {
-        self.last_id += 1;
-        self.waiting.push_back(self.last_id);
-        self.last_id
     }
 }
 
@@ -339,10 +276,10 @@ fn app<'a>(
 
 /// The Tools menu's Krea 2 switch is the character's
 /// ([`RoleplayState::pictures`]), not the prompt writer's: role play is on
-/// with Advanced mode, in a build that makes pictures.
+/// with Advanced mode.
 pub fn has_the_krea_switch(llm: &LlmState) -> bool {
     let rp = &llm.roleplay;
-    rp.enabled && rp.advanced && !rp.load_failed && llm.advanced.picture_settings.is_some()
+    rp.enabled && rp.advanced && !rp.load_failed
 }
 
 impl RoleplayState {
@@ -365,49 +302,73 @@ impl RoleplayState {
         if !app.turn {
             block.push_str(
                 "- Right now you can only talk about it: while web research is on or a PDF is open in the chat, \
-                 you can't make pictures or change settings. If asked to, say so.\n",
+                 you can't write picture prompts or change settings",
             );
+            block.push_str(if self.regular_memories { ", or see the regular memories" } else { "" });
+            block.push_str(". If asked to, say so.\n");
             return block;
         }
-        if !card && app.picture_settings.is_some() {
-            block.push_str(&match &app.no_pictures {
-                _ if !self.pictures => format!(
-                    "\nPictures: you have no way to make one right now — Krea 2, the app's image model, is switched \
-                     off for you. When {user} asks for one (a drawing, a photo, a selfie), don't play at making it and \
-                     don't promise it: none would come. Say that you can't yet, and that {user} can let you by \
-                     switching on \"Krea 2 prompts\" in the chat's Tools menu.\n"
-                ),
-                Some(why) => format!(
-                    "\nPictures: you have no way to make one right now — {why} When {user} asks for one, don't play at \
-                     making it and don't promise it: none would come. Say that you can't, and why.\n"
-                ),
-                None => pictures_prompt(user),
-            });
+        if !card && self.pictures {
+            block.push_str(&prompts_prompt(user));
+        } else if !card {
+            block.push_str(&format!(
+                "\nPictures: you have no way to make one, and writing prompts for Krea 2, the app's image model, is \
+                 switched off for you right now. When {user} asks for a picture (a drawing, a photo, a selfie) or a \
+                 prompt, don't play at making it and don't promise it: none would come. Tell {user} plainly that you \
+                 can't yet, and that they can let you write one by switching on \"Krea 2 prompts\" in the chat's Tools \
+                 menu.\n"
+            ));
         }
         block.push_str(&settings_prompt(user, &app.list));
+        if let Some(shown) = &app.regular {
+            block.push_str(&regular::prompt(user, shown, self.regular_always));
+        }
         block
     }
 }
 
-fn pictures_prompt(user: &str) -> String {
+/// What goes with a picture the user sends (`said`: their words with it)
+/// while the character writes prompts for Krea 2. With the prompt writer a
+/// picture alone is enough to get one; a character would only talk about it,
+/// whatever its priming says.
+pub fn picture_note(said: &str) -> String {
+    let line = format!("`{PROMPT_TAG} <the whole prompt that would recreate this picture>`");
+    if said.trim().is_empty() {
+        format!(
+            "[App note — I sent you this picture to get a Krea 2 prompt for it. Say a few words about it as yourself, \
+             then end your reply with one line {line}.]"
+        )
+    } else {
+        format!(
+            "[App note — There's a picture with this message, and Krea 2 prompts are switched on. Answer me as \
+             yourself, then end your reply with one line {line}, with any change I ask for in it. Leave that line out \
+             only if I ask for something else to be done with the picture.]"
+        )
+    }
+}
+
+fn prompts_prompt(user: &str) -> String {
     format!(
-        "\nPictures — you can make them, with an image model called Krea 2:\n\
-         - When {user} asks for a picture (a drawing, a photo, a selfie, \"show me\"), or says yes to one you \
-         offered, end your reply with one line `{PICTURE_TAG} [portrait] <the prompt>` — the shape in brackets is \
-         portrait, landscape or square. One picture per reply, and none that {user} didn't ask for: when a moment \
-         calls for one, offer it.\n\
+        "\nPictures — you don't make them yourself: you write prompts for Krea 2, the app's text-to-image model, and \
+         {user} makes the picture from yours.\n\
+         - When {user} asks for a picture (a drawing, a photo, a selfie, \"show me\") or for a prompt, or says yes to \
+         one you offered, end your reply with one line `{PROMPT_TAG} <the prompt>`.\n\
+         - When {user} sends you a picture, that asks for a prompt too, even with no words: end your reply with the \
+         one that would recreate that picture as faithfully as possible.\n\
+         - For a change (\"make it night\"), write the WHOLE prompt again with the change in it.\n\
+         - One prompt per reply, and none that {user} didn't ask for in one of these ways: when a moment calls for \
+         one, offer it.\n\
          - Krea 2 sees only that prompt. It knows neither of you, nor your story, so never use names: describe \
          everyone in it from scratch, every time — age, build, face, hair, skin, clothes — keeping to how your \
          persona and your diary say they look.\n\
-         - The prompt is one flowing paragraph of 4 to 8 plain English sentences, all on that one line: the \
-         subject and what it's doing; how it looks; pose, framing and camera angle; the light; the place; last \
-         the medium (photograph, oil painting, anime illustration, …) and the colours. Concrete things only, \
-         said positively: never \"no …\" or \"without …\", never tags or words like masterpiece or 8k. Words that \
-         should be read in the picture go in double quotes.\n\
-         - To change a picture you made, write the whole prompt again with the change in it.\n\
-         - It takes a while and then shows up with your reply by itself: say that you're making it, not that it's \
-         done, and leave the prompt out of what you say.\n\
-         - Never a sexual picture of anyone who is, or looks, under 18.\n"
+         - The prompt shows up under your reply by itself, with a button that takes it to Text to Image. Say in a \
+         few words, in your own voice, that you've written it; leave the prompt out of what you say, and never say \
+         that you made, or are making, the picture.\n\
+         - Never a sexual picture of anyone who is, or looks, under 18.\n\
+         \n\
+         How to write the prompt, all of it on that one line:\n\
+         {how}\n",
+        how = crate::krea_prompt::HOW.replace("what I asked for", &format!("what {user} asked for")),
     )
 }
 
@@ -435,14 +396,20 @@ fn settings_prompt(user: &str, list: &str) -> String {
 }
 
 /// The lines a reply had, for the history sent back to the model: it is
-/// shown what it really did (see the module docs).
-pub fn history_lines(did: &Did) -> String {
+/// shown what it really did (see the module docs). `prompts`, `regular`: it
+/// has Krea 2 and the regular memories now — once they're switched off,
+/// nothing of what it did with them comes back to it.
+pub fn history_lines(did: &Did, prompts: bool, regular: bool) -> String {
     let mut lines = String::new();
-    if let Some(p) = &did.picture {
-        lines.push_str(&format!("\n{PICTURE_TAG} [{}] {}", p.shape.word(), p.prompt));
+    if let Some(prompt) = did.prompt.as_ref().filter(|_| prompts) {
+        lines.push_str(&format!("\n{PROMPT_TAG} {prompt}"));
     }
     for c in &did.changes {
         lines.push_str(&format!("\n{SETTING_TAG} {} = {}", c.key, c.to));
+    }
+    for n in did.memories.iter().filter(|_| regular) {
+        lines.push('\n');
+        lines.push_str(&n.ask.line());
     }
     lines
 }
@@ -451,12 +418,6 @@ pub fn history_lines(did: &Did) -> String {
 /// goes with the user's next message.
 pub fn outcome(did: &Did) -> Option<String> {
     let mut said = Vec::new();
-    match did.picture.as_ref().map(|p| &p.state) {
-        Some(PictureState::Failed(why)) => said.push(format!("the picture couldn't be made ({})", one_line(why, 200))),
-        Some(PictureState::Stopped) => said.push("I stopped the picture before it was done".to_string()),
-        Some(PictureState::Waiting | PictureState::Making(_)) => said.push("the picture isn't done yet".to_string()),
-        Some(PictureState::Ready(_)) | None => {}
-    }
     for c in &did.changes {
         said.push(match &c.state {
             ChangeState::Done { .. } | ChangeState::Already => continue,
@@ -466,6 +427,7 @@ pub fn outcome(did: &Did) -> Option<String> {
             ChangeState::Refused(why) => format!("{} wasn't changed: {why}", c.label),
         });
     }
+    said.extend(regular::outcome(&did.memories));
     if did.cut_short {
         said.push("your reply was cut short, so nothing it asked of the app was done".to_string());
     }
@@ -473,36 +435,33 @@ pub fn outcome(did: &Did) -> Option<String> {
 }
 
 /// A reply has ended with `lines`: note what it asks for, and leave it for
-/// [`carry_out`] and main.rs. `complete`: the model ended it itself.
-/// `card`: it's the work assistant's, which makes pictures its own way.
-/// `pictures`: the user has given the character Krea 2.
+/// [`carry_out`]. `complete`: the model ended it itself. `prompts`: it may
+/// write prompts for Krea 2 (not in the work assistant's card, which makes
+/// pictures its own way).
 pub fn asked(
     app: &mut Advanced,
     chat_id: u64,
     index: usize,
-    lines: Lines,
+    mut lines: Lines,
     complete: bool,
-    card: bool,
-    pictures: bool,
+    prompts: bool,
 ) -> Did {
     let mut did = Did::default();
-    if !std::mem::take(&mut app.turn) || lines.is_empty() {
+    if !std::mem::take(&mut app.turn) {
+        return did;
+    }
+    // (A prompt does nothing by itself: one that was cut short is still
+    // there to be read.)
+    did.prompt = lines.prompt.take().filter(|_| prompts);
+    if lines.is_empty() {
         return did;
     }
     if !complete {
         did.cut_short = true;
         return did;
     }
-    if let Some((shape, prompt)) = lines.picture.filter(|_| !card && app.picture_settings.is_some()) {
-        let state = match app.no_pictures.clone() {
-            _ if !pictures => PictureState::Failed(PICTURES_OFF.to_string()),
-            Some(why) => PictureState::Failed(why),
-            None => PictureState::Waiting,
-        };
-        let id = if state == PictureState::Waiting { app.queue_picture() } else { 0 };
-        did.picture = Some(Picture { id, shape, prompt, state });
-    }
     app.changes.extend(lines.settings.into_iter().map(|(key, value)| (chat_id, index, key, value)));
+    app.memories.extend(lines.memories.into_iter().map(|ask| (chat_id, index, ask)));
     did
 }
 
@@ -513,6 +472,15 @@ pub fn carry_out(llm: &mut LlmState, settings: &mut Settings) {
         let change = change(llm, settings, &key, &value, false);
         if let Some(m) = llm.msg_mut(chat_id, index) {
             m.advanced.changes.push(change);
+        }
+    }
+    for (chat_id, index, ask) in std::mem::take(&mut llm.advanced.memories) {
+        let app = &mut llm.advanced;
+        let whole = app.regular.as_ref().map(|shown| &shown.whole);
+        let always = llm.roleplay.regular_always;
+        let note = regular::carry_out(&mut llm.memory, &mut app.forgotten, ask, whole, always);
+        if let Some(m) = llm.msg_mut(chat_id, index) {
+            m.advanced.memories.push(note);
         }
     }
     for (chat_id, index, click) in std::mem::take(&mut llm.advanced.clicks) {
@@ -531,25 +499,20 @@ pub fn carry_out(llm: &mut LlmState, settings: &mut Settings) {
                 Some(c) => (i, Change { state: ChangeState::Declined, ..c }),
                 None => continue,
             },
-            Click::StopPicture => {
-                let Some(id) = did.picture.map(|p| p.id) else { continue };
-                if llm.advanced.making == Some(id) {
-                    llm.advanced.stop = true;
-                } else if llm.advanced.waiting.contains(&id) {
-                    llm.advanced.waiting.retain(|w| *w != id);
-                    set_picture(llm, id, PictureState::Stopped);
-                }
+            Click::UndoMemory(which) => {
+                // (The last first, so each finds what it left.)
+                memories(llm, chat_id, index, which, true, regular::undo);
                 continue;
             }
-            Click::PictureAgain => {
-                let new = if llm.roleplay.pictures {
-                    (llm.advanced.queue_picture(), PictureState::Waiting)
-                } else {
-                    (0, PictureState::Failed(PICTURES_OFF.to_string()))
-                };
-                if let Some(p) = llm.msg_mut(chat_id, index).and_then(|m| m.advanced.picture.as_mut()) {
-                    (p.id, p.state) = new;
-                }
+            Click::AllowMemory(which) => {
+                memories(llm, chat_id, index, which, false, regular::allow);
+                continue;
+            }
+            Click::DeclineMemory(which) => {
+                memories(llm, chat_id, index, which, false, |_, _, note| match note.state {
+                    regular::State::Asking => regular::Note { state: regular::State::Declined, ..note },
+                    _ => note,
+                });
                 continue;
             }
         };
@@ -557,6 +520,59 @@ pub fn carry_out(llm: &mut LlmState, settings: &mut Settings) {
             *c = new;
         }
     }
+}
+
+/// Do `with` to what the message at `index` did with the regular memories:
+/// to `which` of its notes, or to all of them (`back`: from the last on).
+fn memories(
+    llm: &mut LlmState,
+    chat_id: u64,
+    index: usize,
+    which: Option<usize>,
+    back: bool,
+    with: impl Fn(&mut crate::memory::MemoryStore, &mut regular::Pictures, regular::Note) -> regular::Note,
+) {
+    let Some(mut notes) = llm.msg_mut(chat_id, index).map(|m| std::mem::take(&mut m.advanced.memories)) else { return };
+    let mut order: Vec<usize> = (0..notes.len()).filter(|i| which.is_none_or(|w| w == *i)).collect();
+    if back {
+        order.reverse();
+    }
+    for i in order {
+        notes[i] = with(&mut llm.memory, &mut llm.advanced.forgotten, notes[i].clone());
+    }
+    if let Some(m) = llm.msg_mut(chat_id, index) {
+        m.advanced.memories = notes;
+    }
+}
+
+/// What the reply that's done (`now`) and the others in its chat had to do
+/// with the regular memories, and what it was shown of them, stays out of what the character writes down for
+/// itself (`d`; see [`regular::belongs_there`]).
+pub fn keep_apart(rp: &RoleplayState, app: &Advanced, chat: &[crate::llm::ChatMsg], d: &mut super::Directives) {
+    use super::{GoalLine, GrowthLine};
+    let before: Vec<regular::Ask> = chat
+        .iter()
+        .flat_map(|m| &m.advanced.memories)
+        .filter(|n| !matches!(n.state, regular::State::Refused(_)))
+        .map(|n| n.ask.clone())
+        .collect();
+    // (Without access nothing it asks for goes anywhere else.)
+    let now: &[regular::Ask] = if app.turn && app.regular.is_some() { &d.advanced.memories } else { &[] };
+    if app.regular.is_none() && before.is_empty() {
+        return;
+    }
+    let names = [rp.ai_display(), rp.user_display()];
+    let read = app.regular.as_ref().map(|shown| shown.read.as_slice()).unwrap_or_default();
+    let own = |line: &str| !regular::belongs_there(line, now, &before, read, names);
+    d.memories.retain(|line| own(line));
+    d.goals.retain(|line| match line {
+        GoalLine::New(text) => own(text),
+        _ => true,
+    });
+    d.growth.retain(|line| match line {
+        GrowthLine::Trait(text) | GrowthLine::PersonaAdd(text) | GrowthLine::PersonaEdit(text) => own(text),
+        GrowthLine::TraitGone(_) | GrowthLine::PersonaGone(_) => true,
+    });
 }
 
 /// Make one change, or say why not. `allowed`: the user has said yes to it.
@@ -609,8 +625,7 @@ fn changed(llm: &mut LlmState, settings: &Settings, key: &str) {
 
 /// The messages of the chat on screen from `from` on are about to go (a
 /// reply written again, a message edited): the changes they made are taken
-/// back, newest first, so the new reply starts from what the old one did. A
-/// picture still being made goes with its message (see [`wanted`]).
+/// back, newest first, so the new reply starts from what the old one did.
 pub fn rewind(llm: &mut LlmState, settings: &mut Settings, from: usize) {
     if llm.running {
         return;
@@ -622,33 +637,8 @@ pub fn rewind(llm: &mut LlmState, settings: &mut Settings, from: usize) {
             let change = undone(llm, settings, change);
             llm.chats[active].msgs[m].advanced.changes[c] = change;
         }
-    }
-}
-
-/// The reply that asked for picture `id` is still there.
-pub fn wanted(llm: &LlmState, id: u64) -> bool {
-    pictures(llm).any(|p| p.id == id)
-}
-
-/// Picture `id`'s shape and prompt.
-pub fn picture_of(llm: &LlmState, id: u64) -> Option<(Shape, String)> {
-    pictures(llm).find(|p| p.id == id).map(|p| (p.shape, p.prompt.clone()))
-}
-
-fn pictures(llm: &LlmState) -> impl Iterator<Item = &Picture> {
-    llm.chats.iter().flat_map(|c| &c.msgs).filter_map(|m| m.advanced.picture.as_ref())
-}
-
-/// Picture `id` has come this far. A finished one is shown with its reply.
-pub fn set_picture(llm: &mut LlmState, id: u64, state: PictureState) {
-    let asked = llm.chats.iter_mut().flat_map(|c| &mut c.msgs).find(|m| m.advanced.picture.as_ref().is_some_and(|p| p.id == id));
-    if let Some(m) = asked {
-        if let PictureState::Ready(file) = &state {
-            m.image = Some(file.clone());
-        }
-        if let Some(p) = &mut m.advanced.picture {
-            p.state = state;
-        }
+        let chat_id = llm.chats[active].id;
+        memories(llm, chat_id, m, None, true, regular::undo);
     }
 }
 
@@ -660,40 +650,34 @@ mod tests {
         take_out(text)
     }
 
-    fn pic(shape: Shape, prompt: &str) -> Option<(Shape, String)> {
-        Some((shape, prompt.to_string()))
-    }
-
     #[test]
-    fn a_picture_line_is_read_however_it_is_dressed() {
-        for (line, shape, prompt) in [
-            ("MAKE_IMAGE: [portrait] A fox in the snow.", Shape::Portrait, "A fox in the snow."),
-            ("MAKE_IMAGE: A fox in the snow.", Shape::Square, "A fox in the snow."),
-            ("- **MAKE_IMAGE:** [Wide] A fox.", Shape::Landscape, "A fox."),
-            ("`MAKE_IMAGE: [square] A fox.`", Shape::Square, "A fox."),
-            ("MAKE_IMAGE: [A fox in the snow]", Shape::Square, "A fox in the snow"),
-            ("MAKE_IMAGE: [photo] A fox.", Shape::Square, "A fox."),
-            ("MAKE_IMAGE: [tall] \"A fox.\"", Shape::Portrait, "A fox."),
+    fn a_prompt_line_is_read_however_it_is_dressed() {
+        for (line, prompt) in [
+            ("KREA_PROMPT: A fox in the snow.", "A fox in the snow."),
+            ("- **KREA_PROMPT:** [Wide] A fox.", "A fox."),
+            ("`KREA_PROMPT: A fox.`", "A fox."),
+            ("KREA_PROMPT: [A fox in the snow]", "A fox in the snow"),
+            ("KREA_PROMPT: \"A fox.\"", "A fox."),
             // The quotes are the sign's, not the prompt's.
-            ("MAKE_IMAGE: \"OPEN\" on a sign that says \"OPEN\"", Shape::Square, "\"OPEN\" on a sign that says \"OPEN\""),
+            ("KREA_PROMPT: \"OPEN\" on a sign that says \"OPEN\"", "\"OPEN\" on a sign that says \"OPEN\""),
             // Under its tag, as a paragraph of its own.
-            ("MAKE_IMAGE: [portrait]\n\nA fox\nin the snow.", Shape::Portrait, "A fox in the snow."),
+            ("KREA_PROMPT:\n\nA fox\nin the snow.", "A fox in the snow."),
         ] {
-            let (text, lines) = out(&format!("I'll draw it.\n{line}"));
-            assert_eq!(lines.picture, pic(shape, prompt), "{line}");
-            assert!(text.trim() == "I'll draw it." && lines.settings.is_empty(), "{line}: {text}");
+            let (text, lines) = out(&format!("Here you are.\n{line}"));
+            assert_eq!(lines.prompt.as_deref(), Some(prompt), "{line}");
+            assert!(text.trim() == "Here you are." && lines.settings.is_empty(), "{line}: {text}");
         }
         // What comes after it is the reply's; an empty one asks for nothing;
         // of two, the first.
-        let (text, lines) = out("MAKE_IMAGE: A fox.\n*smiles* There.\nMAKE_IMAGE: A dog.");
-        assert_eq!((text.as_str(), lines.picture), ("*smiles* There.", pic(Shape::Square, "A fox.")));
-        let (text, lines) = out("Hm.\nMAKE_IMAGE: [portrait]\nAPP_SETTING: theme = dark");
-        assert!(text == "Hm." && lines.picture.is_none() && lines.settings.len() == 1);
+        let (text, lines) = out("KREA_PROMPT: A fox.\n*smiles* There.\nKREA_PROMPT: A dog.");
+        assert_eq!((text.as_str(), lines.prompt.as_deref()), ("*smiles* There.", Some("A fox.")));
+        let (text, lines) = out("Hm.\nKREA_PROMPT:\nAPP_SETTING: theme = dark");
+        assert!(text == "Hm." && lines.prompt.is_none() && lines.settings.len() == 1);
         // A line between two paragraphs leaves the gap between them.
         assert_eq!(out("One.\n\nAPP_SETTING: theme = dark\n\nTwo.").0, "One.\n\nTwo.");
         assert_eq!(out("One.\n\n\nTwo.\nAPP_SETTING: theme = dark").0, "One.\n\n\nTwo.");
-        // Talk about pictures is talk.
-        let talk = "I could make an image: a fox.\nAPP SETTING: none";
+        // Talk about prompts is talk.
+        let talk = "I could write a Krea prompt: a fox.\nAPP SETTING: none";
         assert_eq!(out(talk), (talk.to_string(), Lines::default()));
     }
 
@@ -718,12 +702,12 @@ mod tests {
     /// reply is still being written.
     #[test]
     fn the_lines_never_show() {
-        let reply = "Here you go!\nMEMORY: [Story] We drew a fox.\nMAKE_IMAGE: [portrait] A fox.\nAPP_SETTING: theme = dark";
+        let reply = "Here you go!\nMEMORY: [Story] We drew a fox.\nKREA_PROMPT: A fox.\nAPP_SETTING: theme = dark\nAPP_MEMORY_ADD: [A] B: c";
         assert_eq!(super::super::strip_memory_lines(reply), "Here you go!");
         let mut text = reply.to_string();
         let d = super::super::extract_directives(&mut text);
         assert_eq!((text.as_str(), d.memories.len()), ("Here you go!", 1));
-        assert!(d.advanced.picture.is_some() && d.advanced.settings.len() == 1);
+        assert!(d.advanced.prompt.is_some() && d.advanced.settings.len() == 1 && d.advanced.memories.len() == 1);
     }
 
     /// The prompt has the block only with the mode on, says what the reply
@@ -740,26 +724,24 @@ mod tests {
         assert!(!rp.advanced, "off until it's switched on");
         assert_eq!(rp.advanced_prompt(&app, false), "");
         rp.advanced = true;
-        // Krea 2 isn't the character's until the user switches it on: it's
-        // told where, and not how to ask for a picture.
-        assert!(!rp.pictures);
+        // It writes no prompts until the user switches that on: it's told
+        // where, and not how to.
+        assert!(!rp.pictures && !rp.regular_memories && !rp.regular_always);
         let block = rp.advanced_prompt(&app, false);
-        assert!(!block.contains(PICTURE_TAG) && block.contains("Tools menu") && block.contains(SETTING_TAG));
+        assert!(!block.contains(PROMPT_TAG) && block.contains("Tools menu") && block.contains(SETTING_TAG));
         rp.pictures = true;
         let block = rp.advanced_prompt(&app, false);
-        for part in ["Andrew", "Mira's own voice", "- theme = dark", "`MAKE_IMAGE: [portrait] <the prompt>`", "`APP_SETTING: <name> = <value>`"] {
+        for part in ["Andrew", "Mira's own voice", "- theme = dark", "`KREA_PROMPT: <the prompt>`", "`APP_SETTING: <name> = <value>`"] {
             assert!(block.contains(part), "{part}\n{block}");
         }
+        assert!(block.contains("what Andrew asked for") && !block.contains("what I asked for"));
         // In the work assistant's card pictures are made its way.
         let card = rp.advanced_prompt(&app, true);
-        assert!(!card.contains(PICTURE_TAG) && card.contains(SETTING_TAG));
-        // Krea 2 can't: told why, and not how.
-        app.no_pictures = Some("Krea 2 isn't downloaded yet.".into());
-        let block = rp.advanced_prompt(&app, false);
-        assert!(!block.contains(PICTURE_TAG) && block.contains("Krea 2 isn't downloaded yet.") && block.contains(SETTING_TAG));
-        // Nothing generates in this build: not a word about it.
-        app.picture_settings = None;
-        assert!(!rp.advanced_prompt(&app, false).contains("Krea 2"));
+        assert!(!card.contains(PROMPT_TAG) && card.contains(SETTING_TAG));
+        // The regular memories only when it was given some to look after.
+        assert!(!block.contains(regular::ADD_TAG));
+        app.regular = Some(regular::Shown { list: "- [Family] Ana\n".into(), ..Default::default() });
+        assert!(rp.advanced_prompt(&app, false).contains("- [Family] Ana\n"));
         // A reply that can't act is told so, and not how.
         app.turn = false;
         let block = rp.advanced_prompt(&app, false);

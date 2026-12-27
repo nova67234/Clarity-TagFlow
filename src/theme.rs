@@ -59,6 +59,9 @@ pub enum Backdrop {
     /// Vivid colours flowing slowly over the background colour — what Liquid
     /// Glass shows off best.
     Flow,
+    /// A black hole with a glowing disk, in front of the stars
+    /// ([`crate::black_hole`]).
+    BlackHole,
 }
 
 /// Build a translucent [`Color32`] from straight (un-premultiplied) RGBA. egui
@@ -414,6 +417,7 @@ pub fn set_glass_config(rgb: [u8; 3], backdrop: Backdrop, light: bool) {
         Backdrop::Starfield => 1,
         Backdrop::Aurora => 2,
         Backdrop::Flow => 3,
+        Backdrop::BlackHole => 4,
     };
     let packed = (b << 24) | ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32;
     GLASS_CONFIG.store(packed, Ordering::Relaxed);
@@ -428,6 +432,7 @@ fn glass_config() -> (Color32, Backdrop) {
         1 => Backdrop::Starfield,
         2 => Backdrop::Aurora,
         3 => Backdrop::Flow,
+        4 => Backdrop::BlackHole,
         _ => Backdrop::Solid,
     };
     (color, backdrop)
@@ -613,6 +618,25 @@ pub fn paint_glass_patch(ctx: &egui::Context, painter: &egui::Painter, clip: egu
     draw_backdrop(ctx, &painter, ctx.content_rect(), backdrop);
 }
 
+/// Whether the black hole is what the window's background shows.
+pub fn black_hole_shows() -> bool {
+    palette().glass && glass_config().1 == Backdrop::BlackHole && !crate::black_hole::failed()
+}
+
+/// What to do next, said where nothing is open yet: in the middle of `ui` —
+/// or, with the black hole there, below it, where the text can be read.
+pub fn empty_hint(ui: &mut egui::Ui, text: &str) {
+    let label = egui::Label::new(egui::RichText::new(text).size(18.0).color(MUTED()));
+    let area = ui.max_rect();
+    let mut place = area;
+    if black_hole_shows() {
+        // The disk's lower side ends three quarters of the way down.
+        let window = ui.ctx().content_rect();
+        place = egui::Rect::from_x_y_ranges(area.x_range(), window.lerp_inside([0.0, 0.79]).y..=area.bottom());
+    }
+    ui.put(place, label);
+}
+
 /// Draw `backdrop` over whatever base `painter` already has, laid out over
 /// `full` (the whole window).
 fn draw_backdrop(ctx: &egui::Context, painter: &egui::Painter, full: egui::Rect, backdrop: Backdrop) {
@@ -621,6 +645,11 @@ fn draw_backdrop(ctx: &egui::Context, painter: &egui::Painter, full: egui::Rect,
         Backdrop::Starfield => draw_starfield(ctx, painter, full),
         Backdrop::Aurora => draw_aurora_blobs(ctx, painter, full),
         Backdrop::Flow => draw_flow(ctx, painter, full),
+        Backdrop::BlackHole => {
+            if !crate::black_hole::paint(ctx, painter, full, glass_config().0) {
+                draw_starfield(ctx, painter, full);
+            }
+        }
     }
 }
 
@@ -1096,7 +1125,9 @@ mod tests {
 
     #[test]
     fn glass_config_round_trips() {
-        for backdrop in [Backdrop::Solid, Backdrop::Starfield, Backdrop::Aurora, Backdrop::Flow] {
+        for backdrop in
+            [Backdrop::Solid, Backdrop::Starfield, Backdrop::Aurora, Backdrop::Flow, Backdrop::BlackHole]
+        {
             for light in [false, true] {
                 set_glass_config([10, 200, 255], backdrop, light);
                 let (c, b) = glass_config();

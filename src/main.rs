@@ -113,6 +113,7 @@ mod avif {
 mod age_gate;
 mod backup;
 mod bgremove;
+mod black_hole;
 mod civitai;
 mod crash;
 mod depth;
@@ -155,6 +156,9 @@ mod pdf;
 // Pixal3D image->3D requirement setup — Linux/Windows only (compiled out on macOS).
 #[cfg(not(target_os = "macos"))]
 mod pixal3d;
+// What the generators' views (Text to Image, Text to Video, Pixal3D) share.
+#[cfg(not(target_os = "macos"))]
+mod view_parts;
 // Interactive 3D viewer for Pixal3D's GLB output (centre panel). Linux/Windows
 // only, like Pixal3D — pulls in three-d, which is a not-macOS dependency.
 #[cfg(not(target_os = "macos"))]
@@ -295,6 +299,92 @@ struct ZipPrompt {
     /// The password box grabs focus once per prompt (and again after a wrong
     /// password clears it).
     focused: bool,
+}
+
+impl ZipPrompt {
+    /// Draws the window; whether the user asked to open the zip, and whether
+    /// to give up on it.
+    fn show(&mut self, ctx: &egui::Context) -> (bool, bool) {
+        let mut submit = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let name = self
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        // A fixed, centred modal — deliberately not movable, like the other
+        // modal dialogs (Settings / Backup / Confirm Delete).
+        egui::Window::new("Open Zip")
+            .id(egui::Id::new("zip_password_prompt"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .frame(crate::settings::fresh_window_frame())
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                // As the folder menu that leads here.
+                tag_manager::use_bold(ui);
+                ui.heading(egui::RichText::new("Open Zip").color(TEXT()).size(17.0));
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(&name).color(MUTED()).size(12.0));
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Enter the archive password (leave it empty if the zip isn't \
+                         encrypted). Contents are viewed straight from the zip — nothing \
+                         is ever extracted.",
+                    )
+                    .color(MUTED())
+                    .size(11.0),
+                );
+                ui.add_space(8.0);
+                let resp = crate::settings::pill_field(
+                    ui,
+                    f32::INFINITY,
+                    crate::emoji::TextEdit::singleline(&mut self.password).password(true).hint_text("Password"),
+                );
+                if !self.focused {
+                    resp.request_focus();
+                    self.focused = true;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+                if let Some(err) = &self.error {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(err)
+                            .color(Color32::from_rgb(230, 90, 90))
+                            .size(12.0),
+                    );
+                }
+                ui.add_space(12.0);
+                // Wrapped in horizontal() so the right-to-left layout only
+                // claims one row, not all remaining window height.
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let open_btn = egui::Button::new(
+                            egui::RichText::new("Open").color(Color32::WHITE),
+                        )
+                        .fill(ACCENT1())
+                        .corner_radius(PILL)
+                        .min_size(egui::vec2(84.0, 30.0));
+                        if ui.add(open_btn).clicked() {
+                            submit = true;
+                        }
+                        if ui
+                            .add(egui::Button::new("Cancel").corner_radius(PILL).min_size(egui::vec2(84.0, 30.0)))
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+        (submit, cancel)
+    }
 }
 
 /// Decode the bundled PNG into an egui window icon (taskbar / title bar).
@@ -501,9 +591,6 @@ struct ViewerApp {
     /// rescan): the browser and the gallery keep their place instead of
     /// starting again at the top as for a new list.
     keep_list_place: bool,
-    /// When Krea 2 was last looked at for role play's Advanced mode.
-    #[cfg(not(target_os = "macos"))]
-    krea2_looked_at: Option<std::time::Instant>,
 }
 
 impl Default for ViewerApp {
@@ -568,8 +655,6 @@ impl Default for ViewerApp {
             live_listing: None,
             live_kept: None,
             keep_list_place: false,
-            #[cfg(not(target_os = "macos"))]
-            krea2_looked_at: None,
         }
     }
 }
@@ -1089,11 +1174,6 @@ impl ViewerApp {
                 };
                 let mut scene = self.assistant_scene(true);
                 let pick = self.choose_model(&mut scene, &text);
-                // Attach the selected image immediately on turn 1 when the
-                // user clearly asks to see, describe, judge, recreate, or
-                // visually tag it — saving a slow LOOK round-trip.
-                let can_see = link::remote_chat().is_some() || self.llm.model.sees_images();
-                let auto_show = !shown && attached.is_none() && can_see && assistant::wants_vision(&text);
                 // The chat model is about to load, and an idle image model
                 // may have the graphics card: it steps aside first.
                 #[cfg(not(target_os = "macos"))]
@@ -1106,7 +1186,7 @@ impl ViewerApp {
                 roleplay::advanced::refresh(&mut self.llm, &mut self.settings);
                 let sent = if let Some(image) = attached {
                     self.llm.assistant_send_with(&text, image, scene, ctx)
-                } else if shown || auto_show {
+                } else if shown {
                     self.llm.assistant_send_shown(&text, scene, ctx)
                 } else {
                     self.llm.assistant_send(&text, scene, ctx)
@@ -1315,17 +1395,13 @@ impl ViewerApp {
     }
 
     /// Role play's Advanced mode (src/roleplay/advanced.rs), each frame: the
-    /// settings the character changed or the user undid, and its pictures.
-    fn advanced_mode(&mut self, ctx: &egui::Context) {
+    /// settings and regular memories the character changed or the user undid.
+    fn advanced_mode(&mut self) {
         // (Before too: a reply written again has had its changes taken back
         // earlier this frame.)
         self.sync_advanced_mode();
         roleplay::advanced::carry_out(&mut self.llm, &mut self.settings);
         self.sync_advanced_mode();
-        #[cfg(not(target_os = "macos"))]
-        self.character_pictures(ctx);
-        #[cfg(target_os = "macos")]
-        let _ = ctx;
     }
 
     /// Two of the places the character's settings live in keep a copy of
@@ -1346,87 +1422,6 @@ impl ViewerApp {
             own.view_had = Some(krea2.picture_settings());
             own.picture_settings = own.view_had;
         }
-    }
-
-    /// The character's pictures: the one being made, or the next to make.
-    #[cfg(not(target_os = "macos"))]
-    fn character_pictures(&mut self, ctx: &egui::Context) {
-        use roleplay::advanced::{self, PictureState};
-        if let Some(id) = self.llm.advanced.making {
-            let krea2 = &mut self.right_state.krea2;
-            krea2.take_in(ctx);
-            // Stopped by the user, or its reply is gone.
-            if std::mem::take(&mut self.llm.advanced.stop) || !advanced::wanted(&self.llm, id) {
-                krea2.stop_run();
-            }
-            let state = if krea2.busy() {
-                PictureState::Making(krea2.status().to_string())
-            } else {
-                self.llm.advanced.making = None;
-                // (A message waiting for this goes next frame.)
-                if std::mem::take(&mut self.llm.advanced.has_the_card) {
-                    llm::image_model_steps_aside(true);
-                }
-                ctx.request_repaint();
-                match krea2.run_output() {
-                    Some(file) => PictureState::Ready(file.to_path_buf()),
-                    None if krea2.was_stopped() => PictureState::Stopped,
-                    None => PictureState::Failed(krea2.status().to_string()),
-                }
-            };
-            advanced::set_picture(&mut self.llm, id, state);
-            return;
-        }
-
-        let on = self.settings.ai_chat && self.llm.roleplay.enabled && self.llm.roleplay.advanced;
-        // Whether it could make one, for what it's told: looked at now and
-        // then (it reads the disk).
-        if on && self.krea2_looked_at.is_none_or(|at| at.elapsed() > Duration::from_secs(2)) {
-            self.krea2_looked_at = Some(std::time::Instant::now());
-            self.llm.advanced.no_pictures = self.right_state.krea2.no_pictures(ctx);
-        }
-        // The chat model and Krea 2 take turns on this PC's graphics card,
-        // as they do for the work assistant — not when either runs on a Link
-        // host.
-        let chat_here = link::remote_chat().is_none();
-        let turns = |settings: &settings::Settings| {
-            chat_here && link::remote_gen(false).is_none() && (settings.ai_assistant_swap || generate::amd_takes_turns())
-        };
-        if !self.llm.advanced.picture_waits() {
-            // The next message loads the chat model again: Krea 2, idle by
-            // now, goes first.
-            if on && !self.llm.running && !llm::worker_loaded() {
-                llm::image_model_steps_aside(turns(&self.settings) && !self.right_state.generating());
-            }
-            return;
-        }
-        let turns = turns(&self.settings);
-        // Another run is going, or a reply is being written by the model
-        // that would have to go.
-        if self.right_state.krea2.busy() || (turns && self.llm.running) {
-            ctx.request_repaint_after(Duration::from_millis(200));
-            return;
-        }
-        let Some((id, (shape, prompt))) =
-            self.llm.advanced.next_picture().and_then(|id| Some((id, advanced::picture_of(&self.llm, id)?)))
-        else {
-            return;
-        };
-        // (Before the run starts, which waits for the chat model to be gone.)
-        if turns {
-            self.llm.step_aside();
-        }
-        let state = match self.right_state.krea2.character_picture(&prompt, shape, ctx) {
-            Ok(()) => {
-                self.llm.advanced.making = Some(id);
-                self.llm.advanced.has_the_card = turns;
-                self.llm.advanced.stop = false;
-                PictureState::Making(String::new())
-            }
-            Err(why) => PictureState::Failed(why),
-        };
-        advanced::set_picture(&mut self.llm, id, state);
-        ctx.request_repaint();
     }
 
     /// Arrow-key navigation through what the browser actually shows — the
@@ -1700,86 +1695,8 @@ impl ViewerApp {
     /// Draw the zip password prompt while one is pending and handle its
     /// Open/Cancel actions.
     fn show_zip_prompt(&mut self, ctx: &egui::Context) {
-        let mut submit = false;
-        let mut cancel;
-        {
-            let Some(prompt) = &mut self.zip_prompt else { return };
-            cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-            let name = prompt
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-
-            // A fixed, centred modal — deliberately not movable, like the other
-            // modal dialogs (Settings / Backup / Confirm Delete).
-            egui::Window::new("Open Zip")
-                .id(egui::Id::new("zip_password_prompt"))
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .frame(crate::settings::fresh_window_frame())
-                .show(ctx, |ui| {
-                    ui.set_width(320.0);
-                    ui.heading(egui::RichText::new("Open Zip").color(TEXT()).strong().size(17.0));
-                    ui.add_space(2.0);
-                    ui.label(egui::RichText::new(&name).color(MUTED()).size(12.0));
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Enter the archive password (leave it empty if the zip isn't \
-                             encrypted). Contents are viewed straight from the zip — nothing \
-                             is ever extracted.",
-                        )
-                        .color(MUTED())
-                        .size(11.0),
-                    );
-                    ui.add_space(8.0);
-                    let resp = crate::settings::pill_field(
-                        ui,
-                        f32::INFINITY,
-                        crate::emoji::TextEdit::singleline(&mut prompt.password).password(true).hint_text("Password"),
-                    );
-                    if !prompt.focused {
-                        resp.request_focus();
-                        prompt.focused = true;
-                    }
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        submit = true;
-                    }
-                    if let Some(err) = &prompt.error {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(err)
-                                .color(Color32::from_rgb(230, 90, 90))
-                                .size(12.0),
-                        );
-                    }
-                    ui.add_space(12.0);
-                    // Wrapped in horizontal() so the right-to-left layout only
-                    // claims one row, not all remaining window height.
-                    ui.horizontal(|ui| {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let open_btn = egui::Button::new(
-                                egui::RichText::new("Open").color(Color32::WHITE).strong(),
-                            )
-                            .fill(ACCENT1())
-                            .corner_radius(PILL)
-                            .min_size(egui::vec2(84.0, 30.0));
-                            if ui.add(open_btn).clicked() {
-                                submit = true;
-                            }
-                            if ui
-                                .add(egui::Button::new("Cancel").corner_radius(PILL).min_size(egui::vec2(84.0, 30.0)))
-                                .clicked()
-                            {
-                                cancel = true;
-                            }
-                        });
-                    });
-                });
-        }
+        let Some(prompt) = &mut self.zip_prompt else { return };
+        let (submit, cancel) = prompt.show(ctx);
 
         if submit {
             let (path, password) = {
@@ -2484,15 +2401,10 @@ impl ViewerApp {
                 }
 
                 let Some(idx) = self.selected else {
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            egui::RichText::new(
-                                "Open a folder to get started\n\nClick the folder button, or drag a folder or images here",
-                            )
-                                .size(18.0)
-                                .color(MUTED()),
-                        );
-                    });
+                    empty_hint(
+                        ui,
+                        "Open a folder to get started\n\nClick the folder button, or drag a folder or images here",
+                    );
                     return;
                 };
 
@@ -2765,6 +2677,14 @@ impl eframe::App for ViewerApp {
         crate::theme::set_chat_text(self.settings.ai_chat_text_enabled.then_some(self.settings.ai_chat_text));
         crate::theme::set_chat_icon(self.settings.ai_chat_icon_enabled.then_some(self.settings.ai_chat_icon));
         crate::theme::set_orb_color(self.settings.ai_orb_color_enabled.then_some(self.settings.ai_orb_color));
+
+        // The black hole backdrop leaves the graphics card to whatever is made
+        // or trained on it, and dims where the chat's text is right on it.
+        #[cfg(not(target_os = "macos"))]
+        let making = self.right_state.generating() || train::krea2::training_in_progress();
+        #[cfg(target_os = "macos")]
+        let making = train::krea2::training_in_progress();
+        black_hole::set_mood(making, self.settings.ai_chat);
 
         // Paint the theme's full-window background (the Space theme's animated
         // starfield, the Glass theme's configured backdrop) on the bottom layer,
@@ -3080,7 +3000,7 @@ impl eframe::App for ViewerApp {
             self.rescan_current_folder();
         }
 
-        self.advanced_mode(ui.ctx());
+        self.advanced_mode();
 
         // Keep the voice's design prompt in sync with the persisted setting
         // (edited in the AI Model tab; read at Listen time). Migrate the old
@@ -4129,5 +4049,33 @@ mod viewer_review_tests {
         assert!(!contains_words("catgirl, scattered", "cat"));
         assert!(!contains_words("1girl", "girl"));
         assert!(contains_words(tags, ""));
+    }
+}
+
+#[cfg(test)]
+mod zip_prompt_tests {
+    use super::*;
+
+    /// The zip window's text is bold, as in the folder menu it opens from.
+    #[test]
+    fn its_text_is_bold() {
+        let prompt = ZipPrompt {
+            path: PathBuf::from("holiday photos.zip"),
+            password: String::new(),
+            error: Some("Wrong password".into()),
+            focused: false,
+        };
+        let mut rig = slider::rig::Rig::new((false, prompt), |ui: &mut egui::Ui, s: &mut (bool, ZipPrompt)| {
+            if s.0 {
+                s.1.show(ui.ctx());
+            }
+        });
+        install_fallback_fonts(&rig.ctx);
+        rig.state.0 = true;
+        rig.idle();
+        for text in ["Open Zip", "holiday photos.zip", "Password", "Wrong password", "Open", "Cancel"] {
+            assert_eq!(rig.texts(text).len(), 1, "{text}");
+        }
+        rig.assert_all_bold();
     }
 }

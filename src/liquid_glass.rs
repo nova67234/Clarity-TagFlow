@@ -534,40 +534,49 @@ fn paint(
     }
 }
 
-impl Gpu {
-    unsafe fn new(gl: &glow::Context) -> Result<Gpu, String> {
-        let version = egui_glow::ShaderVersion::get(gl);
-        let header = match version {
-            egui_glow::ShaderVersion::Gl140 => "#version 140\n",
-            egui_glow::ShaderVersion::Es300 => "#version 300 es\nprecision highp float;\n",
-            other => return Err(format!("needs OpenGL 3 or OpenGL ES 3 shaders, not {other:?}")),
-        };
-        unsafe {
-            let program = gl.create_program()?;
-            let mut shaders = Vec::new();
-            for (kind, source) in [(glow::VERTEX_SHADER, VERTEX), (glow::FRAGMENT_SHADER, FRAGMENT)] {
-                let shader = gl.create_shader(kind)?;
-                gl.shader_source(shader, &format!("{header}{source}"));
-                gl.compile_shader(shader);
-                if !gl.get_shader_compile_status(shader) {
-                    let log = gl.get_shader_info_log(shader);
-                    gl.delete_shader(shader);
-                    gl.delete_program(program);
-                    return Err(log);
-                }
-                gl.attach_shader(program, shader);
-                shaders.push(shader);
-            }
-            gl.link_program(program);
-            for shader in shaders {
-                gl.detach_shader(program, shader);
+/// Build a shader program from its two halves (written without a version
+/// line). Also for the black hole (src/black_hole.rs).
+pub(crate) unsafe fn program(gl: &glow::Context, vertex: &str, fragment: &str) -> Result<glow::Program, String> {
+    let version = egui_glow::ShaderVersion::get(gl);
+    let header = match version {
+        egui_glow::ShaderVersion::Gl140 => "#version 140\n",
+        egui_glow::ShaderVersion::Es300 => "#version 300 es\nprecision highp float;\n",
+        other => return Err(format!("needs OpenGL 3 or OpenGL ES 3 shaders, not {other:?}")),
+    };
+    unsafe {
+        let program = gl.create_program()?;
+        let mut shaders = Vec::new();
+        for (kind, source) in [(glow::VERTEX_SHADER, vertex), (glow::FRAGMENT_SHADER, fragment)] {
+            let shader = gl.create_shader(kind)?;
+            gl.shader_source(shader, &format!("{header}{source}"));
+            gl.compile_shader(shader);
+            if !gl.get_shader_compile_status(shader) {
+                let log = gl.get_shader_info_log(shader);
                 gl.delete_shader(shader);
-            }
-            if !gl.get_program_link_status(program) {
-                let log = gl.get_program_info_log(program);
                 gl.delete_program(program);
                 return Err(log);
             }
+            gl.attach_shader(program, shader);
+            shaders.push(shader);
+        }
+        gl.link_program(program);
+        for shader in shaders {
+            gl.detach_shader(program, shader);
+            gl.delete_shader(shader);
+        }
+        if !gl.get_program_link_status(program) {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(log);
+        }
+        Ok(program)
+    }
+}
+
+impl Gpu {
+    unsafe fn new(gl: &glow::Context) -> Result<Gpu, String> {
+        unsafe {
+            let program = program(gl, VERTEX, FRAGMENT)?;
             let at = |name: &str| gl.get_uniform_location(program, name);
             let u = Uniforms {
                 backdrop: at("u_backdrop"),

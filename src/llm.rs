@@ -1189,6 +1189,30 @@ struct AskedInTest {
     reply: std::sync::mpsc::Sender<Msg>,
 }
 
+/// Of the work assistant's replies in the history, how many of the newest
+/// keep the prompts they wrote (each is a paragraph).
+const PROMPTS_KEPT: usize = 4;
+
+/// A finished reply whose prompt the model reads back before the reply is
+/// carried out (`LlmState::check_prompt`).
+pub struct Checking {
+    pub check: crate::assistant::check::Check,
+    /// What the reply asks for, the prompt among it.
+    wants: crate::assistant::Directives,
+    chat: u64,
+    /// The answer so far — read here, never shown.
+    answer: String,
+}
+
+/// The image selected where the message was sent from, if it's there.
+fn selected_image(scene: &crate::assistant::Scene) -> Option<PathBuf> {
+    scene.selected.clone().filter(|image| image.exists())
+}
+
+/// How many of the user's earlier messages go with a prompt that's read back:
+/// "rewrite it, then" says little by itself.
+const SAID_BEFORE: usize = 2;
+
 /// The work assistant's side of the chat (src/assistant.rs): which
 /// conversation is its own, where the user was when they wrote the message
 /// being answered, and what its replies have asked the app to do.
@@ -1211,6 +1235,26 @@ pub struct AssistantChat {
     /// It answered only LOOK to a message that already had the image, and
     /// is being asked again — told that it sees it. Once per message.
     told_it_sees: bool,
+    /// It asked to look, and was shown the image for this message.
+    asked_to_look: bool,
+    /// It only spoke of making or changing a picture, and nothing was done
+    /// (`assistant::left_undone`): what it said, put back to it with the
+    /// message as it's asked again. Once per message.
+    left_undone: Option<String>,
+    /// Its prompt says what should not be in the picture
+    /// (`assistant::says_not`), or is the one the picture was made with
+    /// (`assistant::is_its_prompt`): it's asked for it again, once each per
+    /// message. What it said and its prompt, which counts if none better
+    /// comes.
+    reworded: Option<(String, String)>,
+    /// ...because it was the picture's own prompt, and it hadn't looked: it
+    /// is shown the picture.
+    same_prompt: bool,
+    /// ...because it says what should not be there.
+    said_not: bool,
+    /// The prompt it ended up with is being read back (`assistant::check`)
+    /// before anything is made of it.
+    pub check: Option<Checking>,
     /// What its replies asked for, for main.rs to carry out.
     pub actions: Vec<crate::assistant::Action>,
     /// Its last reply had an image to generate and no model to generate it
@@ -1268,9 +1312,14 @@ pub struct ChatMsg {
     /// A reply that is a Krea 2 prompt (src/krea_prompt.rs): the chat offers
     /// to take it to Text to Image.
     pub krea_prompt: bool,
-    /// Role play in Advanced mode: the picture this reply asked for and the
-    /// settings it changed (its notes; src/roleplay/advanced.rs).
+    /// Role play in Advanced mode: the prompt for Krea 2 this reply wrote,
+    /// and the settings and regular memories it changed (its notes;
+    /// src/roleplay/advanced.rs).
     pub advanced: crate::roleplay::advanced::Did,
+    /// The work assistant: the control lines this reply ended in, as it is
+    /// sent them back with the history (`assistant::Directives::lines`) —
+    /// never shown.
+    pub asked_app: String,
 }
 
 /// One conversation in the AI Chat view (the left strip switches between them).
@@ -1937,6 +1986,24 @@ impl LlmState {
                             m.research = Some(std::sync::Arc::from(report));
                         }
                     }
+                    // The read-back of a prompt: not for the bubble.
+                    Msg::Token(t) if self.assistant.check.is_some() => {
+                        if let Some(checking) = &mut self.assistant.check {
+                            checking.answer.push_str(&t);
+                        }
+                    }
+                    Msg::Done(res) if self.assistant.check.is_some() => {
+                        let stopped = GEN_CANCEL.load(Ordering::SeqCst);
+                        self.end_check(res.is_ok(), stopped);
+                        if !stopped && !self.assistant.ask_again {
+                            self.speak_reply(ctx);
+                        }
+                        if let Some(id) = self.gen_chat {
+                            self.chat_changed(id);
+                        }
+                        self.running = false;
+                        self.gen_chat = None;
+                    }
                     Msg::Token(t) => {
                         // Stream into the reply bubble of the chat that asked,
                         // even if the user switched to another chat meanwhile.
@@ -2068,26 +2135,32 @@ impl LlmState {
                                     directives = Some(crate::roleplay::extract_directives(&mut m.text));
                                 }
                             }
-                            // Advanced mode: a picture to make, settings
-                            // to change — noted under the reply, and left
-                            // for main.rs to carry out.
+                            // Advanced mode: a prompt for Krea 2, settings
+                            // to change, regular memories to add — noted
+                            // under the reply, and left for main.rs to
+                            // carry out.
                             if let Some(d) = &mut directives
                                 && let Some(chat) =
                                     self.gen_chat.and_then(|id| self.chats.iter_mut().find(|c| c.id == id))
                             {
                                 let (chat_id, index) = (chat.id, chat.msgs.len().saturating_sub(1));
-                                let lines = std::mem::take(&mut d.advanced);
                                 // (Switched off while it was written: it
                                 // may not any more.)
                                 self.advanced.turn &= self.roleplay.advanced;
+                                if !self.roleplay.regular_memories {
+                                    self.advanced.regular = None;
+                                }
+                                // What goes in the regular memories, or
+                                // out of them, never goes in its own.
+                                crate::roleplay::advanced::keep_apart(&self.roleplay, &self.advanced, &chat.msgs, d);
+                                let lines = std::mem::take(&mut d.advanced);
                                 let did = crate::roleplay::advanced::asked(
                                     &mut self.advanced,
                                     chat_id,
                                     index,
                                     lines,
                                     complete,
-                                    self.gen_assistant,
-                                    self.roleplay.pictures,
+                                    self.roleplay.pictures && !self.gen_assistant,
                                 );
                                 if let Some(m) = chat.msgs.last_mut() {
                                     m.advanced = did;
@@ -2223,19 +2296,8 @@ impl LlmState {
                         // unless it was stopped (Stop means stop), or AI Chat
                         // was switched off meanwhile: nothing would be on
                         // screen to stop it with.
-                        if res.is_ok() && !stopped && self.auto_speak && !self.unload_when_done && !self.assistant.ask_again {
-                            let target = self
-                                .gen_chat
-                                .and_then(|id| self.chats.iter().find(|c| c.id == id))
-                                .and_then(|c| {
-                                    c.msgs.last().map(|m| (c.id, c.msgs.len() - 1, m.text.clone()))
-                                })
-                                // (A reply that was only a thought says nothing.)
-                                .filter(|(_, _, text)| !text.trim().is_empty());
-                            if let Some((id, index, t)) = target {
-                                self.speak_target = Some((id, index));
-                                self.start_speaking(&t, ctx);
-                            }
+                        if res.is_ok() && !stopped && !self.assistant.ask_again {
+                            self.speak_reply(ctx);
                         }
                         if let Some(id) = self.gen_chat {
                             self.chat_changed(id);
@@ -2255,8 +2317,13 @@ impl LlmState {
             }
         }
         // The assistant asked to look: its message goes again, image attached.
+        // (Or its prompt is to be read back.)
         if std::mem::take(&mut self.assistant.ask_again) && !self.running {
-            self.assistant_reply(ctx);
+            if self.assistant.check.is_some() {
+                self.check_prompt(ctx);
+            } else {
+                self.assistant_reply(ctx);
+            }
         }
         // Remembering by itself: take in the memory pass's answer, start the
         // next one when one is due.
@@ -2403,6 +2470,7 @@ impl LlmState {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         });
         self.begin_generation(ctx);
@@ -2733,11 +2801,18 @@ impl LlmState {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         });
         self.assistant.scene = scene;
         self.assistant.looking = image.is_some();
         self.assistant.told_it_sees = false;
+        self.assistant.asked_to_look = false;
+        self.assistant.left_undone = None;
+        self.assistant.reworded = None;
+        self.assistant.same_prompt = false;
+        self.assistant.said_not = false;
+        self.assistant.check = None;
         self.assistant_reply(ctx);
         true
     }
@@ -2795,22 +2870,31 @@ impl LlmState {
         let Some(chat_id) = self.gen_chat else { return };
         let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
         let Some(asked) = chat.msgs.iter().rposition(|m| m.role == ChatRole::User) else { return };
-        let reply_index = chat.msgs.len().saturating_sub(1);
         let Some(reply) = chat.msgs.last_mut().filter(|m| m.role == ChatRole::Model) else { return };
         #[cfg(not(target_os = "macos"))]
         crate::generate::diag_post(
             "work assistant reply",
             format!("complete={complete}\nthinking={:?}\n--- reply as the model wrote it ---\n{}", reply.thinking, reply.text),
         );
-        let d = crate::assistant::extract(&mut reply.text);
+        let mut d = crate::assistant::extract(&mut reply.text);
         if !complete {
             return;
+        }
+        // Asked for a prompt without "not" in it, it wrote none: the one it
+        // had is used.
+        if d.generate.is_none()
+            && let Some((said, prompt)) = self.assistant.reworded.clone()
+        {
+            reply.text = said;
+            d = crate::assistant::Directives { generate: Some(prompt), ..Default::default() };
         }
         // Only LOOK, to a message that came with the image (the card's
         // "Recreate this image"): the brief's "LOOK first", taken to the
         // letter. Asked again, once, told that it sees the image — rather
         // than leave an empty reply ("No answer.").
-        let only_look = d.look && reply.text.trim().is_empty() && !d.has_actions();
+        // (Nor with words that lead nowhere, when it was shown the image
+        // because it asked: it meant to do something about it.)
+        let only_look = d.look && !d.has_actions() && (reply.text.trim().is_empty() || self.assistant.asked_to_look);
         if only_look && chat.msgs[asked].image.is_some() && !self.assistant.told_it_sees {
             chat.msgs.truncate(asked + 1);
             self.assistant.told_it_sees = true;
@@ -2819,10 +2903,11 @@ impl LlmState {
             return;
         }
         if d.look && chat.msgs[asked].image.is_none() {
-            match self.assistant.scene.selected.clone().filter(|image| image.exists()) {
+            match selected_image(&self.assistant.scene) {
                 Some(image) => {
                     chat.msgs.truncate(asked + 1);
                     chat.msgs[asked].image = Some(image);
+                    self.assistant.asked_to_look = true;
                     self.assistant.looking = true;
                     self.assistant.ask_again = true;
                 }
@@ -2834,6 +2919,152 @@ impl LlmState {
             }
             return;
         }
+        let seen = chat.msgs[asked].image.is_some();
+        let Some(reply) = chat.msgs.last_mut() else { return };
+        // It said it would, or asked what to write, and did nothing: asked
+        // again, once, with what it said. (Not where it can't make one.)
+        if !d.has_actions()
+            && self.assistant.scene.can_generate
+            && self.assistant.left_undone.is_none()
+            && crate::assistant::left_undone(&reply.text)
+        {
+            self.assistant.left_undone = Some(std::mem::take(&mut reply.text));
+            chat.msgs.truncate(asked + 1);
+            self.assistant.looking = seen;
+            self.assistant.ask_again = true;
+            return;
+        }
+        // The prompt the picture has already: it looks now at what came out,
+        // or has — and says it another way. (One sent with the image to begin
+        // with, "Recreate this image", may well be meant to be the same.)
+        if !self.assistant.same_prompt
+            && (!seen || self.assistant.asked_to_look)
+            && let Some(prompt) = &d.generate
+            && let Some(image) = selected_image(&self.assistant.scene)
+            && crate::assistant::is_its_prompt(&image, prompt)
+        {
+            self.assistant.reworded = Some((std::mem::take(&mut reply.text), prompt.clone()));
+            self.assistant.same_prompt = true;
+            chat.msgs.truncate(asked + 1);
+            chat.msgs[asked].image = Some(image);
+            self.assistant.looking = true;
+            self.assistant.ask_again = true;
+            return;
+        }
+        // "Does not look at the camera": the image model would draw the look.
+        // (One that takes tags has tags that say so, "no humans".)
+        if (self.assistant.reworded.is_none() || self.assistant.same_prompt)
+            && !self.assistant.said_not
+            && self.assistant.scene.model.as_ref().is_some_and(|model| !model.tags)
+            && let Some(prompt) = d.generate.as_ref().filter(|prompt| crate::assistant::says_not(prompt).is_some())
+        {
+            self.assistant.reworded = Some((std::mem::take(&mut reply.text), prompt.clone()));
+            self.assistant.said_not = true;
+            chat.msgs.truncate(asked + 1);
+            self.assistant.looking = seen;
+            self.assistant.ask_again = true;
+            return;
+        }
+        // Before anything is made of its prompt, it's read back. (Not when
+        // the model is still to be picked: the prompt is written again then.)
+        let scene = &self.assistant.scene;
+        let to_pick = d.generate.is_some() && scene.model.is_none() && !scene.models.is_empty();
+        if let Some(prompt) = d.generate.as_ref().or(d.generate_video.as_ref()).filter(|_| !to_pick) {
+            let said: Vec<String> = chat.msgs[..=asked]
+                .iter()
+                .filter(|m| m.role == ChatRole::User && !m.text.trim().is_empty())
+                .map(|m| m.text.trim().chars().take(600).collect())
+                .collect();
+            let (request, before) = said.split_last().map(|(last, before)| (last.clone(), before)).unwrap_or_default();
+            let before = before[before.len().saturating_sub(SAID_BEFORE)..].to_vec();
+            let old = selected_image(scene).and_then(|image| crate::assistant::made_with(&image));
+            let tags = d.generate.is_some() && scene.model.as_ref().is_some_and(|model| model.tags);
+            let check = crate::assistant::check::Check::new(request, before, old, prompt.clone(), tags);
+            self.assistant.check = Some(Checking { check, wants: d, chat: chat_id, answer: String::new() });
+            self.assistant.ask_again = true;
+            return;
+        }
+        self.do_as_asked(chat_id, d);
+    }
+
+    /// Ask the model to read back the prompt its reply wrote (or to fix it):
+    /// by itself, without the chat or who it plays there, answered into
+    /// `assistant.check` with the reply left as it stands.
+    fn check_prompt(&mut self, ctx: &egui::Context) {
+        let Some(checking) = &mut self.assistant.check else { return };
+        checking.answer.clear();
+        let (chat, question, temperature) = (checking.chat, checking.check.question(), checking.check.temperature());
+        let msg = |user: bool, text: String| CmdMsg { user, text, image: None };
+        let msgs = vec![
+            msg(true, crate::assistant::check::brief()),
+            msg(false, crate::assistant::check::ACK.to_string()),
+            msg(true, question),
+        ];
+        let params = GenParams { temperature, max_tokens: 900, thinking: ThinkLevel::Off, ..Default::default() };
+        self.cancel_pass();
+        GEN_CANCEL.store(false, Ordering::SeqCst);
+        GEN_CUT_OFF.store(false, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asked = match crate::link::remote_chat() {
+            Some((peer, host)) => {
+                self.remote_host = Some(host.clone());
+                let ctx = ctx.clone();
+                std::thread::Builder::new()
+                    .name("ai-remote-check".into())
+                    .spawn(move || remote_ask(&peer, &host, msgs, params, 2, false, None, &tx, &ctx))
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            None => self.ask_local(ctx, msgs, params, 2, false, tx),
+        };
+        self.gen_chat = Some(chat);
+        self.gen_assistant = true;
+        match asked {
+            Ok(()) => {
+                self.reply_rx = Some(rx);
+                self.running = true;
+                self.gen_started = Some(std::time::Instant::now());
+            }
+            // (Not read, then — better than no picture.)
+            Err(_) => {
+                self.end_check(false, false);
+                self.gen_chat = None;
+            }
+        }
+    }
+
+    /// The model has read the prompt back, or fixed it: on to the next step,
+    /// or the reply is carried out with the prompt as it is now. `ok`: it
+    /// answered. Stopped by the user, nothing is made.
+    fn end_check(&mut self, ok: bool, stopped: bool) {
+        let Some(mut checking) = self.assistant.check.take() else { return };
+        if stopped {
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        crate::generate::diag_post("work assistant read-back", format!("{}\n--- answer ---\n{}", checking.check.question(), checking.answer));
+        let answer = split_channels(&checking.answer).1;
+        if ok && !checking.check.answered(&answer) {
+            self.assistant.check = Some(checking);
+            self.assistant.ask_again = true;
+            return;
+        }
+        let Checking { check, mut wants, chat, .. } = checking;
+        let prompt = if wants.generate.is_some() { &mut wants.generate } else { &mut wants.generate_video };
+        *prompt = (!check.unasked()).then(|| check.prompt().to_string());
+        self.do_as_asked(chat, wants);
+        if check.changed() {
+            self.assistant_did(crate::assistant::did_check());
+        }
+    }
+
+    /// Carry out what the assistant's last reply asks for (`d`): tag edits
+    /// and its note at once, the rest left in `assistant.actions`.
+    fn do_as_asked(&mut self, chat_id: u64, d: crate::assistant::Directives) {
+        let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
+        let reply_index = chat.msgs.len().saturating_sub(1);
+        let Some(reply) = chat.msgs.last_mut().filter(|m| m.role == ChatRole::Model) else { return };
+        reply.asked_app = d.lines();
         // Its opinion is of the image it was last shown here.
         let shown = chat.msgs.iter().rev().filter(|m| m.role == ChatRole::User).find_map(|m| m.image.clone());
         let selected = self.assistant.scene.selected.clone();
@@ -2977,6 +3208,14 @@ impl LlmState {
         let advanced = self.gen_roleplay && self.roleplay.advanced && !self.roleplay.load_failed;
         let inert = !assistant && (self.wants_research() || !self.chats[self.active_chat].docs().is_empty());
         self.advanced.turn = advanced && !inert;
+        // ...and with the regular memories, if it was given those.
+        let regular = self.advanced.turn && self.regular_memories();
+        self.advanced.regular = regular.then(|| {
+            let said = memory_pass::said_now(&self.chats[self.active_chat]);
+            crate::roleplay::regular::Shown::of(&self.memory, &said)
+        });
+        // ...and writes prompts for Krea 2, if the user switched that on.
+        let prompts = self.advanced.turn && self.roleplay.pictures && !assistant;
         let chat = &mut self.chats[self.active_chat];
 
         // Snapshot the history for the worker, capped to the most recent
@@ -2990,7 +3229,8 @@ impl LlmState {
         let kept: Vec<&ChatMsg> = chat
             .msgs
             .iter()
-            .filter(|m| m.role == ChatRole::User || !m.text.trim().is_empty() || (advanced && !m.advanced.is_empty()))
+            .filter(|m| m.role == ChatRole::User || !m.text.trim().is_empty() || (advanced && !m.advanced.is_empty())
+                || (assistant && !m.asked_app.is_empty()))
             .collect();
         let window: Vec<&ChatMsg> = kept[kept.len().saturating_sub(HISTORY_MSGS)..]
             .iter()
@@ -3020,12 +3260,27 @@ impl LlmState {
                 if advanced {
                     use crate::roleplay::advanced::{history_lines, outcome};
                     if !user {
-                        text.push_str(&history_lines(&m.advanced));
+                        text.push_str(&history_lines(&m.advanced, self.roleplay.pictures, regular));
                     } else if let Some(note) =
                         i.checked_sub(1).and_then(|before| outcome(&window[before].advanced))
                     {
                         text = format!("{note}\n\n{text}");
                     }
+                    // A picture just sent is for a prompt.
+                    if prompts && m.image.is_some() && i + 1 == window.len() {
+                        let note = crate::roleplay::advanced::picture_note(&m.text);
+                        text = if text.trim().is_empty() { note } else { format!("{text}\n\n{note}") };
+                    }
+                }
+                // The work assistant's replies go with the lines they really
+                // ended in — the newest few with the prompt they wrote.
+                if assistant && !user && !m.asked_app.is_empty() {
+                    let lines = if i + 2 * PROMPTS_KEPT >= window.len() {
+                        m.asked_app.clone()
+                    } else {
+                        crate::assistant::without_prompt(&m.asked_app)
+                    };
+                    text = format!("{text}\n{lines}").trim().to_string();
                 }
                 // Only the user's images go through the vision encoder —
                 // album pictures the AI showed back are display-only.
@@ -3053,6 +3308,16 @@ impl LlmState {
                             "\n\n[App note — The image is attached to this message: you are looking at it now. Do \
                              not answer LOOK. Do what I asked, now.]",
                         );
+                    }
+                    if let Some((_, prompt)) = self.assistant.reworded.as_ref().filter(|_| self.assistant.said_not) {
+                        let what = crate::assistant::says_not(prompt).unwrap_or_default();
+                        text.push_str(&crate::assistant::say_what_is(prompt, &what));
+                    } else if self.assistant.same_prompt {
+                        text.push_str(&crate::assistant::same_prompt_again());
+                    } else if let Some(said) = &self.assistant.left_undone {
+                        text.push_str(&crate::assistant::do_it_now(said));
+                    } else if self.assistant.asked_to_look && self.assistant.scene.can_generate {
+                        text.push_str(&crate::assistant::now_you_see());
                     }
                 }
                 CmdMsg { user, text, image }
@@ -3136,7 +3401,10 @@ impl LlmState {
         // (The assistant reads an image whole — a tenth of what its
         // close-ups take to read, which is minutes on a model that isn't all
         // on the graphics card — unless Detailed vision is on.)
-        let detailed = wants_close_ups(self.krea_prompts && !assistant, self.detailed_vision, &msgs);
+        // A character that writes the prompts sees a picture as closely as
+        // the prompt writer does; the rest of its chat goes by the tool.
+        let detailed = wants_close_ups(self.krea_prompts && !assistant, self.detailed_vision, &msgs)
+            || (prompts && wants_close_ups(true, false, &msgs));
         let (tx, rx) = std::sync::mpsc::channel();
         // A Link host answers when this PC is linked to one sharing its
         // chat; otherwise the resident worker (a different model selected
@@ -3241,6 +3509,7 @@ impl LlmState {
                         shared_with: Vec::new(),
                         research: None,
                         krea_prompt: false,
+                        asked_app: String::new(),
                         advanced: Default::default(),
                     });
                 self.running = true;
@@ -3334,6 +3603,23 @@ impl LlmState {
         self.voice.stop();
         if let Some(mut c) = self.tts.take() {
             let _ = c.kill();
+        }
+    }
+
+    /// Auto-speak: read the reply that just ended aloud, if that's on.
+    fn speak_reply(&mut self, ctx: &egui::Context) {
+        if !self.auto_speak || self.unload_when_done {
+            return;
+        }
+        let target = self
+            .gen_chat
+            .and_then(|id| self.chats.iter().find(|c| c.id == id))
+            .and_then(|c| c.msgs.last().map(|m| (c.id, c.msgs.len() - 1, m.text.clone())))
+            // (A reply that was only a thought says nothing.)
+            .filter(|(_, _, text)| !text.trim().is_empty());
+        if let Some((id, index, text)) = target {
+            self.speak_target = Some((id, index));
+            self.start_speaking(&text, ctx);
         }
     }
 
@@ -3655,6 +3941,14 @@ mod worker {
             .with_n_batch(batch)
             .with_n_ubatch(batch)
             .with_n_ctx(NonZeroU32::new(N_CTX))
+            // Most of Gemma's layers only look back 1,024 tokens, so their
+            // cache needs to hold no more than that. llama.cpp's library
+            // default keeps the whole context for them (its own programs
+            // don't), which is only of use for going back in a context, and a
+            // reply never does. On the 31B that was 12.8 GB instead of 1.2:
+            // fewer layers on the graphics card, its memory overfull, and
+            // every word slower the longer the reply got.
+            .with_swa_full(false)
     }
 
     /// Held by a worker for as long as it has llama.cpp loaded. llama-cpp-2
@@ -3842,7 +4136,7 @@ mod worker {
             let mut last_err = String::new();
             // Which rung succeeded: 0 = the whole model on the GPU.
             let mut rung = 0;
-            for (i, layers) in offload_rungs(&model_path, mmproj_path.as_deref()) {
+            for (i, layers) in offload_rungs(which, &model_path, mmproj_path.as_deref()) {
                 if i > 0 {
                     send(Msg::Status(
                         "Model doesn't fit in GPU memory — loading partly on the CPU…".into(),
@@ -4832,7 +5126,11 @@ mod worker {
     /// (the 31B: ~15 GB into a 16 GB card), stalling the app's own drawing
     /// for the whole first load, and it read the 18 GB file twice. Without a
     /// memory report it's the old fixed ladder.
-    fn offload_rungs(model_path: &Path, mmproj_path: Option<&Path>) -> Vec<(usize, u32)> {
+    fn offload_rungs(
+        which: super::GemmaModel,
+        model_path: &Path,
+        mmproj_path: Option<&Path>,
+    ) -> Vec<(usize, u32)> {
         let ladder = vec![(0, 1_000_000), (1, 24), (2, 0)];
         // Diagnostics: the old fixed ladder, for comparing first loads.
         if std::env::var_os("CLARITY_FULL_LADDER").is_some() {
@@ -4848,14 +5146,15 @@ mod worker {
             return ladder;
         };
         let free = gpu.memory_free as u64;
-        if fits_whole(weights, projector, free) {
+        let context = context_bytes(which);
+        if fits_whole(weights, context, projector, free) {
             return ladder;
         }
         // The layer count, from the file's header (no weights read).
         let Some(n_layer) = gguf_block_count(model_path).filter(|&n| n > 0) else {
             return ladder[1..].to_vec();
         };
-        let fit = layers_that_fit(weights, projector, free, n_layer);
+        let fit = layers_that_fit(weights, context, projector, free, n_layer);
         eprintln!(
             "[ai] offload: {:.1} GB model, {:.1} GB free on {} — {fit} of {} layers on the GPU",
             weights as f64 / 1e9,
@@ -4875,9 +5174,27 @@ mod worker {
         rungs
     }
 
-    /// Per layer, the 16k-token reply context (KV cache) adds about 75% on top
-    /// of the layer's weights (the 31B: 300 MB + 224 MB).
-    const KV_FACTOR: f64 = 1.75;
+    /// The reply context's size (KV cache, see `context_params`), from each
+    /// model's own shape: layers x heads x head size, for as many tokens as
+    /// the layer looks back. Small for Gemma, whose layers mostly look back
+    /// 1,024 tokens (the E4B: 512); the others keep all of it in every layer.
+    pub(super) fn context_bytes(which: super::GemmaModel) -> u64 {
+        use super::GemmaModel as M;
+        // In MB, at 16,384 tokens.
+        let mb: u64 = match which {
+            M::E4B => 300,
+            M::G27B => 1_904,
+            M::D31B => 2_480,
+            M::Qwen8B | M::DeepSeek8B => 2_304,
+            M::Qwen30B => 1_536,
+            M::DeepSeek32B => 4_096,
+        };
+        (mb << 20) * u64::from(N_CTX) / 16_384
+    }
+
+    /// The layers aren't all the same size, and the ones on the GPU may be
+    /// the bigger ones.
+    const LAYER_MARGIN: f64 = 1.1;
     /// GPU memory kept free besides the layers: the compute buffer, the app's
     /// own drawing and the driver.
     const GPU_RESERVE: u64 = 1_600 << 20;
@@ -4889,14 +5206,14 @@ mod worker {
     }
 
     /// The whole model, with its reply context, fits in `free` bytes.
-    pub(super) fn fits_whole(weights: u64, projector: u64, free: u64) -> bool {
-        weights as f64 * KV_FACTOR <= layer_budget(projector, free)
+    pub(super) fn fits_whole(weights: u64, context: u64, projector: u64, free: u64) -> bool {
+        (weights + context) as f64 <= layer_budget(projector, free)
     }
 
     /// How many of the `n_layer` layers fit on the GPU (the output layer
     /// counts as one more in the size per layer).
-    pub(super) fn layers_that_fit(weights: u64, projector: u64, free: u64, n_layer: u32) -> u32 {
-        let per_layer = weights as f64 / f64::from(n_layer + 1) * KV_FACTOR;
+    pub(super) fn layers_that_fit(weights: u64, context: u64, projector: u64, free: u64, n_layer: u32) -> u32 {
+        let per_layer = (weights + context) as f64 / f64::from(n_layer + 1) * LAYER_MARGIN;
         ((layer_budget(projector, free) / per_layer) as u32).min(n_layer)
     }
 
@@ -5403,6 +5720,80 @@ mod worker {
         MtmdBitmap::from_image_data(img.width(), img.height(), img.as_raw())
             .map_err(|e| format!("Load image: {e}"))
     }
+
+    /// How fast an installed model reads and writes as the text gets longer,
+    /// in two contexts one after the other (a chat makes a new one for every
+    /// reply). `SPEED_MODEL` = 31b (default), 27b or e4b; `SPEED_LAYERS` = the
+    /// layers on the graphics card, instead of the app's own choice;
+    /// `SPEED_SWA_FULL` = the whole context cached for every layer;
+    /// `SPEED_SECONDS` = when to stop starting new steps.
+    #[test]
+    #[ignore]
+    fn reply_speed() {
+        let var = |name: &str| std::env::var(name).ok();
+        let which = match var("SPEED_MODEL").as_deref() {
+            Some("e4b") => super::GemmaModel::E4B,
+            Some("27b") => super::GemmaModel::G27B,
+            _ => super::GemmaModel::D31B,
+        };
+        let limit = var("SPEED_SECONDS").and_then(|s| s.parse().ok()).unwrap_or(75.0);
+        let file = |name: &str| crate::tagger::resolve(which.folder(), name).expect("the model isn't installed");
+        let (weights, projector) = (file(which.model_file()), file(which.mmproj_file().unwrap()));
+        let threads = std::thread::available_parallelism().map_or(4, |n| (n.get() as i32 - 1).max(1));
+        let free = || model_gpu().map_or("?".into(), |g| gb(g.memory_free));
+        let backend = LlamaBackend::init().unwrap();
+        println!(">> free on the card: {}", free());
+        let layers = var("SPEED_LAYERS")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| offload_rungs(which, &weights, Some(&projector))[0].1);
+        let t = std::time::Instant::now();
+        let model = LlamaModel::load_from_file(
+            &backend,
+            &weights,
+            &LlamaModelParams::default().with_n_gpu_layers(layers),
+        )
+        .unwrap();
+        let _projector = load_mtmd(&projector, &model, threads, -1).unwrap();
+        println!(">> {layers} layers on the card, loaded in {:.0?}, free {}", t.elapsed(), free());
+        let story = "The road went on past the mill and the two of them walked beside it, talking of the winter. ";
+        let tokens = model.str_to_token(&story.repeat(700), AddBos::Always).unwrap();
+        let start = std::time::Instant::now();
+        for round in 1..=2 {
+            let params = context_params(threads, N_BATCH).with_swa_full(var("SPEED_SWA_FULL").is_some());
+            let mut context = model.new_context(&backend, params).unwrap();
+            println!(">> context {round}: free {}", free());
+            let mut batch = LlamaBatch::new(N_BATCH as usize, 1);
+            let mut at = 0usize;
+            for depth in [512usize, 2048, 4096, 8192, 12288] {
+                let (from, t) = (at, std::time::Instant::now());
+                while at < depth && start.elapsed().as_secs_f32() < limit {
+                    batch.clear();
+                    let end = (at + N_BATCH as usize).min(depth);
+                    for (i, t) in tokens.iter().enumerate().take(end).skip(at) {
+                        batch.add(*t, i as i32, &[0], i + 1 == end).unwrap();
+                    }
+                    context.decode(&mut batch).unwrap();
+                    let _ = context.get_logits_ith(batch.n_tokens() - 1); // waits for it
+                    at = end;
+                }
+                if at < depth {
+                    println!(">> context {round}: out of time at {at}");
+                    break;
+                }
+                let read = (at - from) as f32 / t.elapsed().as_secs_f32();
+                let (from, t) = (at, std::time::Instant::now());
+                for _ in 0..12 {
+                    batch.clear();
+                    batch.add(tokens[at], at as i32, &[0], true).unwrap();
+                    context.decode(&mut batch).unwrap();
+                    let _ = context.get_logits_ith(batch.n_tokens() - 1); // waits for it
+                    at += 1;
+                }
+                let wrote = (at - from) as f32 / t.elapsed().as_secs_f32();
+                println!(">> context {round} at {depth:>5}: reads {read:>6.1}/s, writes {wrote:>5.2}/s, free {}", free());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -5429,6 +5820,7 @@ mod roleplay_goal_tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         }
     }
@@ -5687,6 +6079,7 @@ mod web_research_tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         }
     }
@@ -5967,8 +6360,22 @@ mod assistant_tests {
         llm.asked_in_test.as_deref().unwrap()
     }
 
-    /// The model answers what it was last asked with `text`, and ends.
+    /// The model answers what it was last asked with `text`, and ends. A
+    /// prompt in it is read back and found right, as if it hadn't been asked
+    /// (the read-back's own tests: `say`).
     fn answer(llm: &mut LlmState, text: &str) {
+        let before = asked(llm).len();
+        say(llm, text);
+        while llm.assistant.check.is_some() {
+            say(llm, "GONE: none\nTHERE: none\nWRONG: none");
+            if llm.assistant.check.is_none() {
+                llm.asked_in_test.as_mut().unwrap().truncate(before);
+            }
+        }
+    }
+
+    /// The model answers what it was last asked with `text`, and ends.
+    fn say(llm: &mut LlmState, text: &str) {
         let reply = asked(llm).last().unwrap().reply.clone();
         reply.send(Msg::Token(text.to_string())).unwrap();
         reply.send(Msg::Done(Ok(()))).unwrap();
@@ -6083,6 +6490,251 @@ mod assistant_tests {
         assert!(!llm.running && asked(&llm).len() == 5 && !llm.assistant.looking);
         assert_eq!(talk(&llm).last().unwrap().text, "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The words of a message never send the image: whether it looks is the
+    /// assistant's to decide.
+    #[test]
+    fn no_words_send_the_image() {
+        if !BUILT_WITH_LLM {
+            return;
+        }
+        let (dir, image) = picture("words");
+        let ctx = egui::Context::default();
+        let mut llm = app();
+        for text in ["look at this image", "I have to look for my keys", "describe this picture", "what do you think of it?"] {
+            assert!(llm.assistant_send(text, in_gallery(Some(&image)), &ctx));
+            assert!(asked(&llm).last().unwrap().msgs.iter().all(|m| m.image.is_none()) && !llm.assistant.looking, "{text}");
+            answer(&mut llm, "Mm.");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A reply that only says it'll change the picture — or asks what to
+    /// write — is put back to it, once: the user sees what comes of it, not
+    /// the empty promise. Where no picture can be made it stays as it is.
+    #[test]
+    fn a_change_it_only_talks_about_is_asked_for_again() {
+        if !BUILT_WITH_LLM {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut llm = app();
+        assert!(llm.assistant_send("i want the cat to have a hat", in_gallery(None), &ctx));
+        answer(&mut llm, "Just tell me what to put and I'll add it to the prompt.");
+        assert!(llm.running && asked(&llm).len() == 2 && talk(&llm).len() == 2);
+        let again = &asked(&llm)[1].msgs;
+        assert_eq!(again.len(), 3, "the brief, its yes and the message");
+        let text = &again.last().unwrap().text;
+        assert!(text.contains("i want the cat to have a hat") && text.contains("You answered this with: \"Just tell me what to put"), "{text}");
+        answer(&mut llm, "A red beanie, then.\nGENERATE: a cat in a red beanie");
+        assert!(!llm.running && talk(&llm).len() == 2 && talk(&llm)[1].text == "A red beanie, then.");
+        assert_eq!(llm.take_assistant_actions(), [Action::Generate("a cat in a red beanie".into())]);
+
+        // Once a message.
+        assert!(llm.assistant_send("now a blue one", in_gallery(None), &ctx));
+        assert!(!asked(&llm)[2].msgs.last().unwrap().text.contains("You answered this with"));
+        for _ in 0..2 {
+            answer(&mut llm, "I'll change the prompt.");
+        }
+        assert!(!llm.running && asked(&llm).len() == 4 && talk(&llm).last().unwrap().text == "I'll change the prompt.");
+
+        let no_pictures = Scene { can_generate: false, ..in_gallery(None) };
+        assert!(llm.assistant_send("a hat please", no_pictures, &ctx));
+        answer(&mut llm, "I'll change the prompt.");
+        assert!(!llm.running && asked(&llm).len() == 5);
+    }
+
+    /// Shown the image it asked for, and stopping at what it sees — asking to
+    /// look again — it's asked once more, told that it sees it.
+    #[test]
+    fn a_look_is_for_something() {
+        if !BUILT_WITH_LLM {
+            return;
+        }
+        let (dir, image) = picture("look_for");
+        let ctx = egui::Context::default();
+        let mut llm = app();
+        assert!(llm.assistant_send("there should be two dogs", in_gallery(Some(&image)), &ctx));
+        assert!(!asked(&llm)[0].msgs.last().unwrap().text.contains("You asked to look"));
+        answer(&mut llm, "LOOK");
+        assert!(asked(&llm)[1].msgs.last().unwrap().text.contains("You asked to look"));
+        answer(&mut llm, "I see the single dog.\n\nLOOK");
+        assert!(llm.running && asked(&llm)[2].msgs.last().unwrap().text.contains("Do not answer LOOK"));
+        answer(&mut llm, "One dog.\nGENERATE: two dogs on a beach");
+        assert!(!llm.running && talk(&llm).last().unwrap().text == "One dog.");
+        assert_eq!(llm.take_assistant_actions(), [Action::Generate("two dogs on a beach".into())]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Sending the picture's own prompt again would change nothing: it's
+    /// shown the picture, to say another way what came out wrong. The same
+    /// again after that is what the user wants (another one like it).
+    #[test]
+    fn the_same_prompt_again_makes_it_look() {
+        if !BUILT_WITH_LLM {
+            return;
+        }
+        let (dir, image) = picture("same");
+        let png = std::fs::read(&image).unwrap();
+        let text = b"parameters\0a cat in a red hat\nSteps: 8, Sampler: Euler, CFG scale: 1, Seed: 1, Size: 16x16";
+        // (After the header chunk; its checksum isn't read.)
+        let mut made = png[..33].to_vec();
+        made.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        made.extend_from_slice(b"tEXt");
+        made.extend_from_slice(text);
+        made.extend_from_slice(&[0; 4]);
+        made.extend_from_slice(&png[33..]);
+        std::fs::write(&image, made).unwrap();
+        let ctx = egui::Context::default();
+        let mut llm = app();
+        for (then, prompt) in [
+            ("No hat at all.\nGENERATE: a red knitted hat on the head of a cat", "a red knitted hat on the head of a cat"),
+            ("Another, then.\nGENERATE: a cat in a red hat", "a cat in a red hat"),
+            ("Hm.", "A cat, in a red hat."),
+        ] {
+            let mut before = asked(&llm).len();
+            assert!(llm.assistant_send("where's the hat?", in_gallery(Some(&image)), &ctx));
+            // (The last looks by itself first: the same goes for it.)
+            if then == "Hm." {
+                answer(&mut llm, "LOOK");
+                before += 1;
+            }
+            answer(&mut llm, "On it.\nGENERATE: A cat, in a red hat.");
+            assert!(llm.running && llm.assistant.looking && llm.assistant.actions.is_empty());
+            let again = asked(&llm).last().unwrap().msgs.last().unwrap();
+            assert!(again.image.as_deref() == Some(image.as_path()) && again.text.contains("word for word"), "{}", again.text);
+            answer(&mut llm, then);
+            assert!(!llm.running && asked(&llm).len() == before + 2);
+            assert_eq!(llm.take_assistant_actions(), [Action::Generate(prompt.into())]);
+        }
+        // Another prompt goes through as it is.
+        assert!(llm.assistant_send("make it blue", in_gallery(Some(&image)), &ctx));
+        answer(&mut llm, "On it.\nGENERATE: a cat in a blue hat");
+        assert!(!llm.running && llm.take_assistant_actions().len() == 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A prompt that says what should not be there goes back once, to say
+    /// what is — and is used after all when nothing better comes. Models that
+    /// take tags have tags for it.
+    #[test]
+    fn a_prompt_that_says_not_is_worded_again() {
+        if !BUILT_WITH_LLM {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let on = |tags: bool| Scene {
+            model: Some(crate::assistant::ModelChoice { key: "krea2", title: "Krea 2", tags, why: crate::assistant::Why::Open }),
+            ..in_gallery(None)
+        };
+        let not = "Right.\nGENERATE: a woman at a desk who does not look at the camera";
+        let mut llm = app();
+        assert!(llm.assistant_send("she keeps looking at me", on(false), &ctx));
+        answer(&mut llm, not);
+        assert!(llm.running && llm.assistant.actions.is_empty());
+        let text = &asked(&llm)[1].msgs.last().unwrap().text;
+        assert!(text.contains("but it says \"who does not look at the camera\""), "{text}");
+        answer(&mut llm, "Better.\nGENERATE: a woman at a desk, her eyes on her book");
+        assert!(!llm.running && talk(&llm).last().unwrap().text == "Better.");
+        assert_eq!(llm.take_assistant_actions(), [Action::Generate("a woman at a desk, her eyes on her book".into())]);
+
+        assert!(llm.assistant_send("she keeps looking at me", on(false), &ctx));
+        answer(&mut llm, not);
+        answer(&mut llm, "Hm.");
+        assert!(!llm.running && talk(&llm).last().unwrap().text == "Right.");
+        assert_eq!(llm.take_assistant_actions(), [Action::Generate("a woman at a desk who does not look at the camera".into())]);
+
+        let before = asked(&llm).len();
+        assert!(llm.assistant_send("she keeps looking at me", on(true), &ctx));
+        answer(&mut llm, not);
+        assert!(!llm.running && asked(&llm).len() == before + 1);
+    }
+
+    /// Nothing is made of a prompt before the model has read it back: a hat
+    /// that was to go and is still in there is put right first, whatever the
+    /// model says of it. The reply stays as it is, and nothing of the reading
+    /// is seen or remembered but the prompt it ends with.
+    #[test]
+    fn a_prompt_is_read_back_before_anything_is_made() {
+        if !BUILT_WITH_LLM {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut llm = app();
+        assert!(llm.assistant_send("make me a cat", in_gallery(None), &ctx));
+        answer(&mut llm, "Here.\nGENERATE: a cat in a red hat");
+        llm.take_assistant_actions();
+        assert!(llm.assistant_send("remove the hat", in_gallery(None), &ctx));
+        say(&mut llm, "The hat is off.\nGENERATE: a cat on a sofa. The hat sits on its head.\nSEARCH: cats");
+        assert!(llm.running && llm.assistant_busy() && llm.assistant.actions.is_empty(), "nothing yet");
+        let read = asked(&llm).last().unwrap();
+        assert!(read.msgs.len() == 3 && read.pinned == 2 && read.params.thinking == ThinkLevel::Off, "by itself, without the chat");
+        assert!(read.msgs[0].text.starts_with("You check prompts") && read.msgs.iter().all(|m| m.image.is_none()));
+        let question = &read.msgs[2].text;
+        assert!(question.contains("Earlier I said: \"make me a cat\"") && question.contains("I asked: \"remove the hat\""), "{question}");
+
+        say(&mut llm, "GONE: hat\nTHERE: none\nWRONG: none");
+        assert!(llm.running && llm.assistant.check.as_ref().unwrap().check.fixing() && llm.assistant.actions.is_empty());
+        assert!(asked(&llm).last().unwrap().msgs[2].text.contains("SENTENCE without hat: \"The hat sits on its head\""));
+        say(&mut llm, "The fur on its head is smooth.");
+        assert!(llm.running && !llm.assistant.check.as_ref().unwrap().check.fixing(), "read once more");
+        assert_eq!(talk(&llm).last().unwrap().text, "The hat is off.");
+        say(&mut llm, "GONE: hat\nTHERE: none\nWRONG: none");
+        assert!(!llm.running && llm.assistant.check.is_none());
+        let fixed = "a cat on a sofa. The fur on its head is smooth.";
+        assert_eq!(llm.take_assistant_actions(), [Action::Generate(fixed.into()), Action::Search("cats".into())]);
+        let reply = talk(&llm).last().unwrap();
+        assert_eq!((reply.text.as_str(), reply.did.as_slice()), ("The hat is off.", &[crate::assistant::did_check()][..]));
+        assert_eq!(reply.asked_app, format!("SEARCH: cats\nGENERATE: {fixed}"));
+        assert_eq!(talk(&llm).len(), 4);
+    }
+
+    /// A reading that fails doesn't cost the picture; one the user stops
+    /// does.
+    #[test]
+    fn a_reading_that_fails_or_is_stopped() {
+        if !BUILT_WITH_LLM {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut llm = app();
+        assert!(llm.assistant_send("a cat", in_gallery(None), &ctx));
+        say(&mut llm, "Here.\nGENERATE: a cat");
+        asked(&llm).last().unwrap().reply.clone().send(Msg::Done(Err("out of memory".into()))).unwrap();
+        llm.poll(&ctx);
+        assert!(!llm.running && llm.run_err.is_none());
+        assert_eq!(llm.take_assistant_actions(), [Action::Generate("a cat".into())]);
+
+        assert!(llm.assistant_send("another", in_gallery(None), &ctx));
+        say(&mut llm, "Here.\nGENERATE: a second cat");
+        llm.end_check(true, true);
+        assert!(llm.assistant.check.is_none() && llm.take_assistant_actions().is_empty());
+        assert_eq!(talk(&llm).last().unwrap().text, "Here.");
+    }
+
+    /// The history has the lines its replies really ended in: without them it
+    /// saw itself make pictures by only saying so, and began to only say so.
+    #[test]
+    fn it_reads_the_prompts_it_wrote() {
+        if !BUILT_WITH_LLM {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut llm = app();
+        for n in 0..6 {
+            assert!(llm.assistant_send("another cat", in_gallery(None), &ctx));
+            // (The second says nothing beside its prompt.)
+            answer(&mut llm, &format!("{}GENERATE: cat number {n}\nSEARCH: cats {n}", if n == 1 { "" } else { "Here.\n" }));
+        }
+        assert_eq!(talk(&llm)[1].text, "Here.", "none of it is the user's to read");
+        assert!(llm.assistant_send("and a dog", in_gallery(None), &ctx));
+        let replies: Vec<&str> = asked(&llm).last().unwrap().msgs[2..].iter().filter(|m| !m.user).map(|m| m.text.as_str()).collect();
+        assert_eq!(replies.len(), 6);
+        assert_eq!(replies[5], "Here.\nSEARCH: cats 5\nGENERATE: cat number 5");
+        // The oldest go without their prompt.
+        assert_eq!((replies[0], replies[1]), ("Here.\nSEARCH: cats 0", "SEARCH: cats 1"));
+        assert_eq!(replies.iter().filter(|r| r.contains("GENERATE:")).count(), super::PROMPTS_KEPT);
     }
 
     /// A look with nothing selected (or a file that's gone) is answered
@@ -6489,6 +7141,7 @@ mod reply_end_tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         }
     }
@@ -7693,18 +8346,24 @@ mod tests {
         assert!(failures.is_empty(), "failed: {failures:#?}");
     }
 
-    /// The offload sizing on real numbers: the 31B on a 16 GB card gets the
-    /// 24 layers that loaded fine by trial before, an 8 GB card about half,
-    /// and the E4B fits whole.
+    /// The offload sizing on real numbers: the 31B on a 16 GB card gets 34
+    /// layers (36 left 1.2 GB of it free, measured), an 8 GB card about a
+    /// third of that and a 24 GB one all of it. The E4B fits whole on 16 GB,
+    /// and an 8B model that keeps its whole context doesn't on 8 GB.
     #[test]
     fn offload_sizing() {
         let gib = |g: f64| (g * (1u64 << 30) as f64) as u64;
         let (w31, p31) = (18_323_733_440, 1_198_957_024);
-        assert!(!worker::fits_whole(w31, p31, gib(14.9)));
-        assert_eq!(worker::layers_that_fit(w31, p31, gib(14.9), 60), 24);
-        assert_eq!(worker::layers_that_fit(w31, p31, gib(7.5), 60), 9);
-        assert_eq!(worker::layers_that_fit(w31, p31, gib(1.0), 60), 0);
-        assert!(worker::fits_whole(gib(5.0), gib(0.9), gib(14.9)));
+        let c31 = worker::context_bytes(GemmaModel::D31B);
+        assert!(!worker::fits_whole(w31, c31, p31, gib(14.9)));
+        assert_eq!(worker::layers_that_fit(w31, c31, p31, gib(14.9), 60), 34);
+        assert_eq!(worker::layers_that_fit(w31, c31, p31, gib(7.5), 60), 13);
+        assert_eq!(worker::layers_that_fit(w31, c31, p31, gib(1.0), 60), 0);
+        assert!(worker::fits_whole(w31, c31, p31, gib(23.0)));
+        assert!(worker::fits_whole(4_977_171_584, worker::context_bytes(GemmaModel::E4B), 990_372_672, gib(14.9)));
+        let (w8, c8) = (5_027_785_216, worker::context_bytes(GemmaModel::DeepSeek8B));
+        assert!(!worker::fits_whole(w8, c8, 0, gib(7.5)));
+        assert_eq!(worker::layers_that_fit(w8, c8, 0, gib(7.5), 36), 28);
     }
 
     /// The layer count comes straight from the GGUF header (the 31B has 60).
@@ -8196,6 +8855,7 @@ mod pdf_tests {
             shared_with: Vec::new(),
             research: None,
             krea_prompt: false,
+            asked_app: String::new(),
             advanced: Default::default(),
         }
     }
