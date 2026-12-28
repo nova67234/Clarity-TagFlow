@@ -24,6 +24,8 @@ use eframe::egui;
 mod clock;
 mod memory_pass;
 pub use memory_pass::MemoryActivity;
+#[cfg(feature = "llm-vulkan")]
+mod warm_up;
 mod web;
 
 /// The model's context, in tokens: the prompt and the reply together.
@@ -1391,6 +1393,9 @@ impl Chat {
 pub struct LlmState {
     /// Both model files present on disk (refreshed when a download finishes).
     pub installed: bool,
+    /// The model the graphics card was got ready for ([`Self::get_card_ready`]).
+    #[cfg(feature = "llm-vulkan")]
+    card_for: Option<GemmaModel>,
     /// In-flight setup download, polled each frame.
     pub download: Option<crate::ai_models::DownloadHandle>,
     /// Which catalog model `download` is fetching (may differ from the active `model`).
@@ -1688,6 +1693,8 @@ impl Default for LlmState {
         crate::roleplay::migrate_diary(&mut roleplay, &mut rp_memory);
         Self {
             installed: installed(),
+            #[cfg(feature = "llm-vulkan")]
+            card_for: None,
             download: None,
             download_model: None,
             download_err: None,
@@ -1796,6 +1803,17 @@ impl LlmState {
         self.installed = model.installed();
         if !self.running {
             self.drop_worker();
+        }
+    }
+
+    /// The chat or the work assistant is on (main.rs, every frame): the
+    /// graphics card is got ready for the model while there's nothing to
+    /// answer yet, so the first message doesn't wait for it.
+    pub fn get_card_ready(&mut self) {
+        #[cfg(feature = "llm-vulkan")]
+        if self.installed && self.card_for != Some(self.model) && !crate::train::krea2::training_in_progress() {
+            self.card_for = Some(self.model);
+            warm_up::start(self.model);
         }
     }
 
@@ -3266,10 +3284,15 @@ impl LlmState {
                     {
                         text = format!("{note}\n\n{text}");
                     }
-                    // A picture just sent is for a prompt.
-                    if prompts && m.image.is_some() && i + 1 == window.len() {
-                        let note = crate::roleplay::advanced::picture_note(&m.text);
-                        text = if text.trim().is_empty() { note } else { format!("{text}\n\n{note}") };
+                    // The newest message says a prompt is real work, whatever
+                    // the persona; a picture just sent is for one.
+                    if prompts && user && i + 1 == window.len() {
+                        use crate::roleplay::advanced::{picture_note, work_note};
+                        let mut notes = work_note(m.image.is_some());
+                        if m.image.is_some() {
+                            notes = format!("{notes}\n\n{}", picture_note(&m.text));
+                        }
+                        text = if text.trim().is_empty() { notes } else { format!("{text}\n\n{notes}") };
                     }
                 }
                 // The work assistant's replies go with the lines they really
@@ -3894,7 +3917,8 @@ mod worker {
     use std::ffi::CString;
     use std::num::NonZeroU32;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender};
 
     use eframe::egui;
@@ -4119,6 +4143,13 @@ mod worker {
             .unwrap_or(4);
 
         send(Msg::Status("Loading the model (first time takes a minute)…".into()));
+        // The card is got ready beside the load, if it hasn't been already
+        // (a Link device's question, with the chat off here).
+        #[cfg(feature = "llm-vulkan")]
+        {
+            super::warm_up::start(which);
+            super::warm_up::open_card();
+        }
         let backend = LlamaBackend::init().map_err(|e| format!("llama.cpp init: {e}"))?;
         // Offload to the GPU when a backend is compiled in (`llm-vulkan`) — a
         // ladder of attempts, because the big variants (27B/31B) don't fit
@@ -4142,6 +4173,10 @@ mod worker {
                         "Model doesn't fit in GPU memory — loading partly on the CPU…".into(),
                     ));
                 }
+                // Going to the card whole, the model is only passed through:
+                // the disk is what it waits for. (One that stays partly in
+                // memory needs that room itself; reading ahead didn't help.)
+                let _ahead = (i == 0).then(|| ReadAhead::start(mmproj_path.iter().chain([&model_path])));
                 let params = LlamaModelParams::default().with_n_gpu_layers(layers);
                 let model = match LlamaModel::load_from_file(&backend, &model_path, &params) {
                     Ok(m) => m,
@@ -4326,7 +4361,13 @@ mod worker {
             // used to say "Thinking…" from here on, for a model that doesn't
             // think as well.
             if turns.iter().all(|t| t.2.is_empty()) {
-                send(Msg::Status("Reading your message…".into()));
+                #[cfg(feature = "llm-vulkan")]
+                let first_time = super::warm_up::running();
+                #[cfg(not(feature = "llm-vulkan"))]
+                let first_time = false;
+                let doing =
+                    if first_time { "Getting the graphics card ready (first time only)…" } else { "Reading your message…" };
+                send(Msg::Status(doing.into()));
             }
 
             // Fit the context: the prompt plus the reply budget must stay
@@ -5096,6 +5137,72 @@ mod worker {
         Ok(list(&dir))
     }
 
+    /// Reads files into the system's cache, several parts at once, while
+    /// llama.cpp loads them: it reads one part after another, which leaves a
+    /// fast disk mostly idle. Stops when dropped.
+    struct ReadAhead(Arc<AtomicBool>);
+
+    impl ReadAhead {
+        const PART: u64 = 8 << 20;
+        const READERS: usize = 8;
+
+        /// `files`, in the order they're to be read. Nothing is read when
+        /// memory can't hold them all: they'd push each other out again.
+        fn start<'a>(files: impl Iterator<Item = &'a PathBuf>) -> ReadAhead {
+            let stop = Arc::new(AtomicBool::new(false));
+            let files: Vec<(PathBuf, u64)> =
+                files.filter_map(|p| Some((p.clone(), std::fs::metadata(p).ok()?.len()))).collect();
+            let mut memory = sysinfo::System::new();
+            memory.refresh_memory();
+            if files.iter().map(|f| f.1).sum::<u64>() < memory.available_memory() {
+                let parts: Vec<(usize, u64)> = files
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, f)| (0..f.1.div_ceil(Self::PART)).map(move |n| (i, n * Self::PART)))
+                    .collect();
+                let work = Arc::new((files, parts, AtomicUsize::new(0)));
+                for _ in 0..Self::READERS {
+                    let (work, stop) = (work.clone(), stop.clone());
+                    let _ = std::thread::Builder::new().name("ai-read-ahead".into()).spawn(move || {
+                        let (files, parts, next) = &*work;
+                        let open: Vec<_> = files.iter().map(|f| std::fs::File::open(&f.0)).collect();
+                        let mut buf = vec![0; Self::PART as usize];
+                        while !stop.load(Ordering::Relaxed)
+                            && let Some(&(i, at)) = parts.get(next.fetch_add(1, Ordering::Relaxed))
+                        {
+                            read_part(&open[i], &mut buf, at);
+                        }
+                    });
+                }
+            }
+            ReadAhead(stop)
+        }
+    }
+
+    impl Drop for ReadAhead {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// One part of a file, only to have it in the cache: a failure is left
+    /// for llama.cpp, which reads the same part, to report.
+    fn read_part(file: &std::io::Result<std::fs::File>, buf: &mut [u8], at: u64) -> usize {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut file) = file.as_ref() else { return 0 };
+        if file.seek(SeekFrom::Start(at)).is_err() {
+            return 0;
+        }
+        let mut got = 0;
+        while got < buf.len() {
+            match file.read(&mut buf[got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+        got
+    }
+
     /// Load the vision projector with an image token budget (`-1` = the
     /// model's default). `image_min_tokens` stays at the default so small
     /// images aren't upscaled.
@@ -5719,6 +5826,25 @@ mod worker {
             .to_rgb8();
         MtmdBitmap::from_image_data(img.width(), img.height(), img.as_raw())
             .map_err(|e| format!("Load image: {e}"))
+    }
+
+    /// Reading ahead covers a file to its end, and a file that isn't there
+    /// is left for the load itself to report.
+    #[test]
+    fn reading_ahead_reads_all_of_a_file() {
+        let path = std::env::temp_dir().join(format!("clarity_read_ahead_{}.bin", std::process::id()));
+        let len = ReadAhead::PART + 1000;
+        std::fs::write(&path, vec![7u8; len as usize]).unwrap();
+        let file = std::fs::File::open(&path);
+        let mut buf = vec![0; ReadAhead::PART as usize];
+        assert_eq!(read_part(&file, &mut buf, 0) as u64, ReadAhead::PART);
+        assert_eq!(read_part(&file, &mut buf, ReadAhead::PART), 1000);
+        assert_eq!(read_part(&file, &mut buf, len), 0);
+        let missing = path.with_extension("gone");
+        assert_eq!(read_part(&std::fs::File::open(&missing), &mut buf, 0), 0);
+        drop(ReadAhead::start([&path, &missing].into_iter()));
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// How fast an installed model reads and writes as the text gets longer,

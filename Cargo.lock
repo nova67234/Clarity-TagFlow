@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "Clarity_TagFlow"
-version = "6.2.20"
+version = "6.2.21"
 dependencies = [
  "arboard",
  "avif-parse",
@@ -29,6 +29,7 @@ dependencies = [
  "jpeg-decoder",
  "libwebp-sys",
  "llama-cpp-2",
+ "llama-cpp-sys-2",
  "memchr",
  "native-tls",
  "ort",

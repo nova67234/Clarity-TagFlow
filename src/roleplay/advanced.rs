@@ -327,6 +327,22 @@ impl RoleplayState {
     }
 }
 
+/// Goes with the user's newest message while the character writes prompts for
+/// Krea 2, and never shows. A stubborn or bored persona otherwise takes the
+/// prompt for one more thing to be difficult about: it writes none, or one of
+/// something else. It may still say what it likes, and nothing here is about
+/// the settings or the memories it may also look after. `picture`: one was
+/// sent with the message, which asks for a prompt by itself (`picture_note`).
+pub fn work_note(picture: bool) -> String {
+    let unasked = if picture { "" } else { " If it doesn't, no such line." };
+    format!(
+        "[Krea 2 prompts are real work, whatever mood you're in: if this message asks for a picture or a change to \
+         one, or says yes to one you offered, write its line, and make it exactly what's asked for, with nothing \
+         swapped, left out or added out of spite.{unasked} Joke, sulk or tease in your words as much as you like. \
+         (An automatic app note: it isn't part of the conversation, so don't bring it up.)]"
+    )
+}
+
 /// What goes with a picture the user sends (`said`: their words with it)
 /// while the character writes prompts for Krea 2. With the prompt writer a
 /// picture alone is enough to get one; a character would only talk about it,

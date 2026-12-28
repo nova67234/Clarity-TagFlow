@@ -1,6 +1,6 @@
 [package]
 name = "Clarity_TagFlow"
-version = "6.2.20"
+version = "6.2.21"
 edition = "2024"
 license = "MIT"
 
@@ -102,6 +102,9 @@ getrandom = "0.2"
 # Compiles llama.cpp from source at build time — needs cmake + a C++ toolchain
 # (VS 2022's bundled CMake works; GitHub runners ship cmake preinstalled).
 llama-cpp-2 = { version = "0.1.150", features = ["mtmd"], optional = true }
+# Its raw bindings, for getting the graphics card ready ahead of the first
+# message (src/llm/warm_up.rs). Always the version llama-cpp-2 brings.
+llama-cpp-sys-2 = { version = "0.1.150", optional = true }
 # Streaming UTF-8 decode for the LLM's token stream — a token can end mid-way
 # through a multi-byte character (CJK, emoji), so bytes carry over pieces.
 encoding_rs = { version = "0.8", optional = true }
@@ -210,7 +213,7 @@ llm = ["dep:llama-cpp-2", "dep:encoding_rs", "dep:rodio", "dep:cpal", "dep:hound
 # generator runs llama.cpp's nested vulkan-shaders-gen steps out of order
 # (needs the Ninja generator in a VS dev env), and (2) the nested build paths
 # blow past MAX_PATH under target\ (needs a short CARGO_TARGET_DIR, C:\ctf).
-llm-vulkan = ["llm", "llama-cpp-2/vulkan"]
+llm-vulkan = ["llm", "llama-cpp-2/vulkan", "dep:llama-cpp-sys-2"]
 # Pure-Rust AVIF decoding via avif-parse + rav1d (no C library / nasm needed).
 # Off by default to keep compile times down. Build with `--features avif`; the
 # in-app "extended formats" setting then turns .avif recognition on.

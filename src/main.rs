@@ -3027,6 +3027,9 @@ impl eframe::App for ViewerApp {
         self.llm.set_model(self.settings.ai_gemma_model);
         self.llm.set_memory_enabled(self.settings.ai_memory_enabled);
         self.llm.set_ai_chat_on(self.settings.ai_chat);
+        if (self.settings.ai_chat || self.settings.ai_assistant) && link::remote_chat().is_none() {
+            self.llm.get_card_ready();
+        }
         self.train.tick(ui.ctx());
         // Closing the window while a LoRA trains would end the run: ask first.
         if ui.ctx().input(|i| i.viewport().close_requested()) && self.train.holds_close() {

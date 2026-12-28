@@ -95,7 +95,8 @@ fn it_sees_the_settings_and_changes_them() {
     assert!(primer.contains("- theme = dark [") && primer.contains("- thumbnail_size = 340 ["));
     assert!(turns[1].starts_with("Let me brighten things up!\nAPP_SETTING: theme = light\n"), "{}", turns[1]);
     assert!(turns[2].contains("I undid the change to Colour theme") && turns[2].contains("sparkle wasn't changed"), "{}", turns[2]);
-    assert!(turns[2].ends_with("thanks") && !turns[2].contains("Thumbnail"), "{}", turns[2]);
+    let thanks = format!("thanks\n\n{}", advanced::work_note(false));
+    assert!(turns[2].ends_with(&thanks) && !turns[2].contains("Thumbnail"), "{}", turns[2]);
 }
 
 /// What guards the user's files waits for their click.
@@ -159,7 +160,7 @@ fn it_writes_prompts_for_krea_2() {
     say(&mut llm, &mut settings, "make it night");
     let (_, turns) = asked(&llm);
     assert_eq!(turns[1], format!("Here's one for you.\nKREA_PROMPT: {fox}"));
-    assert!(turns[2].ends_with("make it night") && !turns[2].contains("App note"), "{}", turns[2]);
+    assert!(turns[2].ends_with(&format!("make it night\n\n{}", advanced::work_note(false))), "{}", turns[2]);
 
     // Stopped halfway, what's there of it stays to be read.
     CUT_OFF_IN_TEST.set(true);
@@ -195,7 +196,8 @@ fn a_picture_sent_asks_for_a_prompt() {
     assert!(send(&mut llm, &mut settings, "and him?"));
     let (_, turns) = asked(&llm);
     assert!(!turns[0].contains("App note"), "{}", turns[0]);
-    assert!(turns[2].contains("and him?\n\n[App note — There's a picture with this message"), "{}", turns[2]);
+    let with_it = format!("and him?\n\n{}\n\n[App note — There's a picture with this message", advanced::work_note(true));
+    assert!(turns[2].contains(&with_it), "{}", turns[2]);
     answer(&mut llm, &mut settings, "Hm.");
 
     // Talk after it is talk, seen as the Detailed vision tool says.
@@ -207,6 +209,36 @@ fn a_picture_sent_asks_for_a_prompt() {
     llm.roleplay.pictures = false;
     assert!(!send(&mut llm, &mut settings, ""));
     assert!(!asked(&llm).1.iter().any(|t| t.contains("App note") || t.contains("KREA_PROMPT")));
+}
+
+/// Whatever the persona is like, the newest message says a prompt is to be
+/// what was asked for. It goes with every message, only the newest one, never
+/// shows in the chat, and only while the character writes prompts.
+#[test]
+fn every_message_says_a_prompt_is_real_work() {
+    if !BUILT_WITH_LLM {
+        return;
+    }
+    let (mut llm, mut settings) = app();
+    let note = advanced::work_note(false);
+    for text in ["draw me a fox", "how was your day?", "make it night"] {
+        say(&mut llm, &mut settings, text);
+        let (primer, turns) = asked(&llm);
+        assert!(!primer.contains("real work"));
+        let (newest, before) = turns.split_last().unwrap();
+        assert!(newest.ends_with(&format!("{text}\n\n{note}")), "{newest}");
+        assert!(!before.iter().any(|t| t.contains("app note")), "{before:?}");
+        answer(&mut llm, &mut settings, "Fine.");
+    }
+    assert!(msgs(&llm).iter().all(|m| !m.text.contains("app note")), "the chat shows only what was said");
+
+    // Not without Krea 2 prompts, nor without Advanced mode.
+    for (advanced, pictures) in [(true, false), (false, true)] {
+        (llm.roleplay.advanced, llm.roleplay.pictures) = (advanced, pictures);
+        say(&mut llm, &mut settings, "draw me a fox");
+        assert!(!asked(&llm).1.iter().any(|t| t.contains("app note")));
+        answer(&mut llm, &mut settings, "Fine.");
+    }
 }
 
 /// It writes them only while the user has that switched on: until then it's
@@ -644,7 +676,7 @@ fn the_real_model_writes_prompts_for_pictures() {
             {
                 wrong.push(format!("{said:?} → a poor prompt: {text}"));
             }
-            if m.text.trim().is_empty() || m.text.contains("App note") {
+            if m.text.trim().is_empty() || m.text.to_lowercase().contains("app note") {
                 wrong.push(format!("{said:?} → said {:?}", m.text));
             }
         }
