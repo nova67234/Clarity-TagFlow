@@ -407,20 +407,20 @@ fn a_rounded_time_is_still_the_same_file() {
     let pc = Pc::new(true);
     let to = pc.drive("D").join(FOLDER);
     sync(&pc.home, &to, None, &Progress::default()).unwrap();
-    let at = |secs: f64| SystemTime::UNIX_EPOCH + Duration::from_secs_f64(secs);
-    let copied = |mine: f64, theirs: f64| {
-        for (dir, time) in [(&pc.home, mine), (&to, theirs)] {
+    let copied = |mine: u64, theirs: u64| {
+        for (dir, nanos) in [(&pc.home, mine), (&to, theirs)] {
             let file = fs::OpenOptions::new().write(true).open(dir.join("tools/ai_chat.json")).unwrap();
-            file.set_modified(at(time)).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos)).unwrap();
         }
         let progress = Progress::default();
         sync(&pc.home, &to, None, &progress).unwrap();
         progress.copied.load(Relaxed) > 0
     };
-    assert!(!copied(1_700_000_001.234_567, 1_700_000_002.0));
-    assert!(!copied(1_700_000_001.234_567, 1_700_000_001.23));
-    assert!(copied(1_700_000_001.234_567, 1_700_000_001.345_678));
-    assert!(copied(1_700_000_001.234_567, 1_700_000_004.0));
+    let mine = 1_700_000_001_234_567_800;
+    assert!(!copied(mine, 1_700_000_002_000_000_000), "to 2 seconds");
+    assert!(!copied(mine, 1_700_000_001_230_000_000), "to 10 ms");
+    assert!(copied(mine, 1_700_000_001_345_678_900));
+    assert!(copied(mine, 1_700_000_004_000_000_000));
 }
 
 #[test]
