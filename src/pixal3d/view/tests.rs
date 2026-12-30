@@ -291,6 +291,35 @@ fn half_a_setup_is_not_one() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Whatever Pixal3D's programs keep is under its own folder, the temporary
+/// files as well; and what the setup clears away is only what it's done with.
+#[test]
+fn it_keeps_to_its_own_folder() {
+    use super::super::{clear_leftovers, own_folders};
+    let base = std::env::temp_dir().join(format!("ctf_pixal3d_own_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let folders = own_folders(&base);
+    let of = |name: &str| folders.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} isn't set")).1.clone();
+    for name in [
+        "HF_HOME", "HF_HUB_CACHE", "HF_MODULES_CACHE", "HF_XET_CACHE", "TORCH_HOME", "PIP_CACHE_DIR", "MPLCONFIGDIR",
+        "CUDA_CACHE_PATH", "TRITON_CACHE_DIR", "XDG_CACHE_HOME", "TMP", "TEMP", "TMPDIR",
+    ] {
+        let folder = of(name);
+        assert!(folder.starts_with(&base) && folder != base, "{name} is {folder:?}");
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    assert_eq!(of("PYTHONNOUSERSITE"), Path::new("1"));
+    for name in ["PYTHONPATH", "PYTHONHOME"] {
+        assert_eq!(of(name), Path::new(""));
+    }
+    let model = of("HF_HUB_CACHE").join("model.safetensors");
+    std::fs::write(&model, "").unwrap();
+    clear_leftovers(&base);
+    assert!(model.exists() && of("TORCH_HOME").exists());
+    assert!(!of("PIP_CACHE_DIR").exists() && !of("TMP").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// MoGe's newest version doesn't fit the rest of Pixal3D's list, so the setup
 /// asks for the one that does — once, and leaves the other lines alone.
 #[test]

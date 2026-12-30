@@ -79,6 +79,9 @@ pub struct Settings {
     pub similar_model: crate::similar::Pick,
     #[serde(skip)]
     pub similar_downloads: crate::similar::Downloads,
+    /// Advanced settings' "Save location", while its page is open.
+    #[serde(skip)]
+    pub save_place: crate::save_place::view::Page,
     /// Recognise extended image formats (AVIF / HEIC / RAW) that rely on heavy C-library
     /// decoders. Off by default. Only has an effect when the app was *built* with
     /// the matching support compiled in (the `avif` / `heic` cargo features);
@@ -364,6 +367,7 @@ impl Default for Settings {
             advanced_tools: false,
             similar_model: crate::similar::Pick::default(),
             similar_downloads: crate::similar::Downloads::default(),
+            save_place: Default::default(),
             enable_extended_formats: false,
             last_ai_model: "Select AI...".to_string(),
             tag_manager: Default::default(),
@@ -514,7 +518,9 @@ pub fn show(
                         settings,
                         SettingsTab::General,
                         "General",
-                        TabDot::None,
+                        // (Advanced settings are on it, and there the app's
+                        // files move.)
+                        crate::save_place::tab_dot(),
                     );
                     tab_button(
                         ui,
@@ -565,7 +571,7 @@ pub fn show(
                 ui.vertical(|ui| {
                     let (title, subtitle) = match settings.tab {
                         SettingsTab::General => ("General", "Workspace behaviour, thumbnails, video playback, and file safety."),
-                        SettingsTab::Advanced => ("Advanced settings", "Extra tools for videos and for finding images."),
+                        SettingsTab::Advanced => ("Advanced settings", "Extra tools for videos and images, and where your files are saved."),
                         SettingsTab::Appearance => ("Appearance", "Layout mode, interface scale, colour themes, and chat readability."),
                         SettingsTab::AiModel => ("AI Model", "Local chat & vision models, work assistant, and neural voice."),
                         SettingsTab::AiTraining => ("AI Training", "Train Krea 2 LoRAs with live quality previews and Link auto-VRAM."),
@@ -762,7 +768,8 @@ fn general_tab(ui: &mut egui::Ui, settings: &mut Settings) {
     // switch.
     card(ui, |ui| {
         let state = if settings.advanced_tools { "On" } else { "Off" };
-        if nav_row(ui, "Advanced settings", "Extra tools: videos into images, similar images, and more.", state).clicked() {
+        let about = crate::save_place::note().unwrap_or("Extra tools, and where your files are saved.");
+        if nav_row(ui, "Advanced settings", about, state).clicked() {
             settings.tab = SettingsTab::Advanced;
         }
     });
@@ -835,6 +842,7 @@ fn advanced_tab(ui: &mut egui::Ui, settings: &mut Settings) {
             );
         }
     });
+    crate::save_place::view::show(ui, &mut settings.save_place, on);
     ui.add_enabled_ui(on, |ui| {
         section(ui, "Model for similar images", |ui| {
             for (i, pick) in similar::Pick::ALL.into_iter().enumerate() {

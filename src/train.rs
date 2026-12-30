@@ -2934,6 +2934,7 @@ pub fn close_dialog(ctx: &egui::Context, train: &mut TrainState) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     } else if stay_open {
         train.close_asked = false;
+        crate::save_place::stay();
     }
 }
 

@@ -1042,7 +1042,9 @@ impl LinkState {
         // Not while an update is being installed: the background copy would
         // hold the program open.
         let to_background =
-            s.mode == LinkMode::Host && s.background && self.host.is_some() && !background::installing();
+            s.mode == LinkMode::Host && s.background && self.host.is_some() && !background::installing()
+                // (Nor while the app's files change place.)
+                && !crate::save_place::restarting();
         // Files offered while the app was open can't be answered any more.
         self.files.set_quiet(true);
         for offer in self.files.pending() {

@@ -184,7 +184,7 @@ fn setup_controls(ui: &mut egui::Ui, state: &mut Pixal3DState, installed: Instal
     });
     if installed == Installed::NoExporter {
         ui.add_space(6.0);
-        let why = "nvdiffrast saves the finished model. Installing it needs the CUDA Toolkit and the MSVC Build Tools.";
+        let why = "nvdiffrast, which saves the finished model, is missing. Run the setup again to add it.";
         ui.add(egui::Label::new(RichText::new(why).font(medium(11.5)).color(MUTED())).wrap());
     }
     ui.add_space(12.0);

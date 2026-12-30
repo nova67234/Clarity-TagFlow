@@ -1044,7 +1044,7 @@ fn form_sections(ui: &mut egui::Ui, state: &mut DownloaderState, enabled: bool) 
                                 .max_rect(stat)
                                 .layout(egui::Layout::top_down(egui::Align::Center)),
                         );
-                        status_stat(&mut child, state.running, &state.status, state.progress, stat.height());
+                        status_stat(&mut child, Way::Down, state.running, &state.status, state.progress, stat.height());
                     });
                     ui.add_space(8.0);
 }
@@ -1187,11 +1187,26 @@ fn source_selector(ui: &mut egui::Ui, state: &mut DownloaderState) {
     });
 }
 
+/// Which way files go, and the arrow with them: down to this PC, or up to
+/// another place (Settings → Advanced settings, moving the app's files).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Way {
+    Down,
+    Up,
+}
+
 /// The compact run-status block (Options card, right edge): the download glyph
 /// (spinner ring while running, green check once done), the status word
 /// ("Idle" / "Downloading" / …), and the live percentage during/after a run.
 /// `avail_h` is the reserved region's height, used to centre the stack in it.
-fn status_stat(ui: &mut egui::Ui, running: bool, status: &str, progress: (u32, u32), avail_h: f32) {
+pub(crate) fn status_stat(
+    ui: &mut egui::Ui,
+    way: Way,
+    running: bool,
+    status: &str,
+    progress: (u32, u32),
+    avail_h: f32,
+) {
     let frac = if progress.1 > 0 {
         (progress.0 as f32 / progress.1 as f32).clamp(0.0, 1.0)
     } else {
@@ -1208,7 +1223,7 @@ fn status_stat(ui: &mut egui::Ui, running: bool, status: &str, progress: (u32, u
     }
     ui.add_space(((avail_h - h) / 2.0).max(0.0));
     ui.spacing_mut().item_spacing.y = 2.0;
-    download_indicator(ui, running, status == "Done");
+    transfer_indicator(ui, way, 20.0, running, status == "Done");
     if !status.is_empty() {
         ui.label(egui::RichText::new(status).color(MUTED()).size(10.5));
     }
@@ -1224,8 +1239,9 @@ fn status_stat(ui: &mut egui::Ui, running: bool, status: &str, progress: (u32, u
 /// the muted arrow; after a successful run it's a green check-circle. The ring
 /// is a rotating arc (a spinner), so it reads as "working" even at 0% — the
 /// exact progress is the percentage label beside it.
-fn download_indicator(ui: &mut egui::Ui, running: bool, done: bool) {
-    let size = 20.0;
+pub(crate) fn transfer_indicator(ui: &mut egui::Ui, way: Way, size: f32, running: bool, done: bool) {
+    // (The line grows with the glyph.)
+    let line = size / 10.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let painter = ui.painter().clone();
     let center = rect.center();
@@ -1241,10 +1257,13 @@ fn download_indicator(ui: &mut egui::Ui, running: bool, done: bool) {
     }
 
     if running {
-        let radius = size * 0.5 - 1.0;
+        let radius = (size - line) * 0.5;
         let t = ui.input(|i| i.time) as f32;
         // Faint full ring underneath, then a brighter rotating arc on top.
-        painter.circle_stroke(center, radius, egui::Stroke::new(2.0_f32, ACCENT1().gamma_multiply(0.25)));
+        // (Drawn as a line too: a circle's outline lies around its radius.)
+        let ring = (0..64).map(|i| center + radius * egui::Vec2::angled(i as f32 / 64.0 * std::f32::consts::TAU));
+        let faint = egui::Stroke::new(line, ACCENT1().gamma_multiply(0.25));
+        painter.add(egui::Shape::closed_line(ring.collect(), faint));
         let start = (t * 3.0) % std::f32::consts::TAU;
         let sweep = std::f32::consts::PI * 0.6;
         let pts: Vec<egui::Pos2> = (0..=24)
@@ -1253,7 +1272,7 @@ fn download_indicator(ui: &mut egui::Ui, running: bool, done: bool) {
                 center + radius * egui::vec2(a.cos(), a.sin())
             })
             .collect();
-        painter.add(egui::Shape::line(pts, egui::Stroke::new(2.0_f32, ACCENT1())));
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(line, ACCENT1())));
         ui.ctx().request_repaint(); // keep the spinner animating
     }
 
@@ -1261,9 +1280,11 @@ fn download_indicator(ui: &mut egui::Ui, running: bool, done: bool) {
     let tint = if running { ACCENT1() } else { MUTED() };
     let icon = size * 0.6;
     let icon_rect = egui::Rect::from_center_size(center, egui::vec2(icon, icon));
-    egui::Image::new(egui::include_image!("../icons/Arrow Downward Alt.svg"))
-        .tint(tint)
-        .paint_at(ui, icon_rect);
+    let mut arrow = egui::Image::new(egui::include_image!("../icons/Arrow Downward Alt.svg")).tint(tint);
+    if way == Way::Up {
+        arrow = arrow.rotate(std::f32::consts::PI, egui::Vec2::splat(0.5));
+    }
+    arrow.paint_at(ui, icon_rect);
 }
 
 /// The API status as a small capsule chip: "● Online" on a FIELD well.

@@ -166,6 +166,9 @@ mod scene3d;
 mod raw_preview;
 mod research;
 mod right_details;
+// Where the app's files are saved (Settings → Advanced settings): moving them
+// to another drive.
+mod save_place;
 mod scan;
 mod sd_metadata;
 mod secret;
@@ -186,7 +189,13 @@ mod video; // embedded VLC playback (real backend only under --features vlc)
 mod zoom; // zoom + pan for the centre image viewer
 
 fn main() -> eframe::Result {
-    // First thing, before anything can fail: crash reports + stderr log into
+    // Before anything opens a file: the app's folder may be on its way to
+    // another drive, or on one that isn't plugged in (see src/save_place.rs).
+    if save_place::at_start() {
+        return Ok(());
+    }
+
+    // First thing, before anything else can fail: crash reports + stderr log into
     // %APPDATA%\Clarity TagFlow\crash reports (see src/crash.rs).
     crash::install();
 
@@ -237,6 +246,7 @@ fn main() -> eframe::Result {
 
             let mut app = ViewerApp::default();
             app.link.set_ctx(cc.egui_ctx.clone());
+            save_place::resume(&cc.egui_ctx);
             // Restore saved settings (if any) from eframe's persistent storage.
             if let Some(storage) = cc.storage
                 && let Some(saved) = eframe::get_value::<settings::Settings>(storage, settings::STORAGE_KEY) {
@@ -286,6 +296,7 @@ fn main() -> eframe::Result {
     // Link: jobs another PC still has running here finish before the app
     // exits (the window is already gone; its background copy has taken over).
     link::finish_handover();
+    save_place::restart_if_asked();
     result
 }
 

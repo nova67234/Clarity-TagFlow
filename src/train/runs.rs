@@ -534,6 +534,18 @@ pub fn tidy_orphans() -> usize {
 
 /// Bytes free on the drive `path` is (or will be) on.
 pub fn free_space(path: &Path) -> Option<u64> {
+    drive_of(path).map(|d| d.free)
+}
+
+/// A drive, as far as saving to it goes.
+pub struct Drive {
+    pub free: u64,
+    /// Its file system is FAT32, which holds no file of 4 GB or more.
+    pub fat32: bool,
+}
+
+/// The drive `path` is (or will be) on.
+pub fn drive_of(path: &Path) -> Option<Drive> {
     let mut there = path;
     while !there.exists() {
         there = there.parent()?;
@@ -550,7 +562,11 @@ pub fn free_space(path: &Path) -> Option<u64> {
         .iter()
         .filter(|d| abs.starts_with(d.mount_point()))
         .max_by_key(|d| d.mount_point().as_os_str().len())
-        .map(|d| d.available_space())
+        .map(|d| Drive {
+            free: d.available_space(),
+            // (Linux calls it by its driver.)
+            fat32: ["FAT32", "vfat", "msdos"].iter().any(|n| d.file_system().eq_ignore_ascii_case(n)),
+        })
 }
 
 /// An error saying so when `path`'s drive has less than `need` bytes free.

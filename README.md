@@ -22,6 +22,7 @@ Browse and tag thousands of images, auto-tag them with built-in AI models, read 
 - **Video to images** — with *Settings → General → Advanced settings* on, *Find Issues* can save **every frame** of a video, or of every video in a folder, as JPG or PNG. Uses `ffmpeg`, downloaded the first time if you don't have it.
 - **Find similar images** — the same switch adds a button to the picture on show, in the viewer and in the Gallery, that finds the ones in the folder most like it. Runs on your PC, offline once its model is downloaded (via fastembed). Two models to pick from on the same page: **CLIP** (352 MB) goes by what's in a picture, **DINOv2** (347 MB) by how it looks. Or use **both** together, for slightly better matches that take longer to find the first time in a folder.
 - **See how an image was made** — the same switch gives the pictures in Text to Image an info button: the picture turns into a see-through card with its prompt, model, LoRAs and settings, and **Remake image** makes it again with a new seed.
+- **Save location** — the same page moves everything the app keeps (AI models, ComfyUI, Pixal3D, chats, pictures, settings) to a folder on another drive, and saves it there from then on. It copies while you go on using the app, finishes with a restart, and only deletes the old files once the new ones work.
 
 ### 🖼️ Viewing
 - **Fast viewer** — zoom, pan, crop, copy-to-clipboard (browser-paste friendly).
@@ -67,7 +68,7 @@ Grab the latest version from the **[Releases page](https://github.com/nova67234/
 - **Just run it** — no Java, no Python, no runtimes to install.
 - 🎬 **Video playback** (Windows): uses your installed [VLC](https://www.videolan.org/); the app offers an install link if it's missing.
 - 🏋️ **LoRA training**: a graphics card with **12 GB of VRAM or more** (or a paired Link PC that has one) and roughly **40 GB of free disk** for the trainer and the Krea 2 models, which *Set up* downloads for you.
-- 🤖 **Image generation & Pixal3D**: need an **NVIDIA GPU**. The built-in *Setup Requirements* button downloads everything else automatically (Pixal3D additionally needs the CUDA Toolkit + MSVC Build Tools to compile its GPU plugin once).
+- 🤖 **Image generation & Pixal3D**: need an **NVIDIA GPU**. The built-in *Setup Requirements* button downloads everything else automatically.
 
 ---
 

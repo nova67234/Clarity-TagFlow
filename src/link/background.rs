@@ -140,9 +140,14 @@ fn program() -> Option<PathBuf> {
 
 /// Start the background host (the app is closing with background hosting on).
 pub(crate) fn spawn() -> Result<(), String> {
+    start_on_its_own(&[FLAG]).map_err(|e| format!("Couldn't start the background host: {e}"))
+}
+
+/// Start this program once more, to stay when this one is gone.
+pub(crate) fn start_on_its_own(args: &[&str]) -> Result<(), String> {
     let exe = program().ok_or("Couldn't find the program")?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.arg(FLAG)
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -152,7 +157,7 @@ pub(crate) fn spawn() -> Result<(), String> {
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        // Outlive the app even when a launcher started it inside a job that
+        // Outlive the app even when it's inside a job (a launcher's, say) that
         // ends with it; a job that doesn't allow leaving refuses the flag, so
         // then it's tried without.
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
@@ -168,7 +173,7 @@ pub(crate) fn spawn() -> Result<(), String> {
         // doesn't take the host with it.
         cmd.process_group(0);
     }
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Couldn't start the background host: {e}"))
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]

@@ -8,14 +8,14 @@
 //!
 //! Backend status: fully wired. "Setup Requirements" provisions a self-contained
 //! runtime (standalone Python + cu128 PyTorch + prebuilt CUDA-kernel wheels +
-//! nvdiffrast + the vendored o_voxel GLB exporter) and downloads all model weights
-//! from public sources — no Hugging Face login needed (DINOv3 comes from the open
-//! camenduru mirror; the gated RMBG-2.0 is swapped for ZhengPeng7/BiRefNet).
+//! the vendored o_voxel GLB exporter) and downloads all model weights from public
+//! sources — no Hugging Face login needed (DINOv3 comes from the open camenduru
+//! mirror; the gated RMBG-2.0 is swapped for ZhengPeng7/BiRefNet). Everything it
+//! puts on the PC is in its own folder, `tools/pixal3d` ([`own_folders`]).
 //! Generate runs real inference and writes a PNG-textured GLB, shown in the centre
 //! viewer (src/scene3d.rs), through a runner of our own ([`RUNNER_PY`]): Pixal3D's
-//! command line has no flags for most of the settings. Requires an NVIDIA GPU +
-//! CUDA Toolkit + MSVC (the latter two only for nvdiffrast's first-use compile, as
-//! with NATTEN).
+//! command line has no flags for most of the settings. Requires an NVIDIA GPU;
+//! nothing is compiled, so no CUDA Toolkit or MSVC.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -189,13 +189,50 @@ fn site_packages(base: &Path) -> PathBuf {
     }
 }
 
+/// Where Pixal3D's programs keep what they download or put aside, all of it
+/// under `base`: left alone they'd use folders all over the user's own
+/// (`.cache`, `.triton`, pip's, the temp folder). The packages of a Python the
+/// user has are kept out of it the same way.
+fn own_folders(base: &Path) -> Vec<(&'static str, PathBuf)> {
+    let cache = base.join("cache");
+    let hf = cache.join("huggingface");
+    let tmp = base.join("tmp");
+    vec![
+        ("HF_HUB_CACHE", hf.join("hub")),
+        ("HF_MODULES_CACHE", hf.join("modules")),
+        ("HF_XET_CACHE", hf.join("xet")),
+        ("HF_HOME", hf),
+        ("TORCH_HOME", cache.join("torch")),
+        ("PIP_CACHE_DIR", cache.join("pip")),
+        ("MPLCONFIGDIR", cache.join("matplotlib")),
+        ("CUDA_CACHE_PATH", cache.join("cuda")),
+        ("TRITON_CACHE_DIR", cache.join("triton")),
+        ("XDG_CACHE_HOME", cache),
+        ("TMP", tmp.clone()),
+        ("TEMP", tmp.clone()),
+        ("TMPDIR", tmp),
+        ("PYTHONNOUSERSITE", "1".into()),
+        // (Set to nothing is the same to Python as not set.)
+        ("PYTHONPATH", PathBuf::new()),
+        ("PYTHONHOME", PathBuf::new()),
+    ]
+}
+
+/// Remove what the setup only needed while it ran: pip's copies of what is
+/// installed by now, and temporary files.
+fn clear_leftovers(base: &Path) {
+    let _ = std::fs::remove_dir_all(base.join("cache").join("pip"));
+    let _ = std::fs::remove_dir_all(base.join("tmp"));
+}
+
 /// How far the setup got.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Installed {
     /// Not run yet, or it stopped before it was through.
     No,
-    /// All but nvdiffrast, which has to be compiled: a run would do all its
-    /// work and then have nothing to save the model with.
+    /// All but nvdiffrast (older versions of the app had to compile it, which
+    /// mostly failed): a run would do all its work and then have nothing to
+    /// save the model with.
     NoExporter,
     Yes,
 }
@@ -264,8 +301,7 @@ import inference
 
 exporter = getattr(inference.o_voxel, "postprocess", None)
 if exporter is None:
-    sys.exit("ERROR: the GLB exporter is missing (nvdiffrast): run Setup Requirements again. "
-             "It needs the CUDA Toolkit and the MSVC Build Tools.")
+    sys.exit("ERROR: the GLB exporter is missing (nvdiffrast): run Setup Requirements again.")
 to_glb = exporter.to_glb
 
 
@@ -275,6 +311,11 @@ def sized(*args, **kwargs):
 
 
 exporter.to_glb = sized
+
+# The depth model moved there; where Pixal3D looks for it there's nothing left.
+load_moge = inference.load_moge_model
+inference.load_moge_model = lambda device="cuda", *_, **__: load_moge(device, "microsoft/moge-2-vitl")
+
 inference.run_inference(
     image_path=a.image, output_path=a.output, seed=a.seed, model_path=a.model_path,
     low_vram=a.low_vram, resolution=a.resolution,
@@ -410,29 +451,41 @@ fn pin_moge(requirements: &str) -> Option<String> {
     Some(pinned.collect::<Vec<_>>().join("\n") + "\n")
 }
 
-/// Prebuilt Pixal3D CUDA-kernel wheels (cumesh, o_voxel, drtk, flex_gemm) from
-/// PozzettiAndrea/cuda-wheels — the set the official ComfyUI installer uses,
-/// matched to Python 3.12 + torch 2.8 + cu128. Prebuilt = no local CUDA compile.
-/// `%2B` is the URL-encoded `+` local-version separator.
-fn cuda_kernel_wheels() -> [&'static str; 4] {
-    let plat = if cfg!(windows) { "win_amd64" } else { "linux_x86_64" };
-    // Leak the formatted URLs to get `'static` strs (called once per setup run).
-    let url = |pkg: &str, file: &str| -> &'static str {
-        Box::leak(
-            format!("https://github.com/PozzettiAndrea/cuda-wheels/releases/download/{pkg}-latest/{file}")
-                .into_boxed_str(),
-        )
+/// A wheel of PozzettiAndrea/cuda-wheels — where the official ComfyUI installer
+/// gets its own — matched to Python 3.12 + torch 2.8 + cu128. Prebuilt = no local
+/// CUDA compile. `%2B` is the URL-encoded `+` local-version separator.
+fn cuda_wheel(package: &str, version: &str) -> String {
+    let platform = match package {
+        _ if cfg!(windows) => "win_amd64",
+        "cumesh_vb" => "manylinux_2_35_x86_64",
+        _ => "manylinux_2_34_x86_64.manylinux_2_35_x86_64",
     };
+    format!(
+        "https://github.com/PozzettiAndrea/cuda-wheels/releases/download/{package}-latest/\
+         {package}-{version}%2Bcu128torch2.8-cp312-cp312-{platform}.whl"
+    )
+}
+
+/// What Pixal3D can't do without: its CUDA kernels (cumesh, o_voxel, drtk,
+/// flex_gemm), and nvdiffrast, which its GLB exporter draws with.
+fn cuda_kernel_wheels() -> [String; 5] {
     [
-        url("flex_gemm_ap", &format!("flex_gemm_ap-1.0.0%2Bcu128torch2.8-cp312-cp312-{plat}.whl")),
-        url("cumesh_vb", &format!("cumesh_vb-1.0%2Bcu128torch2.8-cp312-cp312-{plat}.whl")),
-        url("o_voxel_vb_ap", &format!("o_voxel_vb_ap-0.0.1%2Bcu128torch2.8-cp312-cp312-{plat}.whl")),
-        url("drtk", &format!("drtk-0.1.0%2Bcu128torch2.8-cp312-cp312-{plat}.whl")),
+        cuda_wheel("flex_gemm_ap", "1.0.0"),
+        cuda_wheel("cumesh_vb", "1.0"),
+        cuda_wheel("o_voxel_vb_ap", "0.0.1"),
+        cuda_wheel("drtk", "0.1.0"),
+        cuda_wheel("nvdiffrast", "0.4.0"),
     ]
 }
 
+/// NATTEN, for the NAF upsampler (finer picture features; [`NAF_PATCH_PY`]
+/// does without).
+fn natten_wheel() -> String {
+    cuda_wheel("natten", "0.21.6")
+}
+
 /// Python patch: make the NAF upsampler fall back to the low-res projection when
-/// NATTEN is unavailable (no Windows NATTEN wheel exists), so inference runs.
+/// NATTEN is unavailable (its wheel didn't install), so inference runs.
 /// Run as `python patch_naf.py <image_conditioned_proj.py>`. Idempotent.
 const NAF_PATCH_PY: &str = r#"import io, sys
 f = sys.argv[1]
@@ -487,9 +540,8 @@ pub(crate) fn py_tarball_url() -> String {
 }
 
 /// Spawn the real setup pipeline on a background thread, streaming every line of
-/// output to the panel log. Bootstrap steps (Python, source) are fatal; the
-/// GPU-dependent pip steps are best-effort (logged, but don't abort) since they
-/// need the user's NVIDIA GPU + CUDA Toolkit.
+/// output to the panel log. Bootstrap steps (Python, source) are fatal; a pip
+/// step that fails is logged and the rest still run, so one run shows every error.
 fn start_setup(state: &mut Pixal3DState, ctx: &egui::Context) {
     let (tx, rx) = mpsc::channel();
     state.rx = Some(rx);
@@ -518,6 +570,8 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
         return false;
     }
     send(format!("== Install dir: {}", base.display()));
+    // (Left by a setup that was cut short.)
+    clear_leftovers(&base);
 
     // Step 1 — standalone Python (fatal if it fails).
     let py = python_in(&base);
@@ -563,7 +617,7 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
     }
 
     // Patch the NAF upsampler to fall back to low-res features when NATTEN is
-    // unavailable (no Windows NATTEN wheel), so inference runs without it.
+    // unavailable, so inference runs without it.
     send("== Patching NAF for no-NATTEN fallback".into());
     let patch_py = base.join("patch_naf.py");
     let icp = base
@@ -601,18 +655,14 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
     let src = src.to_string_lossy().to_string();
 
     // Steps 3–6 — pip installs (best-effort: log failures, keep going so the user
-    // sees every error in one run). These need an NVIDIA GPU + CUDA Toolkit.
-    // `required` steps mark the run failed; "optional" GPU-kernel steps only warn
-    // (they need a system CUDA Toolkit + compiler we can't bundle), so the core
-    // install + weights still report success.
+    // sees every error in one run). `required` steps mark the run failed; the
+    // others only warn: Pixal3D runs without them.
     let mut core_ok = true;
     let mut step = |label: &str, args: &[&str], env: &[(&str, &str)], required: bool| {
         send(format!("== {label}"));
-        // Required steps are plain pip downloads — retry through dropped
-        // connections (pip's wheel cache makes a retry cheap). The optional
-        // GPU-kernel steps compile from source, where failure means a missing
-        // toolchain that retrying can't fix and each attempt takes minutes.
-        let attempts = if required { 3 } else { 1 };
+        // They're all downloads: retry through dropped connections (pip's
+        // wheel cache makes a retry cheap).
+        let attempts = 3;
         let mut ok = false;
         for attempt in 1..=attempts {
             if run_streamed(tx, ctx, &base, &py, args, env) {
@@ -653,12 +703,18 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
     step("[4/6] Installing extra deps (einops)", &["-m", "pip", "install", "einops"], &[], true);
     step("[5/6] Installing utils3d", &["-m", "pip", "install", UTILS3D_WHL], &[], true);
 
-    // Prebuilt Pixal3D CUDA kernels (cumesh, o_voxel, drtk, flex_gemm). `--no-deps`
-    // so pip doesn't try to swap the pinned cu128 torch for a PyPI build.
+    // Pixal3D's prebuilt CUDA kernels and nvdiffrast. `--no-deps` so pip doesn't
+    // try to swap the pinned cu128 torch for a PyPI build.
     let wheels = cuda_kernel_wheels();
     let mut wheel_args: Vec<&str> = vec!["-m", "pip", "install", "--no-deps"];
-    wheel_args.extend_from_slice(&wheels);
-    step("[5/6] Installing Pixal3D CUDA kernels", &wheel_args, &[], true);
+    wheel_args.extend(wheels.iter().map(String::as_str));
+    step("[5/6] Installing Pixal3D CUDA kernels and nvdiffrast", &wheel_args, &[], true);
+    step(
+        "[5/6] Installing NATTEN (finer detail from the picture)",
+        &["-m", "pip", "install", "--no-deps", &natten_wheel()],
+        &[],
+        false,
+    );
 
     // Triton — the kernels' triton path needs it. Windows uses the triton-windows
     // build; Linux uses upstream triton.
@@ -673,36 +729,13 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
     }
 
     // GLB export needs o_voxel.postprocess (TRELLIS.2's texture-baking GLB
-    // exporter), which the prebuilt o_voxel *kernel* wheel doesn't ship, plus
-    // nvdiffrast (its differentiable rasterizer). nvdiffrast isn't on PyPI; its
-    // build needs `--no-build-isolation` to see the installed torch, and it
-    // JIT-compiles a CUDA plugin on first use (needs the CUDA Toolkit + MSVC,
-    // like NATTEN), so it's best-effort. `--no-deps` keeps pip from swapping the
-    // pinned cu128 torch. Without these, generation runs but fails at the final
-    // "Extracting GLB" step.
-    step(
-        "[5/6] Installing nvdiffrast (GLB export — compiles on first use, needs CUDA Toolkit + MSVC)",
-        &[
-            "-m", "pip", "install", "--no-deps", "--no-build-isolation",
-            "https://github.com/NVlabs/nvdiffrast/archive/refs/heads/main.zip",
-        ],
-        &[],
-        false,
-    );
+    // exporter), which the prebuilt o_voxel *kernel* wheel doesn't ship. Without
+    // it, generation runs but fails at the final "Extracting GLB" step.
     send("== Adding o_voxel.postprocess (the GLB exporter) to the kernel package".into());
     if let Err(e) = vendor_o_voxel_postprocess(&base, tx, ctx) {
         send(format!("WARNING: could not add o_voxel.postprocess: {e}"));
     }
 
-    // NATTEN compiles from source (CUDA Toolkit + MSVC) — best-effort, and only
-    // needed if a neighborhood-attention backend is selected (we use sdpa).
-    step("[5/6] Installing build tools (cmake, ninja)", &["-m", "pip", "install", "cmake", "ninja"], &[], false);
-    step(
-        "[5/6] Installing NATTEN (compiles — needs CUDA Toolkit + MSVC)",
-        &["-m", "pip", "install", "natten==0.21.0", "--no-build-isolation"],
-        &[],
-        false,
-    );
     step("[6/6] Installing huggingface_hub", &["-m", "pip", "install", "huggingface_hub"], &[], true);
     let dl = format!(
         "from huggingface_hub import snapshot_download; \
@@ -723,7 +756,8 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
     }
 
     if core_ok {
-        send("== Core install + weights complete. (NATTEN, if it failed, needs the CUDA Toolkit + MSVC Build Tools.)".into());
+        clear_leftovers(&base);
+        send("== Install + weights complete.".into());
         let _ = tx.send(RunnerMsg::Status("Requirements installed".into()));
     } else {
         send("== Setup failed — see the errors above.".into());
@@ -733,6 +767,7 @@ fn run_setup(tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context) -> bool {
 }
 
 /// Run a command in `cwd`, streaming stdout+stderr line-by-line to the log.
+/// What it downloads or puts aside stays in Pixal3D's folder ([`own_folders`]).
 /// Returns true on a zero exit status.
 fn run_streamed(
     tx: &mpsc::Sender<RunnerMsg>,
@@ -755,9 +790,10 @@ fn run_streamed(
 
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(cwd).stdout(Stdio::piped()).stderr(Stdio::piped());
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
+    let base = base_dir();
+    // (A temp folder that isn't there is passed over for another.)
+    let _ = std::fs::create_dir_all(base.join("tmp"));
+    cmd.envs(own_folders(&base)).envs(env.iter().copied());
     hide_window(&mut cmd);
     kill_on_parent_exit(&mut cmd);
 
@@ -860,7 +896,7 @@ fn vendor_o_voxel_postprocess(base: &Path, tx: &mpsc::Sender<RunnerMsg>, ctx: &e
     download(PP_URL, &pkg.join("postprocess.py"), tx, ctx)?;
 
     // Rewrite __init__.py so `import o_voxel` also imports postprocess. Guard that
-    // import: a missing/uncompilable nvdiffrast must not break the (working)
+    // import: a missing nvdiffrast must not break the (working)
     // sampling stages — it then fails later at to_glb with a clear nvdiffrast
     // error instead of crashing the whole run at `import o_voxel`.
     let init_body = "from . import (\n    convert,\n    io,\n    serialize,\n)\n\
