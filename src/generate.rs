@@ -3844,7 +3844,7 @@ fn add_menu(ui: &mut egui::Ui, state: &mut GenerateState) {
             // (Not for a model that samples without one: MiniMax H3 and
             // LTX-2.3 read the prompt alone.)
             let reads_it = state.family != GenFamily::MiniMax && state.model != GenModel::Ltx2Distilled;
-            let row = egui::Button::image_and_text(nicon, RichText::new(nlabel).size(12.0)).frame(false);
+            let row = egui::Button::image_and_text(nicon, RichText::new(nlabel).color(TEXT()).size(12.0)).frame(false);
             if ui
                 .add_enabled(reads_it, row)
                 .on_disabled_hover_text("This model doesn't read a negative prompt")
@@ -3860,7 +3860,7 @@ fn add_menu(ui: &mut egui::Ui, state: &mut GenerateState) {
                 let cicon = egui::Image::new(egui::include_image!("../icons/close.svg"))
                     .fit_to_exact_size(egui::vec2(16.0, 16.0))
                     .tint(icon_tint(TEXT()));
-                if ui.add(egui::Button::image_and_text(cicon, RichText::new("Clear imported workflow").size(12.0)).frame(false)).clicked() {
+                if ui.add(egui::Button::image_and_text(cicon, RichText::new("Clear imported workflow").color(TEXT()).size(12.0)).frame(false)).clicked() {
                     state.imported_workflow = None;
                     state.nodes_status = None;
                     ui.close();

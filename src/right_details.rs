@@ -1181,7 +1181,7 @@ pub fn show(
                                                     egui::Image::new(switch_icon)
                                                         .fit_to_exact_size(egui::vec2(16.0, 16.0))
                                                         .tint(TEXT()),
-                                                    egui::RichText::new(to).font(bold(13.0)),
+                                                    egui::RichText::new(to).font(bold(13.0)).color(TEXT()),
                                                 )
                                                 .frame(false);
                                                 if ui

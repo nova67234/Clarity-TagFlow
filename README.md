@@ -8,7 +8,44 @@ Browse and tag thousands of images, auto-tag them with built-in AI models, read 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-blue)
 
-<!-- Drop a screenshot here: ![Clarity TagFlow](docs/screenshot.png) -->
+![Clarity TagFlow: the image viewer with its tags and details](docs/showcase/01-clarity-tagflow.webp)
+
+---
+
+## 📸 See it in action
+
+Click a picture to see it bigger.
+
+<table>
+<tr>
+<td width="50%"><a href="docs/showcase/02-auto-tagging.webp"><img src="docs/showcase/02-auto-tagging.webp" alt="AI tags for a picture in the Tag Manager"></a></td>
+<td width="50%"><a href="docs/showcase/03-gallery.webp"><img src="docs/showcase/03-gallery.webp" alt="The gallery"></a></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/showcase/04-similar-images.webp"><img src="docs/showcase/04-similar-images.webp" alt="Finding similar images"></a></td>
+<td width="50%"><a href="docs/showcase/05-text-to-image.webp"><img src="docs/showcase/05-text-to-image.webp" alt="Making a picture from a prompt"></a></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/showcase/06-how-it-was-made.webp"><img src="docs/showcase/06-how-it-was-made.webp" alt="The card that shows how an image was made"></a></td>
+<td width="50%"><a href="docs/showcase/07-ai-chat.webp"><img src="docs/showcase/07-ai-chat.webp" alt="The AI chat looking at a picture"></a></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/showcase/08-work-assistant.webp"><img src="docs/showcase/08-work-assistant.webp" alt="The work assistant making a picture"></a></td>
+<td width="50%"><a href="docs/showcase/09-role-play.webp"><img src="docs/showcase/09-role-play.webp" alt="Role play with a character"></a></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/showcase/10-memory.webp"><img src="docs/showcase/10-memory.webp" alt="The memory map"></a></td>
+<td width="50%"><a href="docs/showcase/11-lora-training.webp"><img src="docs/showcase/11-lora-training.webp" alt="Training a LoRA"></a></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/showcase/13-find-issues.webp"><img src="docs/showcase/13-find-issues.webp" alt="Finding broken images and duplicates"></a></td>
+<td width="50%"><a href="docs/showcase/14-background-removal.webp"><img src="docs/showcase/14-background-removal.webp" alt="Removing a background"></a></td>
+</tr>
+<tr>
+<td width="50%"><a href="docs/showcase/15-link.webp"><img src="docs/showcase/15-link.webp" alt="Link: two PCs sharing models and a graphics card"></a></td>
+<td width="50%"><a href="docs/showcase/12-themes.webp"><img src="docs/showcase/12-themes.webp" alt="The six themes"></a></td>
+</tr>
+</table>
 
 ---
 
@@ -29,7 +66,7 @@ Browse and tag thousands of images, auto-tag them with built-in AI models, read 
 - **Gallery layout** with quick search and a detail popup.
 - **Wide format support** — JPG, PNG, WebP, **AVIF, HEIC, HDR**, and camera RAW (**DNG, ARW, CR2, NEF**) with proper color handling.
 - **Video playback** via your system's VLC (Windows), with thumbnails.
-- **Five themes** — Dark, Light, frosted **Glass**, animated **Space**, and **Aurora**. The glass themes can have a moving **black hole** behind them, drawn by your graphics card. Full CJK + color-emoji rendering.
+- **Six themes** — Dark, Light, frosted **Glass**, **Liquid Glass**, animated **Space**, and **Aurora**. The glass themes can have a moving **black hole** behind them, drawn by your graphics card. Full CJK + color-emoji rendering.
 
 ### 🤖 AI tools
 - **Image generation** — Flux (schnell/dev) and **Z-Image Turbo** with LoRA support, driven by a self-installing ComfyUI backend. Click *Setup Requirements* and it downloads everything.
