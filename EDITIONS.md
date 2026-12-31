@@ -9,7 +9,7 @@
 - 🏎️ **Native speed** — compiled to a single native binary; no JVM, no warm-up.
 - 🪶 **Lean & light** — lower memory use and a fast, instant startup.
 - 📦 **One file, zero setup** — ships as a standalone executable; no Java runtime to install.
-- 🎨 **Modern UI** — five themes including frosted-**Glass**, animated **Space**, and **Aurora**.
+- 🎨 **Modern UI** — six themes including frosted **Glass**, **Liquid Glass**, animated **Space**, and **Aurora**.
 - 🧩 **Built-in AI** — ONNX models run in-process; one click downloads everything (no Hugging Face login needed).
 
 ---
@@ -21,7 +21,7 @@
 | 🏷️ AI auto-tagging (PixAI · JoyTag · WD14 family) | ✅ | ✅ |
 | 🖼️ Image viewer — zoom / pan / crop / copy | ✅ | ✅ |
 | ⭐ Favorites & tag editing | ✅ | ✅ |
-| ⬇️ Gelbooru downloader (tags + blacklist) | ✅ | ✅ |
+| ⬇️ Gelbooru downloader (tags + blacklist) | ✅ | ✅ *(plus Pexels, Pixabay, Safebooru, Danbooru and Wallhaven)* |
 | 🔎 Civitai resource-info panel | ✅ | ✅ *(improved — parses model data more reliably than the Java version)* |
 | 📝 Stable Diffusion metadata reader | ✅ | ✅ |
 | 🔐 Encrypted credentials (DPAPI at rest) | — | ✅ |
@@ -36,32 +36,27 @@
 | 🎬 In-app video playback (VLC) + thumbnails | ✅ | ✅ |
 | 🧪 Extended formats — AVIF · HEIC · RAW (DNG/ARW/CR2/NEF) · HDR | — | ✅ |
 | 🌈 Color-emoji & CJK / symbol font rendering | — | ✅ |
-| 🎨 Themes (Dark · Light · Glass · Space · Aurora) | — | ✅ |
-| 🤖 **LLM captioning** | ✅ | 🚧 *Coming soon* |
-| 🪄 **Image generation** (Flux · Z-Image Turbo + LoRA) | ✅ | ✅ *(self-installing ComfyUI backend)* |
+| 🎨 Themes (Dark · Light · Glass · Liquid Glass · Space · Aurora) | — | ✅ |
+| 🤖 **LLM captioning** | ✅ | ✅ *(ask the AI chat, or do a whole training folder in AI Training; built into the Windows download)* |
+| 💬 **AI chat** — Gemma, Qwen and DeepSeek on your own PC, with a work assistant, role play, memory and voice | — | ✅ *(built into the Windows download; through Link on Linux and Mac)* |
+| 🔗 **Link** — use another PC's AI models and graphics card, and send files between the two | — | ✅ *(Settings → Link)* |
+| 📡 FTP / FTPS — browse and tag images on a remote server | — | ✅ *(Settings → FTP / FTPS)* |
+| 🪄 **Image generation** (Flux · Z-Image Turbo + LoRA) | ✅ | ✅ *(plus Krea 2, SDXL and Anima; self-installing ComfyUI backend)* |
+| 🎬 **Video generation** (LTX · Wan · MiniMax H3) | — | ✅ *(same backend)* |
 | 🏋️ **LoRA training** (Krea 2 · Z-Image experimental) — live previews, checkpoints, continue a run, Link hand-off | — | ✅ *(Settings → AI Training)* |
 | 🎭 **Role play, Advanced mode** — the character changes app settings when asked, writes Krea 2 prompts once you turn that on, and can look after your regular memories if you let it | — | ✅ *(AI Settings → Role play)* |
 
-> ✅ available · 🚧 planned · ❌ not present · — not applicable / N-A
-
----
-
-## 🚧 On the Rust Roadmap
-
-These are in the Java edition today and are **coming to the Rust edition** in a future update:
-
-- 🤖 **LLM captioning** — natural-language descriptions of your images.
-
-Everything else above already ships in the Rust edition — including in-app image generation (Flux & Z-Image Turbo). 🎉
+> ✅ available · ❌ not present · — not applicable / N-A
 
 ---
 
 ## 🖥️ Requirements
 
-- **Windows / Linux** for the full feature set. 🪟🐧
-- 🟢 **No extra runtime to install** — the Windows download bundles the Microsoft Visual C++ runtime DLLs right alongside the app, so there's nothing to install: unzip and run. *(This is separate from the build tools below.)*
-- 🧊 **Pixal3D** (image → 3D) needs an **NVIDIA GPU**, plus the **CUDA Toolkit + MSVC Build Tools** — these are a *compiler* (used once to build nvdiffrast's GPU plugin), not the same as the VC++ runtime. Its *Setup Requirements* button downloads everything else automatically, with **no Hugging Face login required**.
-- 🍎 macOS builds run the core app; the NVIDIA-only 3D features are compiled out.
+- 🪟 **Windows** has every feature. 🐧 **Linux** has most of them: the built-in AI chat and video playback are missing, and the chat works there through Link.
+- 🪄 **Image and video generation** needs an **NVIDIA** card, or on Windows a recent **AMD Radeon** (RX 7000 / 9000 series and the newest built-in ones).
+- 🟢 **No extra runtime to install** — the Windows download bundles the Microsoft Visual C++ runtime DLLs right alongside the app, so there's nothing to install: unzip and run.
+- 🧊 **Pixal3D** (image → 3D) needs an **NVIDIA GPU**. Its *Setup Requirements* button downloads everything else automatically, with **no Hugging Face login required** and nothing to compile.
+- 🍎 **macOS** builds run the core app: no image, video or 3D generation and no LoRA training. The AI chat works through Link.
 
 ---
 
