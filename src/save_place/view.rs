@@ -212,11 +212,12 @@ pub(super) fn size(bytes: u64) -> String {
 }
 
 /// What's in the app's folder. (Elsewhere than on Windows the settings are kept
-/// in another one, and a Mac makes no pictures.)
+/// in another one, and a Mac has the pictures it had another PC make, not what
+/// makes them.)
 const WHAT: &str = if cfg!(windows) {
     "The AI models, ComfyUI, Pixal3D, your chats, pictures and settings."
 } else if cfg!(target_os = "macos") {
-    "The AI models and your chats."
+    "The AI models, your chats and pictures."
 } else {
     "The AI models, ComfyUI, Pixal3D, your chats and pictures."
 };

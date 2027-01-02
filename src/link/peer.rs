@@ -50,6 +50,11 @@ pub(crate) struct Services {
     pub video: bool,
     pub files: bool,
     pub training: bool,
+    /// 3D models from pictures (Pixal3D).
+    pub models_3d: bool,
+    /// Takes LoRAs to generate with. (A host from before this doesn't say so,
+    /// and can't.)
+    pub loras: bool,
 }
 
 /// What a host tells a receiver about itself.
@@ -75,6 +80,8 @@ pub(crate) struct HostInfo {
     pub vram_free_gb: f32,
     /// Whether the host already has the Krea 2 LoRA trainer + weights set up.
     pub training_ready: bool,
+    /// Whether the host has Pixal3D set up.
+    pub ready_3d: bool,
 }
 
 /// One file of a call.
@@ -132,12 +139,34 @@ pub(crate) enum CallEvent {
 pub(crate) enum BlobSrc {
     File { name: String, path: PathBuf },
     Bytes { name: String, data: Vec<u8> },
+    /// A file whose going is watched (`sent`: its bytes gone so far) and that
+    /// can be called off (`stop`).
+    Watched { name: String, path: PathBuf, sent: Arc<AtomicU64>, stop: Arc<AtomicBool> },
+}
+
+/// A [`BlobSrc::Watched`]'s file, as it's read.
+struct WatchedFile {
+    file: std::fs::File,
+    sent: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+}
+
+impl std::io::Read for WatchedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(Ordering::SeqCst) {
+            // (Not "interrupted": a read is tried again after that.)
+            return Err(std::io::Error::other("stopped"));
+        }
+        let n = self.file.read(buf)?;
+        self.sent.fetch_add(n as u64, Ordering::SeqCst);
+        Ok(n)
+    }
 }
 
 impl BlobSrc {
     fn meta(&self) -> Result<BlobMeta, String> {
         Ok(match self {
-            BlobSrc::File { name, path } => BlobMeta {
+            BlobSrc::File { name, path } | BlobSrc::Watched { name, path, .. } => BlobMeta {
                 name: name.clone(),
                 size: std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len(),
             },
@@ -271,6 +300,8 @@ impl Peer {
                 BlobSrc::File { path, .. } => std::fs::File::open(&path)
                     .and_then(|mut f| self.writer.data(id, &mut f, meta.size, &stop)),
                 BlobSrc::Bytes { data, .. } => self.writer.data(id, &mut data.as_slice(), meta.size, &stop),
+                BlobSrc::Watched { path, sent, stop: off, .. } => std::fs::File::open(&path)
+                    .and_then(|file| self.writer.data(id, &mut WatchedFile { file, sent, stop: off }, meta.size, &stop)),
             };
             if let Err(e) = sent {
                 // Turned down part-way (its reply says why), or failed here:

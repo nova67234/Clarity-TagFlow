@@ -1,5 +1,4 @@
-//! Interactive 3D GLB viewer for the centre panel (Pixal3D output), Linux/Windows
-//! only (compiled out on macOS alongside Pixal3D itself).
+//! Interactive 3D GLB viewer for the centre panel (Pixal3D output).
 //!
 //! Renders a loaded `.glb` model with PBR materials + lighting into eframe's
 //! existing glow (OpenGL) context, inside an egui paint callback. Drag to orbit,
@@ -229,7 +228,15 @@ impl Scene3D {
         let callback = egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
-                inner.lock().unwrap().render(painter.gl().clone(), &info);
+                let mut inner = inner.lock().unwrap_or_else(|e| e.into_inner());
+                // `three-d` panics where a driver won't take one of its
+                // shaders: that says so here instead of closing the app.
+                let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    inner.render(painter.gl().clone(), &info);
+                }));
+                if drawn.is_err() {
+                    inner.gave_up();
+                }
             })),
         };
         ui.painter().add(callback);
@@ -279,6 +286,14 @@ fn spawn_loader(path: PathBuf, ctx: egui::Context) -> Receiver<Result<CpuModel, 
 }
 
 impl Inner {
+    /// After a panic while drawing: no model, and why. A new load tries again.
+    fn gave_up(&mut self) {
+        self.pending_cpu = None;
+        self.has_model = false;
+        self.gpu = None;
+        self.upload_err = Some("3D viewer unavailable on this GPU".to_string());
+    }
+
     fn render(&mut self, gl: Arc<glow::Context>, info: &egui::PaintCallbackInfo) {
         // Lazily build the three-d context + lights from the live glow context.
         if self.gpu.is_none() {

@@ -1,6 +1,6 @@
 [package]
 name = "Clarity_TagFlow"
-version = "6.2.22"
+version = "6.2.23"
 edition = "2024"
 license = "MIT"
 
@@ -156,11 +156,15 @@ clipboard-win = "5.4"
 # via an egui paint callback. three-d 0.19 pins glow 0.17 + egui_glow 0.34 — the
 # same versions eframe 0.34 uses — so the GL context type unifies. GLB/glTF
 # loading lives in three-d-asset (gltf feature); png/jpeg decode embedded
-# textures. Linux/Windows only, matching Pixal3D (NVIDIA-only, compiled out on
-# macOS), so mac builds don't pull this in.
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-three-d = { version = "0.19", default-features = false }
-three-d-asset = { version = "0.10", default-features = false, features = ["gltf", "png", "jpeg"] }
+# textures. On a Mac too, where Pixal3D runs on a PC connected through Link.
+[dependencies.three-d]
+version = "0.19"
+default-features = false
+
+[dependencies.three-d-asset]
+version = "0.10"
+default-features = false
+features = ["gltf", "png", "jpeg"]
 
 # Optimize llama.cpp's Rust shim even in dev (the C++ itself is always a
 # cmake Release build); mainly this keeps token streaming snappy in dev runs.

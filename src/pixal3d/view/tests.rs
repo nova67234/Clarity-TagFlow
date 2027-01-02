@@ -262,6 +262,46 @@ fn it_says_when_setup_is_needed() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// On a Link host the view is as ready as that PC is; and a computer that
+/// can't run it, with no host, says how to get one.
+#[test]
+fn it_runs_on_a_link_host() {
+    use super::super::remote::PLACE_FOR_TEST;
+    let path = picture("host", 40, 30);
+    let mut rig = view(640.0, Installed::No, Some(&path));
+    let host = |ready| Some(Place::Host { name: "STUDIO".into(), ready });
+
+    PLACE_FOR_TEST.set(host(true));
+    rig.idle();
+    text(&rig, "Ready");
+    click_text(&mut rig, "Generate 3D");
+    assert_eq!(RUNS_FOR_TEST.with_borrow(Vec::len), 1);
+    rig.state.state.show_setup = true;
+    rig.idle();
+    text(&rig, "Runs on STUDIO");
+    assert!(!shown(&rig, "Setup Requirements"));
+
+    PLACE_FOR_TEST.set(host(false));
+    rig.state.state.show_setup = false;
+    rig.idle();
+    text(&rig, "Setup needed");
+    click_text(&mut rig, "Generate 3D");
+    assert_eq!(RUNS_FOR_TEST.with_borrow(Vec::len), 1, "nothing runs there yet");
+    text(&rig, "Runs on STUDIO");
+
+    PLACE_FOR_TEST.set(Some(Place::Nowhere("Connect to a PC.".into())));
+    rig.state.state.show_setup = false;
+    rig.idle();
+    text(&rig, NO_PC);
+    click_text(&mut rig, "Generate 3D");
+    text(&rig, "Connect to a PC.");
+    click_text(&mut rig, "Open Link settings");
+    assert!(crate::settings::tab_asked_for(&rig.ctx) == Some(crate::settings::SettingsTab::Link));
+    assert!(!rig.state.state.show_setup);
+    PLACE_FOR_TEST.set(None);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 /// The setup is through once each of its parts is there, whatever else is:
 /// one that stopped half way isn't "Ready".
 #[test]

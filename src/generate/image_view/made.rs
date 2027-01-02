@@ -93,6 +93,10 @@ fn own_job(family: GenFamily, graph: &Value) -> Option<GenJob> {
         })
         .collect();
     loras.sort_by_key(|(id, ..)| *id);
+    // (The picture whose depth it followed isn't named: the map it came to
+    // is, and making it again uses that.)
+    let depth = depth_control::of_graph(nodes);
+    let map = depth.as_ref().and_then(|depth| depth.picture.file_name()).map(|name| name.to_string_lossy().into_owned());
 
     let job = GenJob {
         model,
@@ -113,11 +117,17 @@ fn own_job(family: GenFamily, graph: &Value) -> Option<GenJob> {
         i2v: false,
         src_image: None,
         end_image: None,
+        depth,
         imported_workflow: None,
         out_dir: None,
         remote: false,
     };
-    (build_workflow(&job, None, None) == *graph).then_some(job)
+    // (ComfyUI adds to a node that loads a picture which one that was.)
+    let mut asked = graph.clone();
+    for node in asked.as_object_mut()?.values_mut().filter_map(Value::as_object_mut) {
+        node.remove("is_changed");
+    }
+    (build_workflow(&job, map.as_deref(), None) == asked).then_some(job)
 }
 
 /// The job that runs a picture's own graph again: for one the app didn't
@@ -142,6 +152,7 @@ fn imported_job(family: GenFamily, meta: &crate::sd_metadata::DroppedMeta, graph
         i2v: false,
         src_image: None,
         end_image: None,
+        depth: None,
         imported_workflow: Some(graph),
         out_dir: None,
         remote: false,
@@ -175,6 +186,8 @@ fn read(path: &Path, family: GenFamily) -> Option<Made> {
         .map(|(file, strength)| format!("{} at {}", ckpt_display_name(file), (strength * 100.0).round() / 100.0))
         .collect();
     fact(if loras.len() == 1 { "LoRA" } else { "LoRAs" }, Some(loras.join("\n")));
+    let depth = graph.as_ref().and_then(Value::as_object).and_then(depth_control::of_graph);
+    fact("Depth", depth.map(|depth| format!("Followed a picture's, at {}", (depth.strength * 100.0).round() / 100.0)));
     fact("Size", meta.width.zip(meta.height).map(|(w, h)| format!("{w} × {h}")));
     fact("Steps", meta.steps.map(|n| n.to_string()));
     // (Flux samples at 1 and is guided by a node of its own: the job knows.)
@@ -192,12 +205,23 @@ fn read(path: &Path, family: GenFamily) -> Option<Made> {
 
 /// Whether `job` could run now, or what it's missing.
 fn can_remake(state: &GenerateState, job: &GenJob) -> Result<(), String> {
+    if let Some(depth) = &job.depth {
+        if !depth.picture.is_file() {
+            return Err("The depth map it followed isn't on this PC.".into());
+        }
+        if let (depth_control::Ready::No(why), Some(_)) = (depth_control::ready(state), &state.remote_host) {
+            return Err(why);
+        }
+    }
     if let Some(host) = &state.remote_host {
         if job.imported_workflow.is_some() {
             return Err(format!("It was made with an imported workflow, and {host} can't run those."));
         }
         return remote_has(state, host, job.model, job.checkpoint.as_deref())
             .map_err(|why| if why.ends_with('…') { why } else { why + "." });
+    }
+    if !crate::link::runs_here() {
+        return Err(crate::link::missing(state.family.make()));
     }
     if !is_installed() {
         return Err("Text to Image isn't set up on this PC yet.".into());
@@ -206,6 +230,9 @@ fn can_remake(state: &GenerateState, job: &GenJob) -> Result<(), String> {
         Some(graph) => imported_missing_models(graph, &comfy_base().join("ComfyUI")),
         None => missing_files(job.model, job.checkpoint.as_deref()),
     };
+    if job.depth.as_ref().is_some_and(|depth| depth_control::missing(depth).is_some()) {
+        missing.push(depth_control::CONTROL.to_string());
+    }
     if !job.loras.is_empty() {
         let here = scan_loras();
         missing.extend(job.loras.iter().map(|(file, _)| file.clone()).filter(|file| !here.contains(file)));
@@ -431,6 +458,7 @@ mod tests {
             i2v: false,
             src_image: None,
             end_image: None,
+            depth: None,
             imported_workflow: None,
             out_dir: None,
             remote: false,
@@ -459,6 +487,43 @@ mod tests {
         GenModel::AnimaBase,
         GenModel::Krea2Turbo,
     ];
+
+    /// A picture that followed another's depth gives back the map it was made
+    /// with, wherever that was; the sampler's model is the one that follows
+    /// it, after the LoRAs.
+    #[test]
+    fn a_picture_gives_back_the_depth_it_followed() {
+        let map = "clarity_depth_00112233aabbccdd.png";
+        let depth = depth_control::Depth { picture: depth_control::sent_map(map), strength: 0.8, is_map: true };
+        let krea = GenJob { depth: Some(depth.clone()), guidance: 1.0, ..job(GenModel::Krea2Turbo) };
+        let graph = build_workflow(&krea, Some(map), None);
+        let from = |node: &str, input: &str| graph[node]["inputs"][input].clone();
+        assert_eq!(from("8", "model"), serde_json::json!(["21", 0]));
+        assert_eq!(from("21", "model"), serde_json::json!(["101", 0]));
+        assert_eq!((from("21", "image"), from("20", "image")), (serde_json::json!(["20", 0]), map.into()));
+        assert_eq!(from("21", "control_name"), depth_control::CONTROL);
+
+        // (As ComfyUI writes it in the file.)
+        let mut kept = graph.clone();
+        kept["20"]["is_changed"] = serde_json::json!(["13411eb8ece3be13"]);
+        let made = read(&picture("followed.png", &krea, &kept), GenFamily::Krea2).unwrap();
+        assert!(made.facts.contains(&("Depth", "Followed a picture's, at 0.8".to_string())), "{:?}", made.facts);
+        let again = made.job.unwrap();
+        assert_eq!((again.depth.as_ref(), &again.imported_workflow), (Some(&depth), &None));
+        assert_eq!(build_workflow(&again, Some(map), None), graph);
+
+        // Without its map it can't be made again, and says so.
+        let state = GenerateState::new(GenFamily::Krea2);
+        assert_eq!(can_remake(&state, &again), Err("The depth map it followed isn't on this PC.".into()));
+
+        // One that followed nothing has none of it.
+        let plain = job(GenModel::Krea2Turbo);
+        let graph = build_workflow(&plain, None, None);
+        assert!(graph.get("20").is_none() && graph["8"]["inputs"]["model"] == serde_json::json!(["101", 0]));
+        // A name that would leave ComfyUI's folder isn't followed.
+        let out = build_workflow(&krea, Some("../../secret.png"), None);
+        assert!(depth_control::of_graph(out.as_object().unwrap()).is_none());
+    }
 
     /// The job read back from each of the app's workflows builds the same
     /// one again, and names the model variant it was for.

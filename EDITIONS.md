@@ -42,6 +42,7 @@
 | 🔗 **Link** — use another PC's AI models and graphics card, and send files between the two | — | ✅ *(Settings → Link)* |
 | 📡 FTP / FTPS — browse and tag images on a remote server | — | ✅ *(Settings → FTP / FTPS)* |
 | 🪄 **Image generation** (Flux · Z-Image Turbo + LoRA) | ✅ | ✅ *(plus Krea 2, SDXL and Anima; self-installing ComfyUI backend)* |
+| 🧍 **Depth control** — Krea 2 follows a picture's pose, shapes and camera angle | — | ✅ *(Depth bar in Text to Image)* |
 | 🎬 **Video generation** (LTX · Wan · MiniMax H3) | — | ✅ *(same backend)* |
 | 🏋️ **LoRA training** (Krea 2 · Z-Image experimental) — live previews, checkpoints, continue a run, Link hand-off | — | ✅ *(Settings → AI Training)* |
 | 🎭 **Role play, Advanced mode** — the character changes app settings when asked, writes Krea 2 prompts once you turn that on, and can look after your regular memories if you let it | — | ✅ *(AI Settings → Role play)* |
@@ -56,7 +57,7 @@
 - 🪄 **Image and video generation** needs an **NVIDIA** card, or on Windows a recent **AMD Radeon** (RX 7000 / 9000 series and the newest built-in ones).
 - 🟢 **No extra runtime to install** — the Windows download bundles the Microsoft Visual C++ runtime DLLs right alongside the app, so there's nothing to install: unzip and run.
 - 🧊 **Pixal3D** (image → 3D) needs an **NVIDIA GPU**. Its *Setup Requirements* button downloads everything else automatically, with **no Hugging Face login required** and nothing to compile.
-- 🍎 **macOS** builds run the core app: no image, video or 3D generation and no LoRA training. The AI chat works through Link.
+- 🍎 **macOS** builds run the core app. Images, videos, 3D models, LoRA training and the AI chat work through Link, on a PC that has the card for it.
 
 ---
 

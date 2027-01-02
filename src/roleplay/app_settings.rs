@@ -407,6 +407,7 @@ static ENTRIES: &[Entry] = &[
     switch!("Link", "link_chat", "Link: AI chat", Ask, "the chat runs on the paired PC", a => a.settings.link.use_chat),
     switch!("Link", "link_images", "Link: image and video generation", Ask, "made on the paired PC", a => a.settings.link.use_gen),
     switch!("Link", "link_training", "Link: AI training", Ask, "trained on the paired PC", a => a.settings.link.use_training),
+    switch!("Link", "link_pixal", "Link: 3D models", Ask, "made on the paired PC", a => a.settings.link.use_3d),
     fact!("Link", "link", "Link", "Settings → Link", a => {
         let link = &a.settings.link;
         match link.mode {
@@ -419,6 +420,8 @@ static ENTRIES: &[Entry] = &[
                     (link.share_video, "video"),
                     (link.share_files, "files"),
                     (link.share_training, "training"),
+                    (link.share_3d, "3D models"),
+                    (link.share_loras, "LoRA uploads"),
                 ]
                 .into_iter()
                 .filter_map(|(on, what)| on.then_some(what))
@@ -928,7 +931,7 @@ mod tests {
         let mut rig = Rig::new();
         assert!(rig.plan("confirm_delete", "off").unwrap().ask);
         assert!(!rig.plan("confirm_delete", "on").unwrap().ask);
-        for key in ["memory", "web_research", "link_chat", "link_images", "link_training"] {
+        for key in ["memory", "web_research", "link_chat", "link_images", "link_training", "link_pixal"] {
             assert!(rig.plan(key, "on").unwrap().ask && rig.plan(key, "off").unwrap().ask, "{key}");
         }
         assert!(!rig.plan("theme", "light").unwrap().ask);

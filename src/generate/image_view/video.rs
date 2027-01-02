@@ -66,7 +66,8 @@ pub(super) fn frames_bar(ui: &mut egui::Ui, state: &mut GenerateState, current: 
     let takes_last = takes_last_frame(state.family, state.checkpoint.as_deref());
     for (frame, rect) in [(Frame::First, first), (Frame::Last, last)] {
         if frame == Frame::Last && !takes_last {
-            unavailable(ui, rect, state.family);
+            let tip = "Wan 2.2 5B starts from a picture but can't end on one. A Wan 14B model picked from the Model list takes both";
+            unavailable(ui, rect, frame.caption(), "Not for this model", tip);
             continue;
         }
         let id = egui::Id::new(("t2v_frame", state.family.title(), frame.caption()));
@@ -107,7 +108,7 @@ pub(super) fn frames_bar(ui: &mut egui::Ui, state: &mut GenerateState, current: 
                 if crate::settings::dropdown_option(ui, "Choose a picture…", None, None, false).clicked() {
                     // (Closed first: the file dialog holds this frame up.)
                     ui.close();
-                    if let Some(path) = pick_picture() {
+                    if let Some(path) = pick_picture(&FRAME_EXTS) {
                         *frame.of(state) = Some(path);
                     }
                 }
@@ -119,40 +120,15 @@ pub(super) fn frames_bar(ui: &mut egui::Ui, state: &mut GenerateState, current: 
     }
 }
 
-/// The last frame's half for a model that can't end on a picture: it says
-/// so, and why is on its hover.
-fn unavailable(ui: &mut egui::Ui, rect: egui::Rect, family: GenFamily) {
-    let resp = ui.interact(rect, egui::Id::new(("t2v_no_last", family.title())), egui::Sense::hover()).on_hover_text(
-        "Wan 2.2 5B starts from a picture but can't end on one. A Wan 14B model picked from the Model list takes both",
-    );
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, false, "Last frame: not for this model"));
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let ink = faint().gamma_multiply(0.7);
-    let left = rect.left() + 14.0;
-    let (caption, text, caption_h, text_h) = ui.fonts_mut(|f| {
-        (
-            f.layout_no_wrap(Frame::Last.caption().to_string(), semibold(10.5), ink),
-            f.layout_no_wrap("Not for this model".to_string(), semibold(13.0), ink),
-            f.row_height(&semibold(10.5)),
-            f.row_height(&semibold(13.0)),
-        )
-    });
-    let top = rect.center().y - (caption_h + text_h) / 2.0;
-    ui.painter().galley(egui::pos2(left, top), caption, ink);
-    ui.painter().galley(egui::pos2(left, top + caption_h), text, ink);
-}
-
-/// Ask for a picture on disk.
+/// Ask for a picture on disk, of one of these kinds.
 #[cfg(not(test))]
-fn pick_picture() -> Option<PathBuf> {
-    rfd::FileDialog::new().add_filter("Pictures", &FRAME_EXTS).pick_file()
+pub(super) fn pick_picture(kinds: &[&str]) -> Option<PathBuf> {
+    rfd::FileDialog::new().add_filter("Pictures", kinds).pick_file()
 }
 
 /// (A test has no file dialog: it sets out what would have been picked.)
 #[cfg(test)]
-fn pick_picture() -> Option<PathBuf> {
+pub(super) fn pick_picture(_kinds: &[&str]) -> Option<PathBuf> {
     PICKED_FOR_TEST.take()
 }
 

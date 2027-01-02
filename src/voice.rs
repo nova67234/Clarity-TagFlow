@@ -68,8 +68,6 @@ pub(crate) const ROCM_SDK: [&str; 4] = [
 ];
 /// The whole PyTorch set for Text to Image's ComfyUI (src/generate.rs), which
 /// needs torchvision too — all three from the one ROCm build.
-// (Text to Image is not in the macOS build.)
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) const ROCM_TORCH_COMFY: [&str; 3] = [
     "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torch-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
     "https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/torchaudio-2.9.1%2Brocm7.2.1-cp312-cp312-win_amd64.whl",
@@ -608,8 +606,6 @@ fn rocm_supported(name: &str) -> bool {
 
 /// The Radeon AMD's PyTorch is the build for on this PC: a supported one, on
 /// Windows, with no NVIDIA card beside it. (Asks WMI: off the UI thread.)
-// (Text to Image is not in the macOS build.)
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn rocm_card() -> Option<String> {
     match pick_build(&detect_adapters(), cfg!(windows), cfg!(target_os = "macos")) {
         (Build::Rocm, card) => card,

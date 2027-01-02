@@ -8,9 +8,9 @@
 //! ComfyUI server launch + the generation workflow/API are wired next.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use eframe::egui;
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText};
@@ -18,7 +18,12 @@ use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText};
 use crate::slider::PillSlider;
 use crate::theme::*;
 
+mod depth_control;
 mod image_view;
+mod lora_upload;
+#[cfg(test)]
+pub(crate) use lora_upload::{lora_bytes, room_in, send as send_lora, take_in};
+pub(crate) use lora_upload::{remote_lora_room, remote_take_lora};
 
 const GREEN: Color32 = Color32::from_rgb(46, 160, 67);
 const RED: Color32 = Color32::from_rgb(220, 70, 70);
@@ -210,6 +215,10 @@ impl GenFamily {
     /// the video-only UI controls and the run loop's output handling.
     fn is_video(self) -> bool {
         matches!(self, GenFamily::Ltx | GenFamily::Wan | GenFamily::MiniMax)
+    }
+    /// What it makes, to Link.
+    fn make(self) -> crate::link::Make {
+        if self.is_video() { crate::link::Make::Video } else { crate::link::Make::Images }
     }
     /// The video families, in the order the header's dropdown lists them.
     const VIDEO: [GenFamily; 3] = [GenFamily::Ltx, GenFamily::Wan, GenFamily::MiniMax];
@@ -472,6 +481,9 @@ const DEFAULT_FPS: i32 = 24;
 /// One LoRA found in ComfyUI's `models/loras/` dir, with its selection + weight.
 struct LoraEntry {
     file: String,
+    /// It's only on this computer, while everything is made on a Link host: it
+    /// has to be uploaded there first ([`lora_upload`]).
+    here: bool,
     selected: bool,
     strength: f32,
     /// Which model family this LoRA was trained for (sniffed from its header).
@@ -493,6 +505,13 @@ struct LoraEntry {
     anim: Option<AnimFrames>,
     /// The cached GIF failed to decode — stop asking [`ANIM_CACHE`].
     anim_missing: bool,
+}
+
+impl LoraEntry {
+    /// Where its preview is kept: with this computer's own, or the host's.
+    fn thumbs(&self) -> PathBuf {
+        if self.here { local_lora_thumbs_dir() } else { lora_thumbs_dir() }
+    }
 }
 
 /// One full checkpoint found in ComfyUI's `models/checkpoints/` dir, with its
@@ -1675,6 +1694,10 @@ pub struct GenerateState {
     /// take one (see [`takes_last_frame`]).
     first_frame: Option<PathBuf>,
     last_frame: Option<PathBuf>,
+    /// Krea 2: the picture whose depth the new one follows (see
+    /// [`depth_control`]), and how closely.
+    depth_picture: Option<PathBuf>,
+    depth_strength: f32,
     /// Z-Image: the reference square-edge size (px) the aspect tiles scale to, so
     /// one "Size" slider resizes every ratio at once. Unused by other families.
     size: i32,
@@ -1719,7 +1742,6 @@ impl Default for GenerateState {
 impl GenerateState {
     /// Put `prompt` in the prompt box, in place of what's there: a Krea 2
     /// prompt taken over from the AI chat (the button under it).
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // no Text to Image there
     pub fn set_prompt(&mut self, prompt: String) {
         self.prompt = prompt;
     }
@@ -1744,6 +1766,7 @@ impl GenerateState {
         match self.remote_host.as_ref().map(|host| remote_ready(self, host)) {
             Some(Err(why)) => return Err(why),
             Some(Ok(())) => {}
+            None if !crate::link::runs_here() => return Err(crate::link::missing(self.family.make())),
             None if !is_installed() => {
                 return Err("Text to Image isn't set up yet — open it and run its setup first.".to_string());
             }
@@ -1889,6 +1912,8 @@ impl GenerateState {
             fps: DEFAULT_FPS,
             first_frame: None,
             last_frame: None,
+            depth_picture: None,
+            depth_strength: depth_control::STRENGTH,
             size: DEFAULT_SIZE,
             lora_refresh_spin: None,
             prompt_rect: None,
@@ -1989,72 +2014,66 @@ fn scan_loras() -> Vec<String> {
     v
 }
 
-/// Re-scan the loras dir, preserving selection + weight of files still present.
+/// The LoRAs to list: a host's `theirs`, then those of this computer's `own`
+/// it hasn't got (true: only here).
+fn with_own(theirs: &[(String, LoraBase)], own: Vec<String>) -> Vec<(String, Option<LoraBase>, bool)> {
+    let theirs_too = |file: &String| theirs.iter().any(|(f, _)| f.eq_ignore_ascii_case(file));
+    let own = own.into_iter().filter(|f| !theirs_too(f)).map(|f| (f, None, true));
+    theirs.iter().map(|(f, base)| (f.clone(), Some(*base), false)).chain(own).collect()
+}
+
+/// Re-scan the loras dir, preserving selection + weight of files still present
+/// (the Link host's, while one makes everything, and this computer's own
+/// after them).
 /// New files get their base model sniffed on a worker thread (header reads
 /// froze the first open when done inline) — until the result lands they list as
 /// compatible with a pending flag. Also kicks off the background
 /// Civitai-thumbnail fetch for any file without a cached preview.
 fn refresh_loras(state: &mut GenerateState, ctx: &egui::Context) {
-    if let Some(cat) = state.remote_catalog.clone() {
-        state.loras = cat
-            .loras
-            .iter()
-            .map(|(f, base)| {
-                let prev = state.loras.iter().find(|l| l.file == *f);
-                LoraEntry {
-                    selected: prev.map(|l| l.selected).unwrap_or(false),
-                    strength: prev.map(|l| l.strength).unwrap_or(DEFAULT_STRENGTH),
-                    base: *base,
-                    sniffed: true,
-                    info_open: prev.map(|l| l.info_open).unwrap_or(false),
-                    info: prev.and_then(|l| l.info.clone()),
-                    thumb: prev.and_then(|l| l.thumb.clone()),
-                    thumb_missing: prev.map(|l| l.thumb_missing).unwrap_or(false),
-                    anim: prev.and_then(|l| l.anim.clone()),
-                    anim_missing: prev.map(|l| l.anim_missing).unwrap_or(false),
-                    file: f.clone(),
-                }
-            })
-            .collect();
-        spawn_remote_thumbs(false, state.loras.iter().map(|l| l.file.clone()).collect(), ctx.clone());
-        return;
-    }
-    let dir = comfy_base().join("ComfyUI").join("models").join("loras");
+    let dir = lora_upload::loras_dir();
+    let own = scan_loras();
+    let list = match &state.remote_catalog {
+        Some(cat) => with_own(&cat.loras, own),
+        None => own.into_iter().map(|f| (f, None, false)).collect(),
+    };
     let mut to_sniff: Vec<PathBuf> = Vec::new();
     {
         let cache = SNIFF_CACHE.lock().unwrap();
-        state.loras = scan_loras()
+        state.loras = list
             .into_iter()
-            .map(|f| {
-                let prev = state.loras.iter().find(|l| l.file == f);
-                let (base, sniffed) = match prev {
-                    Some(p) if p.sniffed => (p.base, true),
-                    _ => match cache.get(&dir.join(&f)) {
-                        Some(b) => (*b, true),
-                        None => {
-                            to_sniff.push(dir.join(&f));
-                            (LoraBase::Unknown, false)
-                        }
-                    },
-                };
+            .map(|(file, base, here)| {
+                let prev = state.loras.iter().find(|l| l.file == file);
+                let known = base.or_else(|| prev.filter(|p| p.sniffed).map(|p| p.base)).or_else(|| cache.get(&dir.join(&file)).copied());
+                if known.is_none() {
+                    to_sniff.push(dir.join(&file));
+                }
+                // (Uploaded since, its preview may be with the host's now.)
+                let same_place = prev.is_some_and(|l| l.here == here);
                 LoraEntry {
-                    selected: prev.map(|l| l.selected).unwrap_or(false),
+                    selected: !here && prev.map(|l| l.selected).unwrap_or(false),
                     strength: prev.map(|l| l.strength).unwrap_or(DEFAULT_STRENGTH),
-                    base,
-                    sniffed,
+                    base: known.unwrap_or(LoraBase::Unknown),
+                    sniffed: known.is_some(),
                     info_open: prev.map(|l| l.info_open).unwrap_or(false),
                     info: prev.and_then(|l| l.info.clone()),
                     thumb: prev.and_then(|l| l.thumb.clone()),
-                    thumb_missing: prev.map(|l| l.thumb_missing).unwrap_or(false),
+                    thumb_missing: same_place && prev.is_some_and(|l| l.thumb_missing),
                     anim: prev.and_then(|l| l.anim.clone()),
-                    anim_missing: prev.map(|l| l.anim_missing).unwrap_or(false),
-                    file: f,
+                    anim_missing: same_place && prev.is_some_and(|l| l.anim_missing),
+                    here,
+                    file,
                 }
             })
             .collect();
     }
     spawn_base_sniff(to_sniff, sniff_lora_base, ctx.clone());
-    spawn_lora_thumb_fetch(state.loras.iter().map(|l| l.file.clone()).collect(), ctx.clone(), false);
+    let files = |here: bool| state.loras.iter().filter(|l| l.here == here).map(|l| l.file.clone()).collect::<Vec<_>>();
+    if state.remote_catalog.is_some() {
+        spawn_remote_thumbs(false, files(false), ctx.clone());
+        spawn_lora_thumb_fetch(files(true), ctx.clone(), false);
+    } else {
+        spawn_lora_thumb_fetch(files(false), ctx.clone(), false);
+    }
 }
 
 /// Where downloaded LoRA preview thumbnails live: `<stem>.img` is the raw
@@ -2098,7 +2117,8 @@ fn spawn_lora_thumb_fetch(files: Vec<String>, ctx: egui::Context, force: bool) {
     // (Re)opening the picker un-cancels, which also lets a still-running worker
     // from a quick close/reopen resume instead of dying.
     THUMB_FETCH_CANCEL.store(false, Ordering::SeqCst);
-    let tdir = lora_thumbs_dir();
+    // (They're this computer's own files, whatever host is connected.)
+    let tdir = local_lora_thumbs_dir();
     let todo: Vec<String> = files
         .into_iter()
         .filter(|f| {
@@ -3006,7 +3026,7 @@ fn lora_delete_dialog(ctx: &egui::Context, state: &mut GenerateState) {
                             let _ = std::fs::remove_file(loras_dir.join(&file));
                             // Drop its cached thumbnail state too.
                             let stem = file.trim_end_matches(".safetensors");
-                            let tdir = lora_thumbs_dir();
+                            let tdir = local_lora_thumbs_dir();
                             let _ = std::fs::remove_file(tdir.join(format!("{stem}.img")));
                             let _ = std::fs::remove_file(tdir.join(format!("{stem}.none")));
                             let _ = std::fs::remove_file(tdir.join(format!("{stem}.gif")));
@@ -3514,7 +3534,7 @@ fn is_installed() -> bool {
     if let Some(installed) = INSTALLED_FOR_TEST.get() {
         return installed;
     }
-    comfy_base().join("ComfyUI").join("main.py").exists()
+    crate::link::runs_here() && comfy_base().join("ComfyUI").join("main.py").exists()
 }
 
 #[cfg(test)]
@@ -3898,6 +3918,7 @@ fn send_or_stop(ui: &mut egui::Ui, state: &mut GenerateState) -> SendClick {
         let ready = inst;
         let not_ready = match &remote_ready {
             Some(Err(why)) => why.clone(),
+            _ if !crate::link::runs_here() => crate::link::missing(state.family.make()),
             _ => "Run Setup Requirements first".to_string(),
         };
         let tip = if !inst { not_ready.as_str() } else { "Generate" };
@@ -4589,6 +4610,28 @@ fn start_generate(state: &mut GenerateState, ctx: &egui::Context) {
             return;
         }
     }
+    // The picture whose depth this one follows. (An imported workflow is run
+    // as it is.)
+    let depth = state.depth_picture.clone().filter(|_| state.family == GenFamily::Krea2 && state.imported_workflow.is_none());
+    if let Some(picture) = &depth {
+        let why = if !crate::archive::is_entry(picture) && !picture.is_file() {
+            Some("The Depth picture is gone — choose it again".to_string())
+        } else {
+            match depth_control::ready(state) {
+                depth_control::Ready::Yes => None,
+                depth_control::Ready::Download(_) => {
+                    Some("Depth control isn't downloaded — open Depth over the prompt box and choose Download".to_string())
+                }
+                depth_control::Ready::No(why) => Some(why),
+            }
+        };
+        if let Some(why) = why {
+            state.status = why;
+            state.status_err = true;
+            return;
+        }
+    }
+    let depth = depth.map(|picture| depth_control::Depth { picture, strength: state.depth_strength, is_map: false });
     let seed = if state.randomize_seed { random_seed() } else { state.seed };
     let job = GenJob {
         model: state.model,
@@ -4616,6 +4659,7 @@ fn start_generate(state: &mut GenerateState, ctx: &egui::Context) {
         i2v: first.is_some(),
         src_image: first,
         end_image: last,
+        depth,
         imported_workflow: state.imported_workflow.clone(),
         out_dir: None,
         remote: false,
@@ -4686,8 +4730,11 @@ fn import_dropped_file(state: &mut GenerateState, path: &Path, ctx: &egui::Conte
     };
 
     // Adopt the dropped image's runnable graph so Generate runs *its* workflow
-    // (custom nodes and all). Dropping a non-workflow image clears it.
-    state.imported_workflow.clone_from(&meta.workflow_api);
+    // (custom nodes and all). Dropping a non-workflow image clears it. (Where
+    // everything runs on a Link host there's nothing here to run it, or to
+    // install its nodes into: just the prompt and the settings are taken.)
+    let here = crate::link::runs_here();
+    state.imported_workflow = meta.workflow_api.clone().filter(|_| here);
 
     // Fill the prompt + settings (the user opted into both).
     if !meta.positive.trim().is_empty() {
@@ -4725,7 +4772,7 @@ fn import_dropped_file(state: &mut GenerateState, path: &Path, ctx: &egui::Conte
             if let Some(l) = state
                 .loras
                 .iter_mut()
-                .find(|l| l.file.trim_end_matches(".safetensors").eq_ignore_ascii_case(want))
+                .find(|l| !l.here && l.file.trim_end_matches(".safetensors").eq_ignore_ascii_case(want))
             {
                 l.selected = true;
                 l.strength = *weight;
@@ -4736,12 +4783,17 @@ fn import_dropped_file(state: &mut GenerateState, path: &Path, ctx: &egui::Conte
         state.log.push(if matched == total {
             format!("== Selected {total} LoRA(s) from the dropped image")
         } else {
-            format!("== Selected {matched}/{total} LoRA(s); the rest aren't installed in models/loras/")
+            let place = state.remote_host.as_ref().map_or("installed in models/loras/".to_string(), |host| format!("on {host}"));
+            format!("== Selected {matched}/{total} LoRA(s); the rest aren't {place}")
         });
     }
 
     ctx.request_repaint();
 
+    if !here {
+        state.nodes_status = Some("Took its prompt and settings".into());
+        return;
+    }
     let nodes = meta.custom_nodes;
     let graph = state.imported_workflow.clone();
     let civitai = meta.civitai;
@@ -5533,6 +5585,8 @@ struct GenJob {
     /// Video: the picture the clip ends on, for the models that take one
     /// (with or without a first one).
     end_image: Option<PathBuf>,
+    /// Krea 2: the picture whose depth this one follows.
+    depth: Option<depth_control::Depth>,
     /// An imported ComfyUI API graph to run verbatim (with prompt/negative/seed
     /// swapped in) instead of the built-in pipeline. `None` = built-in.
     imported_workflow: Option<String>,
@@ -5600,6 +5654,39 @@ fn run_generate(job: GenJob, tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context, 
                 H3_MIN_COMFY.0, H3_MIN_COMFY.1
             ));
             return false;
+        }
+    }
+
+    // The depth this picture follows, read before ComfyUI has the machine to
+    // itself; and the node that follows it, which a ComfyUI already running
+    // doesn't know yet.
+    let mut depth_map: Option<Vec<u8>> = None;
+    if let Some(depth) = job.depth.as_ref().filter(|_| job.imported_workflow.is_none()) {
+        if let Some(why) = depth_control::missing(depth) {
+            send(format!("ERROR: {why}"));
+            return false;
+        }
+        status("Reading the picture's depth…");
+        let size = (((job.width / 8).max(8) * 8) as u32, ((job.height / 8).max(8) * 8) as u32);
+        match depth_control::map(depth, size) {
+            Ok(png) => depth_map = Some(png),
+            Err(e) => {
+                send(format!("ERROR: couldn't read the depth of {}: {e}", depth.picture.display()));
+                return false;
+            }
+        }
+    }
+    if depth_map.is_some() || job.imported_workflow.as_ref().is_some_and(|graph| graph.contains(depth_control::NODE)) {
+        match depth_control::install_node(&comfy) {
+            Ok(new) => {
+                if new {
+                    SERVER_RESTART_PENDING.store(true, Ordering::SeqCst);
+                }
+            }
+            Err(e) => {
+                send(format!("ERROR: {e}"));
+                return false;
+            }
         }
     }
 
@@ -5761,6 +5848,37 @@ fn run_generate(job: GenJob, tx: &mpsc::Sender<RunnerMsg>, ctx: &egui::Context, 
             }
             Err(e) => {
                 send(format!("ERROR: last-frame upload failed: {e}"));
+                return false;
+            }
+        }
+    }
+
+    // The depth map. (It stays in ComfyUI's input folder, where making the
+    // picture again finds it; a Link device's goes, under a name of its own.)
+    if let (Some(png), Some(depth)) = (depth_map, &job.depth) {
+        if !depth_control::server_has_node(&agent) {
+            send(
+                "ERROR: the ComfyUI that's running doesn't have the app's depth node. If you started it yourself, close \
+                 it and the app starts its own; if not, update ComfyUI in Settings → Updates."
+                    .into(),
+            );
+            return false;
+        }
+        status("Uploading the depth map…");
+        let name = match depth.picture.file_stem().filter(|_| job.remote) {
+            Some(own) => format!("{}.png", own.to_string_lossy()),
+            None => depth_control::map_name(&png),
+        };
+        match upload_image_bytes(&agent, &name, png) {
+            Ok(name) => {
+                send(format!("== Following a picture's depth, at {}", depth.strength));
+                if job.remote {
+                    forget_input.set("", &name);
+                }
+                image_name = Some(name);
+            }
+            Err(e) => {
+                send(format!("ERROR: depth-map upload failed: {e}"));
                 return false;
             }
         }
@@ -6194,7 +6312,7 @@ fn takes_last_frame(family: GenFamily, checkpoint: Option<&str>) -> bool {
 
 /// Build the ComfyUI API workflow for the job's model family. `image_name` is the
 /// server-side filename of an uploaded source image (image-to-video: the first
-/// frame) and `end_name` that of the picture the clip ends on (the models of
+/// frame; depth control: the map) and `end_name` that of the picture the clip ends on (the models of
 /// [`takes_last_frame`]).
 fn build_workflow(job: &GenJob, image_name: Option<&str>, end_name: Option<&str>) -> serde_json::Value {
     let end_name = end_name.filter(|_| takes_last_frame(job.model.family(), job.checkpoint.as_deref()));
@@ -6208,7 +6326,7 @@ fn build_workflow(job: &GenJob, image_name: Option<&str>, end_name: Option<&str>
             GenFamily::MiniMax => minimax_workflow(job, image_name, end_name),
             GenFamily::Sdxl => sdxl_workflow(job),
             GenFamily::Anima => anima_workflow(job),
-            GenFamily::Krea2 => krea2_workflow(job),
+            GenFamily::Krea2 => krea2_workflow(job, image_name),
         },
     }
 }
@@ -6271,7 +6389,9 @@ fn anima_workflow(job: &GenJob) -> serde_json::Value {
 /// EmptyLatentImage + KSampler (euler/simple, 8 steps) + VAEDecode + SaveImage,
 /// with any selected LoRAs chained in model+clip. Mirrors ComfyUI's official
 /// `image_krea2_turbo_t2i` template (needs ComfyUI 0.26+ for the krea2 CLIP type).
-fn krea2_workflow(job: &GenJob) -> serde_json::Value {
+/// With depth control, the app's own node between the LoRAs and the sampler has
+/// the model follow `depth_map` (its name in ComfyUI's input folder).
+fn krea2_workflow(job: &GenJob, depth_map: Option<&str>) -> serde_json::Value {
     use serde_json::json;
     let width = (job.width / 8).max(8) * 8;
     let height = (job.height / 8).max(8) * 8;
@@ -6299,6 +6419,10 @@ fn krea2_workflow(job: &GenJob) -> serde_json::Value {
         );
         model_ref = json!([node, 0]);
         clip_ref = json!([node, 1]);
+    }
+
+    if let (Some(depth), Some(map)) = (&job.depth, depth_map) {
+        model_ref = depth_control::add_to(obj, &model_ref, &json!(["3", 0]), depth.strength, map);
     }
 
     // The official template zeroes the negative conditioning (cfg 1 ignores it
@@ -7636,6 +7760,7 @@ mod ltx2_resolution_tests {
             i2v,
             src_image: None,
             end_image: None,
+            depth: None,
             imported_workflow: None,
             out_dir: None,
             remote: false,
@@ -7695,6 +7820,7 @@ mod last_frame_tests {
             i2v,
             src_image: None,
             end_image: None,
+            depth: None,
             imported_workflow: None,
             out_dir: None,
             remote: false,
@@ -7885,6 +8011,28 @@ mod last_frame_tests {
         assert_eq!(serde_json::to_value(&wire).unwrap(), old);
     }
 
+    /// The picture a job follows is as optional: one without it is sent as
+    /// it always was, and a catalog from before it says the host can't.
+    #[test]
+    fn the_picture_to_follow_is_optional_on_the_wire() {
+        let mut job = serde_json::json!({
+            "model": "Krea2Turbo", "prompt": "a cat", "steps": 8, "guidance": 1.0, "width": 1024, "height": 1024,
+            "seed": 1, "checkpoint": null, "loras": [], "pos_embeds": "", "neg_embeds": "", "negative": "",
+            "frames": 97, "fps": 24, "i2v": false, "src": null
+        });
+        let wire: WireJob = serde_json::from_value(job.clone()).unwrap();
+        assert_eq!(wire.depth, None);
+        assert_eq!(serde_json::to_value(&wire).unwrap(), job);
+        job["depth"] = serde_json::json!({ "name": "pose.png", "strength": 0.5 });
+        let wire: WireJob = serde_json::from_value(job).unwrap();
+        assert_eq!(wire.depth, Some(depth_control::WireDepth { name: "pose.png".into(), strength: 0.5, is_map: false }));
+
+        let mut catalog = serde_json::to_value(Catalog { depth: true, ..Default::default() }).unwrap();
+        assert!(parse_catalog(&catalog).depth);
+        catalog.as_object_mut().unwrap().remove("depth");
+        assert!(!parse_catalog(&catalog).depth);
+    }
+
     /// A frame whose picture has been moved or deleted since stops the run
     /// with a reason, rather than failing inside ComfyUI.
     #[test]
@@ -7960,6 +8108,7 @@ mod tests {
             i2v: false,
             src_image: None,
             end_image: None,
+            depth: None,
             imported_workflow: None,
             out_dir: None,
             remote: false,
@@ -8407,6 +8556,11 @@ struct WireJob {
     src: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     end: Option<String>,
+    /// The picture whose depth it follows, the last of the files. (A host
+    /// from before it would leave it out: its catalog doesn't say `depth`,
+    /// and it's never sent one.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    depth: Option<depth_control::WireDepth>,
 }
 
 /// What a host has ready to generate with.
@@ -8419,6 +8573,9 @@ struct Catalog {
     checkpoints: Vec<(String, LoraBase)>,
     loras: Vec<(String, LoraBase)>,
     embeddings: Vec<(String, LoraBase)>,
+    /// Krea 2 can follow a picture's depth there.
+    #[serde(default)]
+    depth: bool,
 }
 
 /// A plain file name (a model / LoRA / embedding in the host's folders) —
@@ -8530,6 +8687,7 @@ pub(crate) fn remote_catalog() -> Result<serde_json::Value, String> {
             })
             .collect(),
         embeddings: scan_embeddings().into_iter().map(|(f, p)| (f, base_of(&p, sniff_embedding_base))).collect(),
+        depth: depth_control::to_download().is_none(),
     };
     serde_json::to_value(catalog).map_err(|e| e.to_string())
 }
@@ -8556,6 +8714,7 @@ pub(crate) fn remote_run(call: &crate::link::Incoming, ctx: &egui::Context) -> R
         && (1..=120).contains(&wire.fps)
         && wire.guidance.is_finite()
         && (0.0..=50.0).contains(&wire.guidance)
+        && wire.depth.as_ref().is_none_or(|d| (0.0..=2.0).contains(&d.strength))
         && wire.prompt.len() <= 32_000
         && wire.negative.len() <= 32_000;
     if !names_ok || !sizes_ok {
@@ -8595,6 +8754,16 @@ pub(crate) fn remote_run(call: &crate::link::Incoming, ctx: &egui::Context) -> R
         }
         _ => None,
     };
+    let depth = match (&wire.depth, files.next()) {
+        (Some(sent), Some((_, path))) => {
+            Some(depth_control::Depth { picture: take(&sent.name, path, "-depth")?, strength: sent.strength, is_map: sent.is_map })
+        }
+        (Some(_), None) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err("The picture to follow didn't arrive".into());
+        }
+        _ => None,
+    };
     let out = dir.join("out");
     let job = GenJob {
         model: wire.model,
@@ -8614,6 +8783,7 @@ pub(crate) fn remote_run(call: &crate::link::Incoming, ctx: &egui::Context) -> R
         i2v: wire.i2v,
         src_image,
         end_image,
+        depth,
         imported_workflow: None,
         out_dir: Some(out),
         remote: true,
@@ -8742,10 +8912,12 @@ fn run_on_host(
         ctx.request_repaint();
     };
     if job.imported_workflow.is_some() {
-        send(format!(
-            "ERROR: imported workflows run on this PC only — clear it from the + menu to generate on {host}, \
-             or turn off \"Image and video generation\" in Settings → Link to run it here."
-        ));
+        let or = if crate::link::runs_here() {
+            ", or turn off \"Image and video generation\" in Settings → Link to run it here"
+        } else {
+            ""
+        };
+        send(format!("ERROR: imported workflows can't run on {host} — clear it from the + menu to generate there{or}."));
         return false;
     }
     let mut blobs = Vec::new();
@@ -8785,6 +8957,11 @@ fn run_on_host(
             return false;
         }
     }
+    let mut depth = None;
+    if let Some(d) = &job.depth {
+        let Some(name) = attach(&d.picture, "depth.png", "Depth picture") else { return false };
+        depth = Some(depth_control::WireDepth { name, strength: d.strength, is_map: d.is_map });
+    }
     let family = job.model.family();
     let wire = WireJob {
         model: job.model,
@@ -8804,6 +8981,7 @@ fn run_on_host(
         i2v: job.i2v,
         src,
         end,
+        depth,
     };
     send(format!("== Generating on {host}"));
     status(format!("Sending to {host}…"));
@@ -8901,6 +9079,7 @@ fn parse_catalog(v: &serde_json::Value) -> Catalog {
         checkpoints: named("checkpoints"),
         loras: named("loras"),
         embeddings: named("embeddings"),
+        depth: v.get("depth").and_then(serde_json::Value::as_bool).unwrap_or(false),
     }
 }
 

@@ -171,7 +171,8 @@ pub struct Scene {
     pub size: Option<(u32, u32)>,
     /// Text to Image (or Video) is making something right now.
     pub generating: bool,
-    /// Text to Image can be driven here (not on macOS).
+    /// Text to Image can be driven here (on a Mac: on a PC connected through
+    /// Link).
     pub can_generate: bool,
     /// The Text to Image model a GENERATE prompt of this reply runs on
     /// ([`choose_model`]). None with `models` to pick from: the user is
@@ -195,8 +196,6 @@ pub struct Scene {
 }
 
 /// A Text to Image model, as the app describes it when a message is sent.
-// (Nothing generates in the macOS build.)
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageModel {
     /// Its key in the settings ("krea2").
@@ -215,7 +214,6 @@ pub struct ImageModel {
 }
 
 /// Why a model is the one to generate with — the note says it to the AI.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Why {
     /// The message names it.
@@ -247,7 +245,6 @@ pub struct ModelChoice {
 pub const MODEL_QUESTION: &str = "Which model should I use?";
 
 /// The ways a message names a model, lower-case, as whole words.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn names_of(key: &str) -> &'static [&'static str] {
     match key {
         "sdxl" => &["sdxl", "sd xl", "stable diffusion xl"],
@@ -261,7 +258,6 @@ fn names_of(key: &str) -> &'static [&'static str] {
 
 /// The models `text` names ("in SDXL", "use z-image") — whole words, any
 /// case, with or without the dash.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn named_models<'a>(text: &str, models: &'a [ImageModel]) -> Vec<&'a ImageModel> {
     let words: String = text.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect();
     let words = format!(" {} ", words.split_whitespace().collect::<Vec<_>>().join(" "));
@@ -274,7 +270,6 @@ pub fn named_models<'a>(text: &str, models: &'a [ImageModel]) -> Vec<&'a ImageMo
 /// view is open; the one the user generates with most; the one they picked
 /// when asked; the only one downloaded. None: there are several and nothing
 /// to choose by, so the user is asked ([`offered`]).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn choose_model(
     models: &[ImageModel],
     text: &str,
@@ -316,7 +311,6 @@ pub fn choose_model(
 }
 
 /// The models the user is asked to pick from: the downloaded ones.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn offered(models: &[ImageModel]) -> Vec<&'static str> {
     models.iter().filter(|m| m.ready).map(|m| m.title).collect()
 }
@@ -1070,37 +1064,31 @@ pub enum Action {
 }
 
 /// Take the user to `place`: the layout it's in, and — in Panels — the right
-/// panel's view. False when this build hasn't got it (generation/3D, on macOS).
-pub fn open(place: Place, settings: &mut crate::settings::Settings, right: &mut crate::right_details::RightPanelState) -> bool {
+/// panel's view.
+pub fn open(place: Place, settings: &mut crate::settings::Settings, right: &mut crate::right_details::RightPanelState) {
     use crate::right_details::RightView;
     use crate::settings::Layout;
     match place {
         Place::Gallery => {
             settings.layout = Layout::Gallery;
-            return true;
+            return;
         }
         Place::Settings => {
             settings.open = true;
-            return true;
+            return;
         }
         Place::Panels => {}
         Place::Details => right.view = RightView::Details,
         Place::TagManager => right.view = RightView::TagManager,
         Place::Downloader => right.view = RightView::Downloader,
         Place::Civitai => right.view = RightView::Civitai,
-        #[cfg(not(target_os = "macos"))]
         Place::Pixal3D => right.view = RightView::Pixal3D,
-        #[cfg(not(target_os = "macos"))]
         Place::TextToImage => {
             right.open_text_to_image(None);
         }
-        #[cfg(not(target_os = "macos"))]
         Place::TextToVideo => right.open_text_to_video(),
-        #[cfg(target_os = "macos")]
-        Place::TextToImage | Place::TextToVideo | Place::Pixal3D => return false,
     }
     settings.layout = Layout::Panels;
-    true
 }
 
 /// What the note under a reply says the assistant did.
@@ -1108,13 +1096,10 @@ pub fn did_open(place: Place) -> String {
     format!("Opened {}", place.label())
 }
 
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn did_open_model(model: &str) -> String {
     format!("Opened {model}")
 }
 
-// (Nothing generates in the macOS build.)
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn did_generate(model: &str) -> String {
     format!("Started generating in {model}")
 }
@@ -1306,14 +1291,13 @@ mod tests {
     /// A place opens in the layout it's in: the Gallery is one; the rest are
     /// the right panel's views, in Panels. Text to Image keeps the model
     /// that's showing, and is Krea 2's from anywhere else.
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn places_open_where_they_are() {
         use crate::right_details::{RightPanelState, RightView};
         use crate::settings::{Layout, Settings};
         let mut settings = Settings::default();
         let mut right = RightPanelState::default();
-        assert!(open(Place::Gallery, &mut settings, &mut right));
+        open(Place::Gallery, &mut settings, &mut right);
         assert!(settings.layout == Layout::Gallery && right.view == RightView::Details);
         for (place, view, label) in [
             (Place::TagManager, RightView::TagManager, "the Tag Manager"),
@@ -1325,25 +1309,28 @@ mod tests {
             (Place::Details, RightView::Details, "Image details"),
         ] {
             settings.layout = Layout::Gallery;
-            assert!(open(place, &mut settings, &mut right));
+            open(place, &mut settings, &mut right);
             assert!(settings.layout == Layout::Panels && right.view == view, "{place:?}");
             assert_eq!(right.view_label(), label);
         }
         // Settings opens the Settings window without disturbing the layout.
         settings.layout = Layout::Gallery;
-        assert!(open(Place::Settings, &mut settings, &mut right));
+        open(Place::Settings, &mut settings, &mut right);
         assert!(settings.open && settings.layout == Layout::Gallery);
         // The image model that's showing stays; a video one stays for video.
         right.view = RightView::Sdxl;
-        assert!(open(Place::TextToImage, &mut settings, &mut right) && right.view == RightView::Sdxl);
+        open(Place::TextToImage, &mut settings, &mut right);
+        assert!(right.view == RightView::Sdxl);
         assert_eq!(right.view_label(), "Text to Image — SDXL");
         right.view = RightView::Wan;
-        assert!(open(Place::TextToVideo, &mut settings, &mut right) && right.view == RightView::Wan);
-        assert!(open(Place::TextToImage, &mut settings, &mut right) && right.view == RightView::Krea2);
+        open(Place::TextToVideo, &mut settings, &mut right);
+        assert!(right.view == RightView::Wan);
+        open(Place::TextToImage, &mut settings, &mut right);
+        assert!(right.view == RightView::Krea2);
         // Panels by its name leaves the view alone.
         right.view = RightView::TagManager;
         settings.layout = Layout::Gallery;
-        assert!(open(Place::Panels, &mut settings, &mut right));
+        open(Place::Panels, &mut settings, &mut right);
         assert!(settings.layout == Layout::Panels && right.view == RightView::TagManager);
         assert!(!right.generating());
     }
@@ -1351,7 +1338,6 @@ mod tests {
     /// The right panel lists the image models as their list has them —
     /// which one is showing (when the panel is), and how often each was
     /// generated with — and opens the one chosen by its key.
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_right_panel_lists_and_opens_the_image_models() {
         use crate::right_details::{RightPanelState, RightView};

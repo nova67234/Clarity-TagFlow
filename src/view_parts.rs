@@ -7,7 +7,8 @@
 //!   them ([`settings_well`]): sliders ([`slider_row`]), one of a few values
 //!   ([`choice_row`]) or the seed ([`seed_editor`]);
 //! - the log's row and its console ([`log_row`], [`console`]);
-//! - the setup card's wide button ([`wide_button`]).
+//! - the setup card's wide button ([`wide_button`]), and the card itself while
+//!   the view runs on another PC ([`host_card`]) or needs one ([`link_card`]).
 
 use eframe::egui;
 use egui::{Align, Color32, CornerRadius, Layout, RichText};
@@ -308,6 +309,40 @@ pub(crate) fn wide_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui
         ui.painter().galley(rect.center() - text.size() / 2.0, text, ink);
     }
     if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
+}
+
+/// What a view's status says where its models don't run on this computer
+/// ([`crate::link::runs_here`]) and no PC is connected to run them on.
+pub(crate) const NO_PC: &str = "Connect a PC";
+
+/// The setup card there: that it takes another PC with a `card` ("an NVIDIA
+/// card"), what is `missing` for that ([`crate::link::missing`]), and the way
+/// to Link's settings. True once that was clicked.
+pub(crate) fn link_card(ui: &mut egui::Ui, card: &str, missing: &str) -> bool {
+    let line = |ui: &mut egui::Ui, text: RichText| ui.add(egui::Label::new(text).wrap());
+    line(ui, RichText::new("Runs on another PC").font(semibold(13.0)).color(TEXT()));
+    ui.add_space(4.0);
+    let why = format!("This needs {card}, which this computer doesn't have. It can use a PC's over Link.");
+    line(ui, RichText::new(why).font(medium(11.5)).color(MUTED()));
+    ui.add_space(8.0);
+    line(ui, RichText::new(missing).font(medium(11.5)).color(TEXT()));
+    ui.add_space(12.0);
+    let open = wide_button(ui, "Open Link settings", true).clicked();
+    if open {
+        crate::settings::ask_for_tab(ui.ctx(), crate::settings::SettingsTab::Link);
+    }
+    open
+}
+
+/// The setup card while a Link host runs a view's jobs: which, and `note`,
+/// how that PC is doing.
+pub(crate) fn host_card(ui: &mut egui::Ui, host: &str, note: &str) {
+    ui.add(
+        egui::Label::new(RichText::new(format!("Runs on {host}")).font(semibold(13.0)).color(TEXT())).truncate(),
+    )
+    .on_hover_text("Settings → Link: this PC uses that PC's GPU and models");
+    ui.add_space(4.0);
+    ui.add(egui::Label::new(RichText::new(note).font(medium(11.5)).color(MUTED())).wrap());
 }
 
 /// The row under the settings: "Log", which opens the console under it

@@ -57,7 +57,7 @@ pub struct CropFraction {
 // --- Spatial Scene (Apple-style depth parallax) ---------------------------
 
 /// Model folder for the depth estimator (see the catalog in `ai_models.rs`).
-const DEPTH_FOLDER: &str = "depth-anything-v2-base-onnx";
+pub(crate) const DEPTH_FOLDER: &str = "depth-anything-v2-base-onnx";
 /// Shown when the depth model hasn't been downloaded yet.
 const MODEL_MISSING_MSG: &str =
     "Depth model not installed — Tag Manager Settings → Models → Depth Anything (~370 MB).";
@@ -516,7 +516,6 @@ impl ZoomState {
     }
 
     /// The whole image as drawn in `viewport` (past its edges when zoomed in).
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // no Text to Image there
     pub fn outline(&self, viewport: Rect) -> Rect {
         self.image_rect(viewport, self.laid_out)
     }

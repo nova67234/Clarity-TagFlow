@@ -1215,7 +1215,6 @@ impl LlmState {
             self.mem_pass.off_until = None;
             super::release_shared_worker();
         }
-        #[cfg(not(target_os = "macos"))]
         crate::generate::diag_post(
             "chat model steps aside",
             format!("a reply was still coming={running}; chat model loaded before={before}, after={}", super::worker_loaded()),

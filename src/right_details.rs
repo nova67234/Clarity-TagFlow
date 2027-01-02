@@ -28,39 +28,28 @@ pub enum RightView {
     Downloader,
     /// The Civitai resource-info UI (replaces the details view).
     Civitai,
-    /// The Pixal3D image->3D requirement setup UI. Linux/Windows only — the
-    /// variant doesn't exist on macOS so the whole feature is compiled out.
-    #[cfg(not(target_os = "macos"))]
+    /// Pixal3D: a 3D model from the selected picture.
     Pixal3D,
-    /// The Flux text-to-image generation (ComfyUI) view. NVIDIA-only, like Pixal3D.
-    #[cfg(not(target_os = "macos"))]
+    /// The Flux text-to-image generation (ComfyUI) view.
     Generate,
     /// The Z-Image Turbo generation view (same ComfyUI backend).
-    #[cfg(not(target_os = "macos"))]
     ZImage,
     /// The LTX-Video text/image-to-video generation view (same ComfyUI backend).
-    #[cfg(not(target_os = "macos"))]
     Ltx,
     /// The Wan 2.2 text/image-to-video generation view (same ComfyUI backend).
-    #[cfg(not(target_os = "macos"))]
     Wan,
     /// The MiniMax H3 text/image-to-video generation view (same ComfyUI backend).
-    #[cfg(not(target_os = "macos"))]
     MiniMax,
     /// The SDXL Base 1.0 text-to-image generation view (same ComfyUI backend).
-    #[cfg(not(target_os = "macos"))]
     Sdxl,
     /// The Anima Base v1.0 text-to-image generation view (same ComfyUI backend).
-    #[cfg(not(target_os = "macos"))]
     Anima,
     /// The Krea 2 Turbo text-to-image generation view (same ComfyUI backend).
-    #[cfg(not(target_os = "macos"))]
     Krea2,
 }
 
 /// Map a generation family (chosen from a Generate header dropdown) to the
 /// right-panel view that hosts it.
-#[cfg(not(target_os = "macos"))]
 fn family_view(family: crate::generate::GenFamily) -> RightView {
     match family {
         crate::generate::GenFamily::Sdxl => RightView::Sdxl,
@@ -83,9 +72,7 @@ impl RightPanelState {
             RightView::TagManager => "the Tag Manager".to_string(),
             RightView::Downloader => "the Downloader".to_string(),
             RightView::Civitai => "Civitai resources".to_string(),
-            #[cfg(not(target_os = "macos"))]
             RightView::Pixal3D => "Pixal3D".to_string(),
-            #[cfg(not(target_os = "macos"))]
             view => match self.generation(view) {
                 Some(state) if matches!(view, RightView::Ltx | RightView::Wan | RightView::MiniMax) => {
                     format!("Text to Video — {}", state.family_title())
@@ -97,7 +84,6 @@ impl RightPanelState {
     }
 
     /// The generation state `view` shows, if it's a generation view.
-    #[cfg(not(target_os = "macos"))]
     fn generation(&self, view: RightView) -> Option<&crate::generate::GenerateState> {
         Some(match view {
             RightView::Generate => &self.generate,
@@ -113,7 +99,6 @@ impl RightPanelState {
     }
 
     /// The Text to Image view that's showing, if one is.
-    #[cfg(not(target_os = "macos"))]
     pub fn text_to_image(&mut self) -> Option<&mut crate::generate::GenerateState> {
         Some(match self.view {
             RightView::Sdxl => &mut self.sdxl,
@@ -126,7 +111,6 @@ impl RightPanelState {
     }
 
     /// A generation is running in any of the views.
-    #[cfg(not(target_os = "macos"))]
     pub fn generating(&self) -> bool {
         [&self.generate, &self.zimage, &self.ltx, &self.wan, &self.minimax, &self.sdxl, &self.anima, &self.krea2]
             .iter()
@@ -138,7 +122,6 @@ impl RightPanelState {
     /// are downloaded, which one's view is showing (`panels`: the right panel
     /// is on screen), and how often the user has generated with each
     /// (`uses`, the settings' hidden count).
-    #[cfg(not(target_os = "macos"))]
     pub fn image_models(&self, panels: bool, uses: &std::collections::BTreeMap<String, u32>) -> Vec<crate::assistant::ImageModel> {
         [RightView::Sdxl, RightView::Anima, RightView::Krea2, RightView::Generate, RightView::ZImage]
             .into_iter()
@@ -153,7 +136,6 @@ impl RightPanelState {
 
     /// The runs started in each generation view since this was last asked,
     /// by the model's key — main.rs adds them to the settings' count.
-    #[cfg(not(target_os = "macos"))]
     pub fn take_runs(&mut self) -> Vec<(&'static str, u32)> {
         [
             &mut self.generate,
@@ -175,7 +157,6 @@ impl RightPanelState {
     /// the model it chose (`key`, as [`Self::image_models`] has it), which
     /// it opens. With none chosen: the image model's view that's showing,
     /// or — from anywhere else — Krea 2's.
-    #[cfg(not(target_os = "macos"))]
     pub fn open_text_to_image(&mut self, key: Option<&str>) -> &mut crate::generate::GenerateState {
         let chosen = [RightView::Sdxl, RightView::Anima, RightView::Krea2, RightView::Generate, RightView::ZImage]
             .into_iter()
@@ -196,7 +177,6 @@ impl RightPanelState {
     }
 
     /// Text to Video, opened the way its menu entry opens it.
-    #[cfg(not(target_os = "macos"))]
     pub fn open_text_to_video(&mut self) {
         if !matches!(self.view, RightView::Ltx | RightView::Wan | RightView::MiniMax) {
             self.view = self.last_video_view;
@@ -205,7 +185,6 @@ impl RightPanelState {
 
     /// Open Text to Video (keeping LTX/Wan/MiniMax if already showing, else LTX)
     /// and return its mutable generation state for the Work Assistant.
-    #[cfg(not(target_os = "macos"))]
     pub fn open_text_to_video_mut(&mut self) -> &mut crate::generate::GenerateState {
         self.open_text_to_video();
         match self.view {
@@ -217,7 +196,6 @@ impl RightPanelState {
 
     /// Open a specific Text to Image or Text to Video model view by key
     /// ("sdxl", "anima", "krea2", "flux", "zimage", "ltx", "wan", "minimax").
-    #[cfg(not(target_os = "macos"))]
     pub fn open_gen_model(&mut self, key: &str) -> Option<&'static str> {
         let view = match key {
             "sdxl" => RightView::Sdxl,
@@ -249,9 +227,7 @@ impl RightPanelState {
                     String::new()
                 }
             }
-            #[cfg(not(target_os = "macos"))]
             RightView::Pixal3D => "Pixal3D image-to-3D tab is open.".to_string(),
-            #[cfg(not(target_os = "macos"))]
             view => {
                 let Some(state) = self.generation(view) else {
                     return String::new();
@@ -372,32 +348,23 @@ pub struct RightPanelState {
     pub downloader: crate::download::DownloaderState,
     /// State for the Civitai resource-info view.
     pub civitai: crate::civitai::CivitaiState,
-    /// State for the Pixal3D requirement-setup view (Linux/Windows only).
-    #[cfg(not(target_os = "macos"))]
+    /// State for the Pixal3D view.
     pub pixal3d: crate::pixal3d::Pixal3DState,
-    /// State for the Flux/ComfyUI generation view (Linux/Windows only).
-    #[cfg(not(target_os = "macos"))]
+    /// State for the Flux/ComfyUI generation view.
     pub generate: crate::generate::GenerateState,
     /// State for the Z-Image generation view (same backend, different model).
-    #[cfg(not(target_os = "macos"))]
     pub zimage: crate::generate::GenerateState,
     /// State for the LTX-Video generation view (same backend, video output).
-    #[cfg(not(target_os = "macos"))]
     pub ltx: crate::generate::GenerateState,
     /// State for the Wan 2.2 generation view (same backend, video output).
-    #[cfg(not(target_os = "macos"))]
     pub wan: crate::generate::GenerateState,
     /// State for the MiniMax H3 generation view (same backend, video output).
-    #[cfg(not(target_os = "macos"))]
     pub minimax: crate::generate::GenerateState,
     /// State for the SDXL Base 1.0 generation view (same backend, image output).
-    #[cfg(not(target_os = "macos"))]
     pub sdxl: crate::generate::GenerateState,
     /// State for the Anima Base v1.0 generation view (same backend, image output).
-    #[cfg(not(target_os = "macos"))]
     pub anima: crate::generate::GenerateState,
     /// State for the Krea 2 Turbo generation view.
-    #[cfg(not(target_os = "macos"))]
     pub krea2: crate::generate::GenerateState,
     pub is_editing: bool,
 
@@ -429,10 +396,8 @@ pub struct RightPanelState {
     meta_gen: Arc<AtomicU64>,
     /// The Text to Image model view last shown (SDXL until one is): the menu's
     /// Text to Image entry comes back to it, not to SDXL every time.
-    #[cfg(not(target_os = "macos"))]
     last_image_view: RightView,
     /// The same for Text to Video (LTX until one is shown).
-    #[cfg(not(target_os = "macos"))]
     last_video_view: RightView,
 }
 
@@ -451,29 +416,18 @@ impl Default for RightPanelState {
             showing_meta: false,
             downloader: crate::download::DownloaderState::default(),
             civitai: crate::civitai::CivitaiState::default(),
-            #[cfg(not(target_os = "macos"))]
             pixal3d: crate::pixal3d::Pixal3DState::default(),
-            #[cfg(not(target_os = "macos"))]
             generate: crate::generate::GenerateState::default(),
-            #[cfg(not(target_os = "macos"))]
             zimage: crate::generate::GenerateState::new(crate::generate::GenFamily::ZImage),
-            #[cfg(not(target_os = "macos"))]
             ltx: crate::generate::GenerateState::new(crate::generate::GenFamily::Ltx),
-            #[cfg(not(target_os = "macos"))]
             wan: crate::generate::GenerateState::new(crate::generate::GenFamily::Wan),
-            #[cfg(not(target_os = "macos"))]
             minimax: crate::generate::GenerateState::new(crate::generate::GenFamily::MiniMax),
-            #[cfg(not(target_os = "macos"))]
             sdxl: crate::generate::GenerateState::new(crate::generate::GenFamily::Sdxl),
-            #[cfg(not(target_os = "macos"))]
             anima: crate::generate::GenerateState::new(crate::generate::GenFamily::Anima),
-            #[cfg(not(target_os = "macos"))]
             krea2: crate::generate::GenerateState::new(crate::generate::GenFamily::Krea2),
             is_editing: false,
             view: RightView::default(),
-            #[cfg(not(target_os = "macos"))]
             last_image_view: RightView::Sdxl,
-            #[cfg(not(target_os = "macos"))]
             last_video_view: RightView::Ltx,
             show_delete_confirm: false,
             skip_delete_confirm: false,
@@ -747,7 +701,6 @@ pub fn show(
         }
 
     // Remember which generator is showing, for its menu entry to come back to.
-    #[cfg(not(target_os = "macos"))]
     match state.view {
         RightView::Sdxl | RightView::Anima | RightView::Krea2 | RightView::Generate | RightView::ZImage => {
             state.last_image_view = state.view;
@@ -839,8 +792,6 @@ pub fn show(
                                 state.view = RightView::Downloader;
                                 ui.close();
                             }
-                            // Pixal3D — Linux/Windows only (hidden on macOS).
-                            #[cfg(not(target_os = "macos"))]
                             if crate::settings::dropdown_option(ui, "Pixal3D", None, None, state.view == RightView::Pixal3D).clicked()
                             {
                                 state.view = RightView::Pixal3D;
@@ -851,155 +802,77 @@ pub fn show(
                             // one last shown (SDXL the first time); the view's header
                             // dropdown switches between them. Stays highlighted while
                             // any of those models is showing.
-                            #[cfg(not(target_os = "macos"))]
-                            {
-                                let t2i_active = matches!(
-                                    state.view,
-                                    RightView::Sdxl
-                                        | RightView::Anima
-                                        | RightView::Krea2
-                                        | RightView::Generate
-                                        | RightView::ZImage
-                                );
-                                if crate::settings::dropdown_option(ui, "Text to Image", None, None, t2i_active).clicked() {
-                                    if !t2i_active {
-                                        state.view = state.last_image_view;
-                                    }
-                                    ui.close();
+                            let t2i_active = matches!(
+                                state.view,
+                                RightView::Sdxl
+                                    | RightView::Anima
+                                    | RightView::Krea2
+                                    | RightView::Generate
+                                    | RightView::ZImage
+                            );
+                            if crate::settings::dropdown_option(ui, "Text to Image", None, None, t2i_active).clicked() {
+                                if !t2i_active {
+                                    state.view = state.last_image_view;
                                 }
+                                ui.close();
                             }
                             // One "Text to Video" entry for the video Directors
                             // (LTX / Wan / MiniMax). It opens the one last shown (LTX
                             // the first time); the view's header dropdown switches
                             // between them.
-                            #[cfg(not(target_os = "macos"))]
-                            {
-                                let t2v_active = matches!(state.view, RightView::Ltx | RightView::Wan | RightView::MiniMax);
-                                if crate::settings::dropdown_option(ui, "Text to Video", None, None, t2v_active).clicked() {
-                                    if !t2v_active {
-                                        state.view = state.last_video_view;
-                                    }
-                                    ui.close();
+                            let t2v_active = matches!(state.view, RightView::Ltx | RightView::Wan | RightView::MiniMax);
+                            if crate::settings::dropdown_option(ui, "Text to Video", None, None, t2v_active).clicked() {
+                                if !t2v_active {
+                                    state.view = state.last_video_view;
                                 }
+                                ui.close();
                             }
                         });
 
                     // --- Swap Views ---
                     // The Tag Manager view completely replaces the Details & Actions UI,
                     // but stays constrained perfectly within the 420px width and 22px rounded box.
-                    // Pixal3D is Linux/Windows only; on macOS the variant/field don't
-                    // exist, so gate the check behind a platform-safe boolean.
-                    #[cfg(not(target_os = "macos"))]
-                    let show_pixal3d = state.view == RightView::Pixal3D;
-                    #[cfg(target_os = "macos")]
-                    let show_pixal3d = false;
-
-                    #[cfg(not(target_os = "macos"))]
-                    let show_generate = state.view == RightView::Generate;
-                    #[cfg(target_os = "macos")]
-                    let show_generate = false;
-
-                    #[cfg(not(target_os = "macos"))]
-                    let show_zimage = state.view == RightView::ZImage;
-                    #[cfg(target_os = "macos")]
-                    let show_zimage = false;
-
-                    #[cfg(not(target_os = "macos"))]
-                    let show_ltx = state.view == RightView::Ltx;
-                    #[cfg(target_os = "macos")]
-                    let show_ltx = false;
-
-                    #[cfg(not(target_os = "macos"))]
-                    let show_wan = state.view == RightView::Wan;
-                    #[cfg(target_os = "macos")]
-                    let show_wan = false;
-
-                    #[cfg(not(target_os = "macos"))]
-                    let show_minimax = state.view == RightView::MiniMax;
-                    #[cfg(target_os = "macos")]
-                    let show_minimax = false;
-
-                    #[cfg(not(target_os = "macos"))]
-                    let show_sdxl = state.view == RightView::Sdxl;
-                    #[cfg(target_os = "macos")]
-                    let show_sdxl = false;
-
-                    #[cfg(not(target_os = "macos"))]
-                    let show_anima = state.view == RightView::Anima;
-                    #[cfg(target_os = "macos")]
-                    let show_anima = false;
-
-                    #[cfg(not(target_os = "macos"))]
-                    let show_krea2 = state.view == RightView::Krea2;
-                    #[cfg(target_os = "macos")]
-                    let show_krea2 = false;
-
-                    if show_pixal3d {
-                        #[cfg(not(target_os = "macos"))]
+                    if state.view == RightView::Pixal3D {
                         crate::pixal3d::show(ui, &mut state.pixal3d, current_image);
-                    } else if show_generate {
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            crate::generate::show(ui, &mut state.generate, None);
-                            if let Some(f) = state.generate.family_switch.take() {
-                                state.view = family_view(f);
-                            }
+                    } else if state.view == RightView::Generate {
+                        crate::generate::show(ui, &mut state.generate, None);
+                        if let Some(f) = state.generate.family_switch.take() {
+                            state.view = family_view(f);
                         }
-                    } else if show_zimage {
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            crate::generate::show(ui, &mut state.zimage, None);
-                            if let Some(f) = state.zimage.family_switch.take() {
-                                state.view = family_view(f);
-                            }
+                    } else if state.view == RightView::ZImage {
+                        crate::generate::show(ui, &mut state.zimage, None);
+                        if let Some(f) = state.zimage.family_switch.take() {
+                            state.view = family_view(f);
                         }
-                    } else if show_ltx {
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            crate::generate::show(ui, &mut state.ltx, current_image);
-                            if let Some(f) = state.ltx.family_switch.take() {
-                                state.view = family_view(f);
-                            }
+                    } else if state.view == RightView::Ltx {
+                        crate::generate::show(ui, &mut state.ltx, current_image);
+                        if let Some(f) = state.ltx.family_switch.take() {
+                            state.view = family_view(f);
                         }
-                    } else if show_wan {
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            crate::generate::show(ui, &mut state.wan, current_image);
-                            if let Some(f) = state.wan.family_switch.take() {
-                                state.view = family_view(f);
-                            }
+                    } else if state.view == RightView::Wan {
+                        crate::generate::show(ui, &mut state.wan, current_image);
+                        if let Some(f) = state.wan.family_switch.take() {
+                            state.view = family_view(f);
                         }
-                    } else if show_minimax {
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            crate::generate::show(ui, &mut state.minimax, current_image);
-                            if let Some(f) = state.minimax.family_switch.take() {
-                                state.view = family_view(f);
-                            }
+                    } else if state.view == RightView::MiniMax {
+                        crate::generate::show(ui, &mut state.minimax, current_image);
+                        if let Some(f) = state.minimax.family_switch.take() {
+                            state.view = family_view(f);
                         }
-                    } else if show_sdxl {
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            crate::generate::show(ui, &mut state.sdxl, None);
-                            if let Some(f) = state.sdxl.family_switch.take() {
-                                state.view = family_view(f);
-                            }
+                    } else if state.view == RightView::Sdxl {
+                        crate::generate::show(ui, &mut state.sdxl, None);
+                        if let Some(f) = state.sdxl.family_switch.take() {
+                            state.view = family_view(f);
                         }
-                    } else if show_anima {
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            crate::generate::show(ui, &mut state.anima, None);
-                            if let Some(f) = state.anima.family_switch.take() {
-                                state.view = family_view(f);
-                            }
+                    } else if state.view == RightView::Anima {
+                        crate::generate::show(ui, &mut state.anima, None);
+                        if let Some(f) = state.anima.family_switch.take() {
+                            state.view = family_view(f);
                         }
-                    } else if show_krea2 {
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            crate::generate::show(ui, &mut state.krea2, None);
-                            if let Some(f) = state.krea2.family_switch.take() {
-                                state.view = family_view(f);
-                            }
+                    } else if state.view == RightView::Krea2 {
+                        crate::generate::show(ui, &mut state.krea2, current_image);
+                        if let Some(f) = state.krea2.family_switch.take() {
+                            state.view = family_view(f);
                         }
                     } else if state.view == RightView::TagManager {
                         crate::tag_manager::show(ui, tag_manager, current_image, &mut state.current_tags, all_images);

@@ -826,19 +826,9 @@ pub(crate) const CANCELLED: &str = "Cancelled";
 /// previews to get as well. Whatever is already there is left as it is, so
 /// this is also how the Turbo files are added to a finished setup.
 pub fn run_setup(plan: SetupPlan, cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = (plan, cancel, emit);
-        Err("Local LoRA training needs an NVIDIA or AMD GPU (use Link to train on another PC).".into())
+    if !crate::link::runs_here() {
+        return Err("Training needs an NVIDIA or AMD card: this computer trains on a PC connected through Link.".into());
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        setup_steps(plan, cancel, emit)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn setup_steps(plan: SetupPlan, cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result<(), String> {
     let stop_if_cancelled = || if cancel.load(Ordering::SeqCst) { Err(CANCELLED.to_string()) } else { Ok(()) };
     let root = training_root();
     let models = comfy_root().join("ComfyUI").join("models");
@@ -973,7 +963,6 @@ fn setup_steps(plan: SetupPlan, cancel: &AtomicBool, emit: &mut dyn FnMut(Engine
 /// `alpha` per module). The trainer's own `convert_lora.py` does exactly that
 /// renaming. A failure here is not a failed setup: previews then run on the
 /// RAW model, as they did before.
-#[cfg(not(target_os = "macos"))]
 fn fetch_turbo_lora(musubi: &Path, python: &Path, cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result<(), String> {
     let dir = training_models_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("create training models dir: {e}"))?;
@@ -1056,7 +1045,6 @@ fn lora_has_trainer_keys(path: &Path) -> bool {
 /// Run by the training environment's Python at the end of setup: fails unless
 /// PyTorch imports and reports a usable GPU (AMD's ROCm build answers through
 /// the same `torch.cuda` API).
-#[cfg(not(target_os = "macos"))]
 const TORCH_GPU_CHECK: &str = "import sys, torch\n\
 print('PyTorch', torch.__version__)\n\
 sys.exit(0 if torch.cuda.is_available() else 'PyTorch ' + torch.__version__ + ' reports no usable GPU')\n";
@@ -1067,7 +1055,6 @@ sys.exit(0 if torch.cuda.is_available() else 'PyTorch ' + torch.__version__ + ' 
 /// reused as is and nothing is written there. Otherwise training downloads a
 /// standalone Python of its own into the training folder, so setting up
 /// training first can never race or half-build Generate's install.
-#[cfg(not(target_os = "macos"))]
 fn base_python(cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result<PathBuf, String> {
     let shared = comfy_python();
     if shared.is_file() && python_has_torch(&shared) {
@@ -1122,7 +1109,6 @@ fn base_python(cancel: &AtomicBool, emit: &mut dyn FnMut(EngineEvent)) -> Result
 }
 
 /// Whether `python -c "import torch"` works there.
-#[cfg(not(target_os = "macos"))]
 fn python_has_torch(python: &Path) -> bool {
     let mut cmd = Command::new(python);
     cmd.args(["-c", "import torch"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -1140,7 +1126,6 @@ fn remove_dir_if_there(dir: &Path) -> Result<(), String> {
 }
 
 /// The one folder inside `dir`, when there is exactly one.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn only_subdir(dir: &Path) -> Option<PathBuf> {
     let mut dirs = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir());
     let first = dirs.next()?;
@@ -1522,7 +1507,6 @@ fn free_the_gpu(emit: &mut dyn FnMut(EngineEvent)) {
         crate::llm::release_shared_worker();
         crate::llm::wait_for_retired(Duration::from_secs(60));
     }
-    #[cfg(not(target_os = "macos"))]
     crate::generate::stop_server_if_ours();
 }
 
@@ -2344,7 +2328,8 @@ fn run_training_process(
                 if status.success() {
                     return Ok(());
                 }
-                let hint = tail_lines.last().cloned().unwrap_or_else(|| format!("exit code {:?}", status.code()));
+                let said = tail_lines.iter().rfind(|line| !is_about_offload_arch(line));
+                let hint = said.cloned().unwrap_or_else(|| status.to_string());
                 return Err(format!("Krea 2 trainer exited with an error: {hint}"));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(120)),
@@ -2468,15 +2453,12 @@ fn pump_chunks(mut reader: impl Read, tx: std::sync::mpsc::Sender<String>) {
 /// real interpreter as a child. Killing just the process that was spawned
 /// leaves the rest running — for training, that is the part holding the GPU.
 fn spawn_tree(cmd: &mut Command) -> std::io::Result<std::process::Child> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        crate::pixal3d::hide_window(cmd);
-        // Windows: everything the app starts dies with it (a Job Object).
-        #[cfg(windows)]
-        crate::pixal3d::ensure_kill_on_exit_job();
-        // Linux: the child is killed when the thread waiting on it goes away.
-        crate::pixal3d::kill_on_parent_exit(cmd);
-    }
+    crate::pixal3d::hide_window(cmd);
+    // Windows: everything the app starts dies with it (a Job Object).
+    #[cfg(windows)]
+    crate::pixal3d::ensure_kill_on_exit_job();
+    // Linux: the child is killed when the thread waiting on it goes away.
+    crate::pixal3d::kill_on_parent_exit(cmd);
     #[cfg(unix)]
     {
         // Its own process group, so the whole group can be signalled at once.
@@ -2487,7 +2469,7 @@ fn spawn_tree(cmd: &mut Command) -> std::io::Result<std::process::Child> {
 }
 
 /// Stop `child` and every process under it, and wait for `child` to be gone.
-fn kill_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         let mut kill = Command::new("taskkill");
@@ -2518,6 +2500,13 @@ fn kill_tree(child: &mut std::process::Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// AMD's PyTorch says at every start that it couldn't run `offload-arch`, a
+/// helper that isn't in the training environment, and goes on without it: when
+/// a run fails, that line isn't why.
+fn is_about_offload_arch(line: &str) -> bool {
+    line.to_ascii_lowercase().contains("offload-arch")
 }
 
 fn run_cmd_logged(
@@ -2564,8 +2553,10 @@ fn run_cmd_logged(
     loop {
         while let Ok(l) = rx.try_recv() {
             if !l.trim().is_empty() {
-                last_line = l.trim().to_string();
-                emit(EngineEvent::Log(last_line.clone()));
+                emit(EngineEvent::Log(l.trim().to_string()));
+                if !is_about_offload_arch(&l) {
+                    last_line = l.trim().to_string();
+                }
             }
         }
         if cancel.load(Ordering::SeqCst) {
@@ -2576,14 +2567,18 @@ fn run_cmd_logged(
             Ok(Some(st)) => {
                 while let Ok(l) = rx.try_recv() {
                     if !l.trim().is_empty() {
-                        last_line = l.trim().to_string();
-                        emit(EngineEvent::Log(last_line.clone()));
+                        emit(EngineEvent::Log(l.trim().to_string()));
+                        if !is_about_offload_arch(&l) {
+                            last_line = l.trim().to_string();
+                        }
                     }
                 }
                 if st.success() {
                     return Ok(());
                 }
-                return Err(format!("{program} failed: {last_line}"));
+                // (A crash says nothing: then its code is all there is.)
+                let why = if last_line.is_empty() { st.to_string() } else { last_line };
+                return Err(format!("{program} failed: {why}"));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(format!("wait {program}: {e}")),
@@ -2592,11 +2587,9 @@ fn run_cmd_logged(
 }
 
 /// Attempts per file before a download gives up (first try + retries).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 const DOWNLOAD_ATTEMPTS: u32 = 5;
 
 /// How one download attempt ended, when not with the whole file.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 enum FetchStop {
     Cancelled,
     Failed(String),
@@ -2609,7 +2602,6 @@ enum FetchStop {
 /// `.part` with a `Range` request — which this would simply call if it could
 /// be told to stop: that one runs to the end, and the Krea 2 RAW model is
 /// 26 GB. A cancelled download keeps its `.part`, so the next Setup resumes it.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn download_file(
     url: &str,
     dest: &Path,
@@ -2644,7 +2636,6 @@ fn download_file(
 }
 
 /// One streaming GET of `url` into `tmp`, resuming what `tmp` already holds.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn fetch_part(
     agent: &ureq::Agent,
     url: &str,
@@ -2738,7 +2729,6 @@ fn fetch_part(
 
 /// Unpack every entry of `zip_path` under `dest` (entries that would land
 /// outside it are skipped).
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn extract_zip(zip_path: &Path, dest: &Path) -> Result<(), String> {
     let file = std::fs::File::open(zip_path).map_err(|e| format!("open zip: {e}"))?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("read zip: {e}"))?;

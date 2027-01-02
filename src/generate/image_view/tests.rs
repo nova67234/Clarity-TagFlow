@@ -826,6 +826,125 @@ fn a_frame_is_chosen_from_its_menu() {
     assert!(rig.state.state.last_frame.is_some());
 }
 
+/// Krea 2's view, with or without what depth control needs (`missing`
+/// megabytes of it).
+fn krea(missing: Option<u32>) -> Rig<View> {
+    depth_control::TO_DOWNLOAD_FOR_TEST.set(Some(missing));
+    view(GenFamily::Krea2, 720.0, true)
+}
+
+/// Krea 2 follows a picture chosen in the Depth bar, in the shape closest to
+/// it, as closely as the bar's other end says; no other family has the bar.
+#[test]
+fn a_picture_to_follow_is_chosen_in_the_depth_bar() {
+    let mut rig = krea(None);
+    assert_fills(&rig, "Krea 2");
+    let bar = text(&rig, "Depth");
+    assert!(bar.top() > text(&rig, "Family").bottom() && bar.bottom() < prompt_box(&rig).top());
+    assert!(!shown(&rig, "Strength"), "there's nothing to follow yet");
+    assert_eq!((rig.state.state.width, rig.state.state.height), (1024, 1024));
+
+    // The file selected in the browser, when it's a picture.
+    rig.state.current = Some(PathBuf::from("C:/outputs/clip.mp4"));
+    click_text(&mut rig, "Depth");
+    assert!(!shown(&rig, "Use the selected picture") && !shown(&rig, "Remove"));
+    rig.key(egui::Key::Escape);
+    rig.idle();
+    let tall = std::env::temp_dir().join(format!("clarity_depth_tall_{}.png", std::process::id()));
+    image::RgbImage::new(60, 90).save(&tall).unwrap();
+    rig.state.current = Some(tall.clone());
+    click_text(&mut rig, "Depth");
+    click_text(&mut rig, "Use the selected picture");
+    assert_eq!(rig.state.state.depth_picture.as_ref(), Some(&tall));
+    assert_eq!((rig.state.state.width, rig.state.state.height), aspect_dims(GenFamily::Krea2, 2, 1024), "portrait, as it is");
+    assert!(!shown(&rig, "Choose a picture…"), "the menu closed");
+    assert_fills(&rig, "with a picture to follow");
+    std::fs::remove_file(&tall).unwrap();
+
+    // One from disk, whose name is too long for its place.
+    let name = "a_picture_with_a_file_name_that_goes_on_and_on_and_on_final_v12.png";
+    video::PICKED_FOR_TEST.set(Some(PathBuf::from("C:/pictures").join(name)));
+    click_text(&mut rig, "Depth");
+    click_text(&mut rig, "Choose a picture…");
+    assert!(text(&rig, name).right() < text(&rig, "Strength").left(), "the name runs into the strength");
+    assert!(text(&rig, "Strength").right() < LEFT + WIDTH - INSET);
+
+    // How closely.
+    assert_eq!(rig.state.state.depth_strength, 1.0);
+    click_text(&mut rig, "Strength");
+    assert_fills(&rig, "with the strength open");
+    let pill = *rig.texts("1.00").iter().max_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    rig.click(pill.center());
+    rig.idle();
+    rig.type_text("0.6");
+    rig.key(egui::Key::Enter);
+    rig.idle();
+    assert!((rig.state.state.depth_strength - 0.6).abs() < 1e-6);
+    rig.key(egui::Key::Escape);
+    rig.idle();
+    text(&rig, "0.60");
+
+    // An imported workflow is run as it is.
+    rig.state.state.imported_workflow = Some("{}".into());
+    rig.idle();
+    text(&rig, "Not with an imported workflow");
+    assert!(!shown(&rig, "Strength"));
+    rig.state.state.imported_workflow = None;
+    rig.idle();
+
+    click_text(&mut rig, "Depth");
+    click_text(&mut rig, "Remove");
+    assert_eq!(rig.state.state.depth_picture, None);
+    assert!(!shown(&rig, "Strength"));
+
+    assert!(!shown(&view(GenFamily::Sdxl, 720.0, true), "Depth"));
+}
+
+/// Before depth control is downloaded its menu has the download in place of
+/// the pictures; on a Link host that hasn't got it, it says where to get it.
+#[test]
+fn depth_control_is_downloaded_from_its_menu() {
+    let mut rig = krea(Some(1252));
+    click_text(&mut rig, "Depth");
+    text(&rig, "Download · 1252 MB");
+    assert!(!shown(&rig, "Choose a picture…"));
+    // (Not beside another job.)
+    rig.state.state.running = true;
+    rig.state.state.status = "Generating… 50%".into();
+    rig.idle();
+    assert!(!shown(&rig, "Download · 1252 MB"));
+    text(&rig, "Krea 2 is busy: Generating… 50%");
+    rig.state.state.running = false;
+    rig.key(egui::Key::Escape);
+    rig.idle();
+
+    // A run with a picture that can't be followed says why.
+    let here = std::env::temp_dir().join(format!("clarity_depth_here_{}.png", std::process::id()));
+    image::RgbImage::new(8, 8).save(&here).unwrap();
+    let ctx = egui::Context::default();
+    JOBS_FOR_TEST.set(Some(Vec::new()));
+    let state = &mut rig.state.state;
+    state.prompt = "a cat".into();
+    state.depth_picture = Some(here.clone());
+    start_generate(state, &ctx);
+    assert!(!state.running && state.status_err && state.status.starts_with("Depth control isn't downloaded"), "{}", state.status);
+    let on_host = |depth: bool| (Some("Tower".to_string()), Some(Catalog { installed: true, depth, ..Default::default() }));
+    (state.remote_host, state.remote_catalog) = on_host(false);
+    start_generate(state, &ctx);
+    assert!(state.status.starts_with("Tower doesn't have depth control."), "{}", state.status);
+    // With everything there, the picture goes with the job.
+    (state.remote_host, state.remote_catalog) = on_host(true);
+    start_generate(state, &ctx);
+    let jobs = JOBS_FOR_TEST.take().unwrap();
+    let wanted = depth_control::Depth { picture: here.clone(), strength: 1.0, is_map: false };
+    assert_eq!(jobs.iter().map(|job| job.depth.clone()).collect::<Vec<_>>(), [Some(wanted)]);
+    // Its picture is gone.
+    std::fs::remove_file(&here).unwrap();
+    state.running = false;
+    start_generate(state, &ctx);
+    assert_eq!(state.status, "The Depth picture is gone — choose it again");
+}
+
 /// A long file name is cut short in its half: it widens nothing.
 #[test]
 fn a_long_frame_name_keeps_to_its_half() {
@@ -1455,6 +1574,30 @@ fn the_look_up_stops_offline_or_when_the_list_closes() {
     models::CANCEL_FOR_TEST.set(false);
 }
 
+/// On a computer that generates nothing itself (a Mac) the way is Link: the
+/// status, the send button and the setup card all lead there.
+#[test]
+fn without_a_card_it_takes_a_link_host() {
+    crate::link::RUNS_HERE_FOR_TEST.set(Some(false));
+    for family in [GenFamily::Flux, GenFamily::Ltx] {
+        let mut rig = view(family, 640.0, false);
+        assert_eq!(ink(&rig, "Connect a PC"), ACCENT1());
+        rig.state.state.prompt = "a cat".into();
+        rig.idle();
+        let at = send_at(&rig);
+        rig.click(at);
+        rig.idle();
+        assert!(!rig.state.state.running);
+        text(&rig, "Runs on another PC");
+        text(&rig, "Connect to a PC with a graphics card in Settings → Link.");
+        assert!(!shown(&rig, "Setup Requirements"));
+        click_text(&mut rig, "Open Link settings");
+        assert!(crate::settings::tab_asked_for(&rig.ctx) == Some(crate::settings::SettingsTab::Link));
+        assert!(!rig.state.state.show_setup);
+    }
+    crate::link::RUNS_HERE_FOR_TEST.set(None);
+}
+
 // --- The text box's LoRAs | Embeddings pill and its lists. ---
 
 use super::extras::Extra;
@@ -1463,6 +1606,7 @@ use super::extras::Extra;
 fn lora(rig: &Rig<View>, file: &str, base: LoraBase, (w, h): (usize, usize)) -> LoraEntry {
     LoraEntry {
         file: file.into(),
+        here: false,
         selected: false,
         strength: DEFAULT_STRENGTH,
         base,
@@ -1475,6 +1619,46 @@ fn lora(rig: &Rig<View>, file: &str, base: LoraBase, (w, h): (usize, usize)) -> 
         anim: None,
         anim_missing: true,
     }
+}
+
+/// The LoRAs a Link host hasn't got come last. They can't be turned on: a click
+/// opens the details, which have the upload, and so has a right-click.
+#[test]
+fn this_computers_own_loras_can_be_uploaded() {
+    let mut rig = with_loras(
+        "lora_upload",
+        &[("theirs.safetensors", LoraBase::Flux, (0, 0)), ("own.safetensors", LoraBase::Flux, (0, 0))],
+    );
+    rig.state.state.loras[1].here = true;
+    open_list(&mut rig, "LoRAs");
+    let (theirs, own) = (on_tile(&rig, "theirs"), on_tile(&rig, "own"));
+    let caption = text(&rig, "On this computer: right-click to upload");
+    assert!(theirs.bottom() < caption.top() && caption.bottom() < own.top());
+
+    // (Nothing is connected in a test: the notification says so.)
+    let key = "lora_upload:own.safetensors";
+    right_click(&mut rig, own.center());
+    click_text(&mut rig, "Upload");
+    let (title, why) = crate::notice::said(key).unwrap();
+    assert_eq!(title, "Couldn't upload own");
+    assert!(why.starts_with("Connect to a PC"), "{why}");
+    crate::notice::take_away(&rig.ctx, key);
+
+    rig.click(own.center());
+    rig.idle();
+    assert!(!rig.state.state.loras[1].selected);
+    assert_eq!(rig.state.state.extras_info.as_deref(), Some("own.safetensors"));
+    assert!(!shown(&rig, "Use this LoRA"));
+    click_text(&mut rig, "Upload to the PC");
+    assert!(crate::notice::said(key).is_some());
+    crate::notice::take_away(&rig.ctx, key);
+    rig.state.state.extras_info = None;
+    rig.idle();
+
+    // One the host has needs none.
+    right_click(&mut rig, theirs.center());
+    text(&rig, "Set Thumbnail…");
+    assert!(!shown(&rig, "Upload"));
 }
 
 fn embedding(rig: &Rig<View>, file: &str, base: LoraBase, (w, h): (usize, usize)) -> EmbeddingEntry {

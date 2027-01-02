@@ -3,6 +3,7 @@
 //!
 //! - the header: the orb, the title over the status, and the setup button;
 //! - the model bar: the family and the model, each a list;
+//! - for Krea 2, the picture whose depth the new one follows ([`depth`]);
 //! - the prompt box, which has the height the rest leaves it, with the "+"
 //!   menu and send in its bottom corners;
 //! - the settings bar: the image's shape and size, the steps, the guidance
@@ -87,7 +88,8 @@ fn editor_height(setting: Setting, family: GenFamily) -> f32 {
 }
 
 /// The view, in what's left of the right panel's card. `current_image`: the
-/// file selected in the browser, which a video's frames can be taken from.
+/// file selected in the browser, which a video's frames and the picture Krea 2
+/// follows can be taken from.
 pub(super) fn show(ui: &mut egui::Ui, state: &mut GenerateState, current_image: Option<&Path>) {
     sync_remote(state, ui.ctx());
     drain_runner(state, ui.ctx());
@@ -99,13 +101,14 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GenerateState, current_image: 
         state.open_setting = None;
     }
     let video = state.family.is_video();
+    let depth = state.family == GenFamily::Krea2;
     // What's under the prompt box is settled before any of it is drawn: a
     // click in one row mustn't change another's height in the frame they
     // were measured for.
     let open = state.open_setting;
     let session = !state.gen_images.is_empty();
     let log = state.show_log;
-    let above = HEADER_H + GAP + BAR_H + GAP + if video { BAR_H + GAP } else { 0.0 };
+    let above = HEADER_H + GAP + BAR_H + GAP + if video || depth { BAR_H + GAP } else { 0.0 };
     let family_kind = state.family;
     let below = GAP
         + BAR_H
@@ -127,6 +130,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GenerateState, current_image: 
         ui.add_space(GAP);
         if video {
             video::frames_bar(ui, state, current_image);
+            ui.add_space(GAP);
+        }
+        if depth {
+            depth::bar(ui, state, current_image);
             ui.add_space(GAP);
         }
         prompt_box(ui, state, prompt_h);
@@ -162,7 +169,8 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut GenerateState, current_image: 
 
 /// The status line and its colour. Before generation is set up on this PC
 /// (`needs_setup`) the app's "Ready" would send a first prompt nowhere: the
-/// line says what is needed instead (the setup button has it).
+/// line says what is needed instead (the setup button has it) — the setup, or
+/// where nothing runs here, a PC to run it on.
 fn shown_status(state: &GenerateState, needs_setup: bool, warming: Option<String>) -> (String, Color32) {
     if state.status_err {
         (state.status.clone(), RED)
@@ -172,7 +180,8 @@ fn shown_status(state: &GenerateState, needs_setup: bool, warming: Option<String
     } else if state.running {
         (state.status.clone(), ACCENT1())
     } else if needs_setup && state.remote_host.is_none() && state.status == "Ready" {
-        ("Setup needed".to_string(), ACCENT1())
+        let needed = if crate::link::runs_here() { "Setup needed" } else { NO_PC };
+        (needed.to_string(), ACCENT1())
     } else {
         (state.status.clone(), GREEN)
     }
@@ -191,7 +200,10 @@ fn needs_setup(state: &GenerateState) -> bool {
 /// The chosen model is gated and there's no Hugging Face token to download
 /// it with: the setup card has the box for one.
 fn needs_token(state: &GenerateState) -> bool {
-    state.remote_host.is_none() && state.model.gated() && state.hf_token.trim().is_empty()
+    state.remote_host.is_none()
+        && crate::link::runs_here()
+        && state.model.gated()
+        && state.hf_token.trim().is_empty()
 }
 
 /// The header: the orb, the title with the status under it, and the setup
@@ -225,14 +237,15 @@ const SETUP_W: f32 = 248.0;
 
 /// The card under the setup button: on this PC, Setup Requirements and
 /// whether it has run (and the Hugging Face token a gated model needs); on a
-/// Link host, where the job runs and what that PC has.
+/// Link host, where the job runs and what that PC has; and where nothing runs
+/// here and there's no host, how to get one.
 fn setup_card(anchor: &egui::Response, state: &mut GenerateState) {
     if !state.show_setup {
         return;
     }
     // (The card closes on Escape by itself.)
     let mut open = true;
-    let mut run = false;
+    let (mut run, mut left) = (false, false);
     egui::Popup::from_response(anchor)
         .open_bool(&mut open)
         .align(egui::RectAlign::BOTTOM_END)
@@ -245,10 +258,13 @@ fn setup_card(anchor: &egui::Response, state: &mut GenerateState) {
             ui.set_width(SETUP_W - 28.0);
             match state.remote_host.clone() {
                 Some(host) => remote_card(ui, state, &host),
+                None if !crate::link::runs_here() => {
+                    left = link_card(ui, "an NVIDIA or AMD card", &crate::link::missing(state.family.make()));
+                }
                 None => run = local_card(ui, state),
             }
         });
-    state.show_setup = open && !run;
+    state.show_setup = open && !run && !left;
     if run {
         start_setup(state, &anchor.ctx);
     }
@@ -325,18 +341,13 @@ thread_local! {
 
 /// The setup card while a Link host runs this tab's jobs.
 fn remote_card(ui: &mut egui::Ui, state: &GenerateState, host: &str) {
-    ui.add(
-        egui::Label::new(RichText::new(format!("Runs on {host}")).font(semibold(13.0)).color(TEXT())).truncate(),
-    )
-    .on_hover_text("Settings → Link: this PC uses that PC's GPU and models");
-    ui.add_space(4.0);
     let note = match &state.remote_catalog {
         None if catalog_error().is_some() => "Couldn't get its models",
         None => "Checking its models…",
         Some(c) if !c.installed => "Generation isn't set up there",
         Some(_) => "Its GPU and models",
     };
-    ui.add(egui::Label::new(RichText::new(note).font(medium(11.5)).color(MUTED())).wrap());
+    host_card(ui, host, note);
 }
 
 /// The family picker's width in the model bar, and its list's.
@@ -503,6 +514,29 @@ pub(super) fn picker(
         crate::settings::paint_chevron(ui.painter(), chevron, turn, if hot { TEXT() } else { MUTED() });
     }
     resp
+}
+
+/// A place in a bar, over `rect`, that what's chosen has no use for: `text`
+/// says so where the value would be, and `tip` why.
+pub(super) fn unavailable(ui: &mut egui::Ui, rect: egui::Rect, caption: &str, text: &str, tip: &str) {
+    let resp = ui.interact(rect, ui.id().with(("unavailable", caption)), egui::Sense::hover()).on_hover_text(tip);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, false, format!("{caption}: {text}")));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let ink = faint().gamma_multiply(0.7);
+    let left = rect.left() + 14.0;
+    let (caption, text, caption_h, text_h) = ui.fonts_mut(|f| {
+        (
+            f.layout_no_wrap(caption.to_string(), semibold(10.5), ink),
+            f.layout_no_wrap(text.to_string(), semibold(13.0), ink),
+            f.row_height(&semibold(10.5)),
+            f.row_height(&semibold(13.0)),
+        )
+    });
+    let top = rect.center().y - (caption_h + text_h) / 2.0;
+    ui.painter().galley(egui::pos2(left, top), caption, ink);
+    ui.painter().galley(egui::pos2(left, top + caption_h), text, ink);
 }
 
 /// The prompt box, `height` tall: the prompt (long text scrolls inside)
@@ -771,6 +805,7 @@ fn session_line(ui: &mut egui::Ui, state: &GenerateState) {
     at(ui, row).add(egui::Label::new(RichText::new(text).font(medium(11.5)).color(MUTED())).truncate());
 }
 
+mod depth;
 mod enhance;
 /// How a picture was made, over the picture itself.
 pub(super) mod made;

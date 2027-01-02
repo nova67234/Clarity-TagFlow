@@ -31,6 +31,18 @@ pub enum SettingsTab {
     Updates,
 }
 
+/// Ask for the settings window at `tab`, from somewhere that hasn't got the
+/// settings at hand: the app takes it on its next frame ([`tab_asked_for`]).
+pub(crate) fn ask_for_tab(ctx: &egui::Context, tab: SettingsTab) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_tab_asked_for"), Some(tab)));
+    ctx.request_repaint();
+}
+
+/// The tab [`ask_for_tab`] was called for, once.
+pub(crate) fn tab_asked_for(ctx: &egui::Context) -> Option<SettingsTab> {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Option<SettingsTab>>(egui::Id::new("settings_tab_asked_for")).take())
+}
+
 /// The overall UI layout: the classic three panels, or a full-window gallery.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Layout {
@@ -828,19 +840,15 @@ fn advanced_tab(ui: &mut egui::Ui, settings: &mut Settings) {
             ),
             on,
         );
-        // (No Text to Image on a Mac.)
-        #[cfg(not(target_os = "macos"))]
-        {
-            row_sep(ui);
-            feature_row(
-                ui,
-                egui::include_image!("../icons/info.svg"),
-                "See how an image was made",
-                "In Text to Image, the picture on show gets an info button in its bottom right corner. It shows the \
-                 prompt, model and settings over the picture, with a button to remake it.",
-                on,
-            );
-        }
+        row_sep(ui);
+        feature_row(
+            ui,
+            egui::include_image!("../icons/info.svg"),
+            "See how an image was made",
+            "In Text to Image, the picture on show gets an info button in its bottom right corner. It shows the \
+             prompt, model and settings over the picture, with a button to remake it.",
+            on,
+        );
     });
     crate::save_place::view::show(ui, &mut settings.save_place, on);
     ui.add_enabled_ui(on, |ui| {
@@ -1451,7 +1459,7 @@ fn ai_model_tab(ui: &mut egui::Ui, settings: &mut Settings, llm: &mut crate::llm
                     }
                 },
             );
-            if cfg!(not(target_os = "macos")) {
+            if crate::link::runs_here() {
                 row_sep(ui);
                 toggle_row(
                     ui,

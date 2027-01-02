@@ -72,6 +72,7 @@ Click a picture to see it bigger.
 
 ### 🤖 AI tools
 - **Image generation** — **Krea 2**, **Flux** (schnell/dev), **Z-Image Turbo**, **SDXL** and **Anima**, with LoRA support, driven by a self-installing ComfyUI backend. Click *Setup Requirements* and it downloads everything.
+- **Depth control** — give **Krea 2** a picture to follow: the new one gets its pose, shapes and camera angle, with any look you describe. The *Depth* bar in Text to Image, one download.
 - **Video generation** — **LTX**, **Wan** and **MiniMax H3** make short videos from a prompt, or from a picture to start with. LTX and MiniMax H3 make the sound too.
 - **LoRA training** — train your own **Krea 2** LoRAs (and, experimentally, Z-Image) in *Settings → AI Training*:
   - one-click trainer setup, with a free-space check before the big downloads;
@@ -96,7 +97,8 @@ Click a picture to see it bigger.
 - **Web research and PDFs** — let it look things up and show its sources, or give it a PDF to answer from.
 
 ### 🔗 Link: two PCs working together
-- **Use your strong PC from your other one** — its AI chat, image and video making, and LoRA training run there, and the results come back to you.
+- **Use your strong PC from your other one** — its AI chat, image and video making, 3D models and LoRA training run there, and the results come back to you. Your other one can be a Mac.
+- **Send it your LoRAs** — right-click a LoRA of yours and pick *Upload*, and the strong PC can make images with it.
 - **Send files between them** — images and videos along with their tags, and zip archives.
 - **Private** — only on your own network, encrypted end to end, and paired with a one-time 6-digit code.
 - **Works in the background** — the sharing PC can keep going with the app closed, or start with the computer.
@@ -117,7 +119,7 @@ Grab the latest version from the **[Releases page](https://github.com/nova67234/
 |---|---|---|
 | 🪟 Windows | `ClarityTagFlow-Setup.exe` | Installer (recommended), with every feature |
 | 🪟 Windows | `ClarityTagFlow-windows.zip` | Portable — unzip and run |
-| 🍎 macOS (Apple Silicon) | `ClarityTagFlow-macOS.dmg` | Newest one is in [v6.2.21](https://github.com/nova67234/Clarity-TagFlow/releases/tag/v6.2.21). No image, video or 3D making and no LoRA training on this one; AI chat through Link only |
+| 🍎 macOS (Apple Silicon) | `ClarityTagFlow-macOS.dmg` | Not every release has one: take the newest that does. From v6.2.23 on, images, videos, 3D models, LoRA training and the AI chat work through a PC connected with Link |
 | 🐧 Linux | `ClarityTagFlow-linux.tar.gz` | Built on Ubuntu 24.04. AI chat through Link only |
 
 ### Requirements
@@ -125,7 +127,7 @@ Grab the latest version from the **[Releases page](https://github.com/nova67234/
 - 🎬 **Video playback** (Windows): uses your installed [VLC](https://www.videolan.org/); the app offers an install link if it's missing.
 - 🏋️ **LoRA training**: a graphics card with **12 GB of VRAM or more** (or a paired Link PC that has one) and roughly **40 GB of free disk** for the trainer and the Krea 2 models, which *Set up* downloads for you.
 - 🤖 **Image and video generation**: an **NVIDIA** card, or on Windows a **recent AMD Radeon** (RX 7000 and 9000 series, and the newest built-in ones like the 8060S). *Setup Requirements* downloads everything else. No card like that? Use another PC's through **Link**.
-- 🧊 **Pixal3D**: an **NVIDIA** card. *Setup Requirements* downloads everything else.
+- 🧊 **Pixal3D**: an **NVIDIA** card, or another PC's through **Link**. *Setup Requirements* downloads everything else.
 
 ---
 

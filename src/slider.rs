@@ -199,8 +199,7 @@ fn palette() -> Palette {
 }
 
 /// The value pill's fill, outline and text colours, for a number box that
-/// sits with the sliders (Text to Image's seed: not built on macOS).
-#[cfg(not(target_os = "macos"))]
+/// sits with the sliders (Text to Image's seed).
 pub(crate) fn pill_colors() -> (Color32, Color32, Color32) {
     let p = palette();
     (p.pill, p.pill_edge, p.pill_text)

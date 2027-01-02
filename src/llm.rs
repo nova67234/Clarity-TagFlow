@@ -46,7 +46,6 @@ static IMAGE_MODEL_STEPS_ASIDE: AtomicBool = AtomicBool::new(false);
 
 /// See [`IMAGE_MODEL_STEPS_ASIDE`]: set before a message that will load the
 /// model, cleared if the message couldn't be sent after all.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn image_model_steps_aside(first: bool) {
     IMAGE_MODEL_STEPS_ASIDE.store(first, Ordering::SeqCst);
 }
@@ -628,7 +627,6 @@ static RETIRED: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::
 /// models. Text to Image does before it launches ComfyUI for the work
 /// assistant: on a graphics card both share, ComfyUI doesn't come up while
 /// the chat model is still on it.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn wait_for_retired(limit: std::time::Duration) {
     let until = std::time::Instant::now() + limit;
     loop {
@@ -2889,7 +2887,6 @@ impl LlmState {
         let Some(chat) = self.chats.iter_mut().find(|c| c.id == chat_id) else { return };
         let Some(asked) = chat.msgs.iter().rposition(|m| m.role == ChatRole::User) else { return };
         let Some(reply) = chat.msgs.last_mut().filter(|m| m.role == ChatRole::Model) else { return };
-        #[cfg(not(target_os = "macos"))]
         crate::generate::diag_post(
             "work assistant reply",
             format!("complete={complete}\nthinking={:?}\n--- reply as the model wrote it ---\n{}", reply.thinking, reply.text),
@@ -3059,7 +3056,6 @@ impl LlmState {
         if stopped {
             return;
         }
-        #[cfg(not(target_os = "macos"))]
         crate::generate::diag_post("work assistant read-back", format!("{}\n--- answer ---\n{}", checking.check.question(), checking.answer));
         let answer = split_channels(&checking.answer).1;
         if ok && !checking.check.answered(&answer) {
@@ -3163,7 +3159,6 @@ impl LlmState {
     /// The assistant has started a generation: the chat model steps aside,
     /// so the image model has the graphics card — at once (`unload_now`; the
     /// reply's voice plays on). The next message loads it again.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn step_aside(&mut self) {
         self.unload_now();
     }
@@ -4025,7 +4020,6 @@ mod worker {
         };
         // The image model is idle and may have the graphics card: it steps
         // aside first (see `IMAGE_MODEL_STEPS_ASIDE`).
-        #[cfg(not(target_os = "macos"))]
         if super::IMAGE_MODEL_STEPS_ASIDE.swap(false, std::sync::atomic::Ordering::SeqCst) {
             load_send(Msg::Status("Freeing the graphics card…".into()));
             crate::generate::stop_server_if_ours();

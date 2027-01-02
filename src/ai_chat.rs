@@ -1249,8 +1249,7 @@ fn message(ui: &mut egui::Ui, llm: &mut LlmState, index: usize, streaming: bool)
 
     // Action row under every finished reply: copy / regenerate / listen
     // (copy and listen only when there's text to copy or read).
-    // (Text to Image isn't in the macOS build.)
-    let to_image = krea_prompt && has_text && cfg!(not(target_os = "macos"));
+    let to_image = krea_prompt && has_text;
     if !streaming {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
@@ -3373,7 +3372,6 @@ mod tests {
     /// A Krea 2 prompt has its own button, at the bottom right corner under
     /// it — apart from the copy, retry and listen icons — which hands the
     /// prompt over for Text to Image. Other replies haven't.
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_krea_prompt_can_be_taken_to_text_to_image() {
         use crate::llm::{ChatMsg, ChatRole, LlmState};

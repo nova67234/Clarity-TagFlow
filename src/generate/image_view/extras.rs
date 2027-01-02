@@ -4,7 +4,9 @@
 //! picture tiles as in the Model list, each keeping its picture's shape (as
 //! the left panel's do). A click turns one on — ringed, its weight slider
 //! along its foot under its name; its ⓘ fills the list with its details; and
-//! favorites (right-click) come first, with the left panel's heart.
+//! favorites (right-click) come first, with the left panel's heart. While a
+//! Link host makes everything, this computer's own LoRAs that it hasn't got
+//! come last, to be uploaded to it.
 
 use super::models::{
     CAPTION_GAP, CAPTION_H, CORNER, FOOTER_H, Loading, MARGIN, NAME_BLUE, TILE_ASPECT, TILE_GAP, blank, caption,
@@ -261,9 +263,9 @@ fn apply_sniffs(state: &mut GenerateState) {
 fn pick_up_previews(ui: &egui::Ui, state: &mut GenerateState, kind: Extra) {
     match kind {
         Extra::Loras => {
-            let dir = lora_thumbs_dir();
+            let (theirs, own) = (lora_thumbs_dir(), local_lora_thumbs_dir());
             for l in &mut state.loras {
-                pick_up_lora_preview(ui, l, &dir);
+                pick_up_lora_preview(ui, l, if l.here { &own } else { &theirs });
             }
         }
         Extra::Embeddings => {
@@ -287,6 +289,9 @@ struct Item {
     selected: bool,
     /// Made for another family.
     off: bool,
+    /// Only on this computer: the Link host that makes everything hasn't got
+    /// it ([`LoraEntry::here`]).
+    here: bool,
     fave: bool,
     /// Civitai has no preview of it.
     missing: bool,
@@ -302,6 +307,7 @@ fn items(state: &GenerateState, kind: Extra) -> Vec<Item> {
         sniffed,
         selected,
         off: !base.matches(family),
+        here: false,
         fave: is_fave(state, &fave_id(kind.kind(), file)),
         missing,
     };
@@ -312,7 +318,7 @@ fn items(state: &GenerateState, kind: Extra) -> Vec<Item> {
             .enumerate()
             .map(|(i, l)| {
                 let name = l.file.trim_end_matches(".safetensors");
-                item(i, &l.file, name, l.base, l.sniffed, l.selected, l.thumb_missing)
+                Item { here: l.here, ..item(i, &l.file, name, l.base, l.sniffed, l.selected, l.thumb_missing) }
             })
             .collect(),
         Extra::Embeddings => state
@@ -337,14 +343,19 @@ enum Row {
     Tile(Item),
 }
 
+/// The caption over the ones the Link host hasn't got.
+const ONLY_HERE: &str = "On this computer: right-click to upload";
+
 /// The list's rows — the favorites first, then this family's, then (when
-/// asked for) other families' — and how many are other families'.
+/// asked for) other families', and last the ones to upload — and how many are
+/// other families'.
 fn rows(state: &mut GenerateState, kind: Extra) -> (Vec<Row>, usize) {
     let all = items(state, kind);
     let others_shown = *show_other(state, kind);
     let hidden = all.iter().filter(|it| it.off).count();
     let shown = all.into_iter().filter(|it| !it.off || others_shown);
-    let (faves, rest): (Vec<Item>, Vec<Item>) = shown.partition(|it| it.fave);
+    let (own, shown): (Vec<Item>, Vec<Item>) = shown.partition(|it| it.here);
+    let (faves, rest): (Vec<Item>, Vec<Item>) = shown.into_iter().partition(|it| it.fave);
     let (ours, others): (Vec<Item>, Vec<Item>) = rest.into_iter().partition(|it| !it.off);
     let mut rows = Vec::new();
     if !faves.is_empty() {
@@ -358,6 +369,10 @@ fn rows(state: &mut GenerateState, kind: Extra) -> (Vec<Row>, usize) {
     if !others.is_empty() {
         rows.push(Row::Caption("For other models"));
         rows.extend(others.into_iter().map(Row::Tile));
+    }
+    if !own.is_empty() {
+        rows.push(Row::Caption(ONLY_HERE));
+        rows.extend(own.into_iter().map(Row::Tile));
     }
     (rows, hidden)
 }
@@ -580,7 +595,9 @@ fn tile(ui: &mut egui::Ui, state: &mut GenerateState, kind: Extra, it: &Item, wi
     if menu(state, kind, it, &resp) {
         return;
     }
-    if info {
+    // (One the host hasn't got can't be turned on: its details have the
+    // upload.)
+    if info || (it.here && resp.clicked()) {
         state.extras_info = Some(it.file.clone());
     } else if resp.clicked() {
         let on = selected(state, kind, it.i);
@@ -629,10 +646,28 @@ fn chips(ui: &mut egui::Ui, state: &mut GenerateState, i: usize, right_bottom: e
     right_bottom.x - right - 4.0
 }
 
-/// A tile's right-click menu: favorite (or not), its picture, and delete
-/// (on this PC). True when it's deleting.
+/// It can be uploaded to the PC that makes everything: a LoRA that isn't there
+/// yet (or, where nothing can be made without one, that has none to go to).
+fn can_upload(state: &GenerateState, kind: Extra, it: &Item) -> bool {
+    kind == Extra::Loras && (it.here || (state.remote_host.is_none() && !crate::link::runs_here()))
+}
+
+/// Upload it, or call its upload off.
+fn upload(ctx: &egui::Context, state: &GenerateState, it: &Item) {
+    if lora_upload::going(&it.file) {
+        lora_upload::stop(&it.file);
+    } else {
+        lora_upload::start(&it.file, state.family.make(), ctx);
+    }
+}
+
+/// A tile's right-click menu: favorite (or not), its picture, its upload to
+/// the PC that makes everything, and delete (on this PC). True when it's
+/// deleting.
 fn menu(state: &mut GenerateState, kind: Extra, it: &Item, resp: &egui::Response) -> bool {
     let (mut faved, mut set, mut delete) = (false, false, false);
+    let mut send = false;
+    let uploadable = can_upload(state, kind, it);
     egui::Popup::context_menu(resp).frame(crate::zoom::menu_frame()).show(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         if fave_item(ui, it.fave) {
@@ -644,8 +679,19 @@ fn menu(state: &mut GenerateState, kind: Extra, it: &Item, resp: &egui::Response
             set = true;
             ui.close();
         }
+        if uploadable {
+            let (icon, label) = if lora_upload::going(&it.file) {
+                (egui::include_image!("../../../icons/close.svg"), "Stop Upload")
+            } else {
+                (egui::include_image!("../../../icons/upload.svg"), "Upload")
+            };
+            if crate::zoom::menu_item(ui, icon, label) {
+                send = true;
+                ui.close();
+            }
+        }
         // (Another PC's is its owner's to delete.)
-        if picker_host().is_none() {
+        if it.here || picker_host().is_none() {
             crate::zoom::menu_sep(ui);
             let label = match kind {
                 Extra::Loras => "Delete LoRA…",
@@ -660,13 +706,20 @@ fn menu(state: &mut GenerateState, kind: Extra, it: &Item, resp: &egui::Response
     if faved {
         toggle_fave(state, &fave_id(kind.kind(), &it.file));
     }
+    if send {
+        upload(&resp.ctx, state, it);
+    }
     if set
         && let Some(src) = rfd::FileDialog::new()
             .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
             .pick_file()
     {
         match kind {
-            Extra::Loras => set_lora_thumbnail(&mut state.loras[it.i], &lora_thumbs_dir(), &src),
+            Extra::Loras => {
+                let l = &mut state.loras[it.i];
+                let dir = l.thumbs();
+                set_lora_thumbnail(l, &dir, &src);
+            }
             Extra::Embeddings => set_embedding_thumbnail(&mut state.embeddings[it.i], &embedding_thumbs_dir(), &src),
         }
     }
@@ -762,14 +815,27 @@ fn details(ui: &mut egui::Ui, state: &mut GenerateState, kind: Extra, file: &str
             }
             ui.add_space(8.0);
 
-            // On or off, and how strong.
+            // On or off, and how strong — or, where it can't be used yet, its
+            // upload.
             let use_it = match kind {
                 Extra::Loras => "Use this LoRA",
                 Extra::Embeddings => "Use this embedding",
             };
-            setting_row(ui, use_it, |ui| {
-                crate::settings::switch(ui, selected(state, kind, it.i));
-            });
+            if it.here {
+                let host = state.remote_host.clone().unwrap_or_else(|| "the PC".to_string());
+                let why = format!("{host} makes the pictures, and doesn't have this LoRA yet.");
+                ui.label(RichText::new(why).font(medium(12.0)).color(MUTED()));
+                ui.add_space(2.0);
+                let going = lora_upload::going(&it.file);
+                let label = if going { "Stop Upload".to_string() } else { format!("Upload to {host}") };
+                if crate::view_parts::wide_button(ui, &label, true).clicked() {
+                    upload(ui.ctx(), state, &it);
+                }
+            } else {
+                setting_row(ui, use_it, |ui| {
+                    crate::settings::switch(ui, selected(state, kind, it.i));
+                });
+            }
             if *selected(state, kind, it.i) {
                 slider_row(
                     ui,
@@ -855,7 +921,7 @@ fn copy_heading(ui: &mut egui::Ui, heading: &str, text: &str, id: egui::Id) {
 fn lora_facts(ui: &mut egui::Ui, state: &mut GenerateState, i: usize, id: egui::Id) {
     let l = &mut state.loras[i];
     if l.info.is_none() {
-        l.info = match picker_host() {
+        l.info = match picker_host().filter(|_| !l.here) {
             Some(_) => remote_lora_info_cached(&l.file, ui.ctx()),
             None => Some(read_lora_info(&comfy_base().join("ComfyUI").join("models").join("loras").join(&l.file))),
         };

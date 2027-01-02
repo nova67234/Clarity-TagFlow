@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui::{Align, Color32, Layout, Margin, RichText};
 
-use super::{Installed, Pixal3DState, SHAPE, STRUCTURE, Stage, TEXTURE, TRIANGLES};
+use super::remote::{self, Place};
+use super::{Installed, Pixal3DState, RESOLUTIONS, SHAPE, STRUCTURE, Stage, TEXTURE, TEXTURE_SIZES, TRIANGLES};
 use crate::settings::hairline;
 use crate::slider::PillSlider;
 use crate::tag_manager::{HEADER_H, PillLook, at, faint, medium, pill, pill_width, semibold, view_header, well};
@@ -57,7 +58,7 @@ fn controls_height(setting: Setting) -> f32 {
 /// file selected in the browser, which the model is made from.
 pub fn show(ui: &mut egui::Ui, state: &mut Pixal3DState, current_image: Option<&Path>) {
     super::drain_runner(state, ui.ctx());
-    let installed = super::installed();
+    let place = remote::place();
 
     // What's under the picture is settled before any of it is drawn: a click
     // in one row mustn't change another's height in the frame they were
@@ -76,9 +77,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut Pixal3DState, current_image: Option<&
     let mut column = |ui: &mut egui::Ui| {
         // (The gaps are given in full.)
         ui.spacing_mut().item_spacing.y = 0.0;
-        header(ui, state, installed);
+        header(ui, state, &place);
         ui.add_space(GAP);
-        picture_box(ui, state, installed, current_image, picture_h);
+        picture_box(ui, state, &place, current_image, picture_h);
         ui.add_space(GAP);
         settings_bar(ui, state, open);
         ui.add_space(GAP);
@@ -103,15 +104,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut Pixal3DState, current_image: Option<&
     }
 }
 
-/// The status line and its colour. Until everything is there it says what is
+/// The status line and its colour. Until a run can start it says what is
 /// needed (the setup button has it): "Ready" would send a first run nowhere,
 /// and a setup calls itself done without nvdiffrast, which it can't bundle.
-fn shown_status(state: &Pixal3DState, installed: Installed) -> (&str, Color32) {
+fn shown_status<'a>(state: &'a Pixal3DState, place: &Place) -> (&'a str, Color32) {
     if state.status_err {
         (&state.status, RED)
     } else if state.running {
         (&state.status, ACCENT1())
-    } else if installed != Installed::Yes {
+    } else if let Place::Nowhere(_) = place {
+        (NO_PC, ACCENT1())
+    } else if !place.ready() {
         ("Setup needed", ACCENT1())
     } else {
         (&state.status, GREEN)
@@ -120,8 +123,8 @@ fn shown_status(state: &Pixal3DState, installed: Installed) -> (&str, Color32) {
 
 /// The header: the orb, the title with the status under it, and the setup
 /// button, which carries a dot while its card has something to see to.
-fn header(ui: &mut egui::Ui, state: &mut Pixal3DState, installed: Installed) {
-    let (status, color) = shown_status(state, installed);
+fn header(ui: &mut egui::Ui, state: &mut Pixal3DState, place: &Place) {
+    let (status, color) = shown_status(state, place);
     let status = status.to_string();
     state.orb.set_state(if state.status_err {
         crate::ai_orb::OrbState::Error
@@ -131,27 +134,28 @@ fn header(ui: &mut egui::Ui, state: &mut Pixal3DState, installed: Installed) {
         crate::ai_orb::OrbState::Idle
     });
     let gear = view_header(ui, &mut state.orb, None, "Pixal3D", &status, color, "Setup", state.show_setup);
-    if installed != Installed::Yes && ui.is_rect_visible(gear.rect) {
+    if !place.ready() && ui.is_rect_visible(gear.rect) {
         setup_dot(ui, gear.rect);
     }
     if gear.clicked() {
         state.show_setup = !state.show_setup;
     }
-    setup_card(&gear, state, installed);
+    setup_card(&gear, state, place);
 }
 
 /// The setup card's width.
 const SETUP_W: f32 = 248.0;
 
 /// The card under the setup button: Setup Requirements and how far it got,
-/// and the Hugging Face token for a gated model of one's own.
-fn setup_card(anchor: &egui::Response, state: &mut Pixal3DState, installed: Installed) {
+/// and the Hugging Face token for a gated model of one's own — or, where runs
+/// go to a Link host, which; and where they can't, how to get one.
+fn setup_card(anchor: &egui::Response, state: &mut Pixal3DState, place: &Place) {
     if !state.show_setup {
         return;
     }
     // (The card closes on Escape by itself.)
     let mut open = true;
-    let mut run = false;
+    let (mut run, mut left) = (false, false);
     egui::Popup::from_response(anchor)
         .open_bool(&mut open)
         .align(egui::RectAlign::BOTTOM_END)
@@ -162,9 +166,16 @@ fn setup_card(anchor: &egui::Response, state: &mut Pixal3DState, installed: Inst
         .show(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.set_width(SETUP_W - 28.0);
-            run = setup_controls(ui, state, installed);
+            match place {
+                Place::Here(installed) => run = setup_controls(ui, state, *installed),
+                Place::Host { name, ready: true } => host_card(ui, name, "Its GPU and models"),
+                Place::Host { name, .. } => {
+                    host_card(ui, name, "Pixal3D isn't set up there yet: open it on that PC and run Setup Requirements.");
+                }
+                Place::Nowhere(missing) => left = link_card(ui, "an NVIDIA card", missing),
+            }
         });
-    state.show_setup = open && !run;
+    state.show_setup = open && !run && !left;
     if run {
         super::start_setup(state, &anchor.ctx);
     }
@@ -284,7 +295,7 @@ impl Preview {
 fn picture_box(
     ui: &mut egui::Ui,
     state: &mut Pixal3DState,
-    installed: Installed,
+    place: &Place,
     current: Option<&Path>,
     height: f32,
 ) {
@@ -326,13 +337,14 @@ fn picture_box(
     let width = pill_width(ui, "Generate 3D", &look, true, 18.0);
     let button = egui::Rect::from_min_max(egui::pos2(footer.right() - width, footer.top()), footer.max);
     let icon = egui::include_image!("../../icons/3D.svg");
+    let why_not = place.why_not();
     let clicked = pill(&mut at(ui, button), "Generate 3D", Some(icon), &look, FOOTER_H, 18.0, enabled)
         .on_hover_text(if state.running {
             "Wait for the running job to finish"
         } else if picture.is_none() {
             "Pick a picture first"
-        } else if installed != Installed::Yes {
-            "Run Setup Requirements first"
+        } else if !place.ready() {
+            why_not.as_str()
         } else {
             "Make a 3D model of what's in this picture"
         })
@@ -345,11 +357,11 @@ fn picture_box(
         );
         named(ui, words, "Picture", &name);
         if clicked {
-            if installed == Installed::Yes {
+            if place.ready() {
                 super::start_generate(state, ui.ctx(), path);
             } else {
-                // (Its hover says to run Setup Requirements first: a click
-                // shows where that is.)
+                // (Its hover says what's needed first: a click shows where
+                // that is.)
                 state.show_setup = true;
             }
         }
@@ -444,7 +456,7 @@ fn short_count(n: i32) -> String {
 /// The Resolution setting, open: how finely the shape is worked out, and
 /// whether the models share the GPU's memory or take turns in it.
 fn resolution_editor(ui: &mut egui::Ui, state: &mut Pixal3DState) {
-    choice_row(ui, "pixal3d_resolution", "Resolution", &mut state.settings.resolution, &[(1024, "1024"), (1536, "1536")]);
+    choice_row(ui, "pixal3d_resolution", "Resolution", &mut state.settings.resolution, &[(RESOLUTIONS[0], "1024"), (RESOLUTIONS[1], "1536")]);
     let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), EDITOR_ROW_H), egui::Sense::hover());
     let mut line = at(ui, row);
     line.add(egui::Label::new(RichText::new("Low VRAM").font(medium(12.5)).color(MUTED())));
@@ -499,7 +511,7 @@ fn mesh_editor(ui: &mut egui::Ui, state: &mut Pixal3DState) {
     let slider = PillSlider::new(&mut thousands, 10..=1000).step_by(10.0).suffix("k");
     slider_row(ui, Some("Triangles"), slider.default_value(f64::from(TRIANGLES / 1000)));
     s.triangles = thousands * 1000;
-    choice_row(ui, "pixal3d_texture", "Texture", &mut s.texture_size, &[(1024, "1K"), (2048, "2K"), (4096, "4K")]);
+    choice_row(ui, "pixal3d_texture", "Texture", &mut s.texture_size, &TEXTURE_SIZES.into_iter().zip(["1K", "2K", "4K"]).collect::<Vec<_>>());
 }
 
 #[cfg(test)]

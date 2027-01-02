@@ -1601,7 +1601,13 @@ impl DownloadDirs {
     fn dir_for(&self, resource_type: &str) -> String {
         let cat = dl_category(resource_type);
         let d = self.get(cat);
-        if d.trim().is_empty() { self.other.trim().to_string() } else { d.trim().to_string() }
+        let set = if d.trim().is_empty() { self.other.trim() } else { d.trim() };
+        // (On a computer that has nothing of its own to use a LoRA with, one
+        // goes where Text to Image lists it, to be uploaded from there.)
+        if set.is_empty() && cat == DlCat::Lora && !crate::link::runs_here() {
+            return crate::train::krea2::comfy_loras_dir().to_string_lossy().into_owned();
+        }
+        set.to_string()
     }
     /// True once at least one folder is configured.
     fn any_set(&self) -> bool {

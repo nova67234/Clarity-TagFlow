@@ -382,13 +382,11 @@ pub(crate) fn run() -> i32 {
             log("unloading the AI model (unused for 10 minutes)");
             crate::llm::release_shared_worker();
         }
-        #[cfg(not(target_os = "macos"))]
         if idle > Duration::from_secs(15 * 60) {
             crate::generate::stop_server_if_ours();
         }
     }
     host.stop();
-    #[cfg(not(target_os = "macos"))]
     crate::generate::stop_server_if_ours();
     let _ = std::fs::remove_file(state_path());
     log("background host stopped");

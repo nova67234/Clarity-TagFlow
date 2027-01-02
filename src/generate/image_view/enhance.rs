@@ -138,11 +138,14 @@ fn start(state: &mut GenerateState, ctx: &egui::Context, idea: String) {
     let (brief, ack) = if video {
         (super::video::brief(state), super::video::ACK)
     } else {
-        (crate::krea_prompt::brief(false, false), crate::krea_prompt::ACK)
+        let mut brief = crate::krea_prompt::brief(false, false);
+        if state.depth_picture.is_some() && state.imported_workflow.is_none() {
+            brief.push_str(super::depth::BRIEF);
+        }
+        (brief, crate::krea_prompt::ACK)
     };
     // The chat model is about to load, and on a graphics card the two share
     // an idle image model has it: that steps aside first.
-    #[cfg(not(target_os = "macos"))]
     crate::llm::image_model_steps_aside(
         crate::generate::amd_takes_turns() && !crate::llm::worker_loaded() && !state.running,
     );
@@ -152,7 +155,6 @@ fn start(state: &mut GenerateState, ctx: &egui::Context, idea: String) {
             state.enhance = Some(job);
         }
         Err(why) => {
-            #[cfg(not(target_os = "macos"))]
             crate::llm::image_model_steps_aside(false);
             state.enhance_err = Some(why);
         }

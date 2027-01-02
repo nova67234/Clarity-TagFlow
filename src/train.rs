@@ -792,9 +792,28 @@ impl TrainState {
         } else {
             None
         };
+        // (Nothing trains on a computer that can't: whatever is set, it's a Link
+        // PC — the one picked, or the best.)
+        if !crate::link::runs_here() {
+            let picked = self.link_hosts.iter().find(|h| {
+                ts.compute_mode == ComputeMode::SpecificLink && h.key == ts.preferred_host_key && h.eligible()
+            });
+            return match picked.filter(|_| link_use_training).or(best_link) {
+                Some(host) => ResolvedTarget::Remote(host.clone()),
+                None if !link_use_training => {
+                    ResolvedTarget::Unavailable("Turn on \"AI training\" in Settings → Link to train on a connected PC.".into())
+                }
+                None => ResolvedTarget::Unavailable(format!(
+                    "Training runs on a PC with {MIN_KREA2_VRAM_LABEL} of VRAM or more. Pair one in Settings → Link and click Scan PCs."
+                )),
+            };
+        }
         match ts.compute_mode {
             ComputeMode::Auto => {
-                if self.local_gpu.can_train_krea2() {
+                // (A GPU that shares the PC's memory is the slow way when a
+                // graphics card can be had over Link.)
+                let card_on_link = best_link.is_some_and(|host| host.has_card());
+                if self.local_gpu.can_train_krea2() && !(self.local_gpu.shares_memory() && card_on_link) {
                     ResolvedTarget::Local(self.local_gpu.clone())
                 } else if let Some(host) = best_link {
                     ResolvedTarget::Remote(host.clone())
@@ -807,8 +826,10 @@ impl TrainState {
             }
             ComputeMode::MostVram => {
                 let local_v = if self.local_gpu.can_train_krea2() { self.local_gpu.vram_total_gb } else { 0.0 };
+                // A graphics card's before any that is shared with the PC.
+                let card_here = !self.local_gpu.shares_memory();
                 if let Some(host) = best_link
-                    && host.vram_gb > local_v + 0.5
+                    && if host.has_card() == card_here { host.vram_gb > local_v + 0.5 } else { host.has_card() }
                 {
                     return ResolvedTarget::Remote(host.clone());
                 }
@@ -1248,12 +1269,10 @@ impl TrainState {
         }
         // The chat model is about to load, and on a graphics card the two
         // share, an idle image model has it: that steps aside first.
-        #[cfg(not(target_os = "macos"))]
         crate::llm::image_model_steps_aside(!crate::llm::worker_loaded() && crate::generate::amd_takes_turns());
         match crate::llm::ask_once_about(ctx, job.brief.clone(), CAPTION_ACK, ask, Some(image.clone()), params) {
             Ok(asked) => job.current = Some((image, asked)),
             Err(why) => {
-                #[cfg(not(target_os = "macos"))]
                 crate::llm::image_model_steps_aside(false);
                 // Nothing to ask: no model, or one that reads text only.
                 let written = job.written;
@@ -1807,7 +1826,6 @@ fn run_remote_training(
 /// over — finished, failed or cancelled — none of the other person's images,
 /// captions or LoRA remain on this PC, and nothing was added to this PC's own
 /// LoRA list.
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn serve_remote(call: &crate::link::Incoming, ctx: &egui::Context) -> Result<Value, String> {
     if krea2::training_in_progress() {
         return Err("This host is already training a LoRA. Try again when it finishes.".into());
@@ -2003,7 +2021,10 @@ pub fn settings_tab(
         });
         row_sep(ui);
 
-        let local_sub = if train.local_gpu.can_train_krea2() {
+        let here = crate::link::runs_here();
+        let local_sub = if !here {
+            "Trains on a PC connected through Link: training needs an NVIDIA or AMD card.".to_string()
+        } else if train.local_gpu.can_train_krea2() {
             format!("{} — {}", train.local_gpu.label(), plan.tier_label)
         } else {
             format!(
@@ -2011,9 +2032,13 @@ pub fn settings_tab(
                 train.local_gpu.label()
             )
         };
-        row_with(ui, "This PC", Some(&local_sub), PILL_W, |ui| {
-            if train.local_gpu.can_train_krea2() {
-                status_pill(ui, &format!("{:.0} GB VRAM", train.local_gpu.vram_total_gb), GREEN);
+        row_with(ui, if here { "This PC" } else { "This computer" }, Some(&local_sub), PILL_W, |ui| {
+            if !here {
+                status_pill(ui, "Uses Link", MUTED());
+            } else if train.local_gpu.can_train_krea2() {
+                let shared = train.local_gpu.shares_memory();
+                let pill = format!("{:.0} GB {}", train.local_gpu.vram_total_gb, if shared { "shared" } else { "VRAM" });
+                status_pill(ui, &pill, GREEN);
             } else {
                 status_pill(ui, "Low VRAM", AMBER);
             }
@@ -2033,12 +2058,16 @@ pub fn settings_tab(
             });
         });
         ui.add_space(6.0);
-        let modes = [
-            (ComputeMode::Auto, ComputeMode::Auto.label()),
-            (ComputeMode::MostVram, ComputeMode::MostVram.label()),
-            (ComputeMode::LocalOnly, ComputeMode::LocalOnly.label()),
-            (ComputeMode::SpecificLink, ComputeMode::SpecificLink.label()),
-        ];
+        // (Where nothing trains here it's the best Link PC, or the one picked.)
+        let modes: &[ComputeMode] = if here {
+            &[ComputeMode::Auto, ComputeMode::MostVram, ComputeMode::LocalOnly, ComputeMode::SpecificLink]
+        } else {
+            if settings.train.compute_mode != ComputeMode::SpecificLink {
+                settings.train.compute_mode = ComputeMode::Auto;
+            }
+            &[ComputeMode::Auto, ComputeMode::SpecificLink]
+        };
+        let modes: Vec<_> = modes.iter().map(|m| (*m, m.label())).collect();
         let mode_w = segment_width(ui, modes.len(), 96.0);
         segmented_centered(ui, "train_compute_mode", &mut settings.train.compute_mode, &modes, mode_w);
         ui.add_space(6.0);
@@ -2113,7 +2142,7 @@ pub fn settings_tab(
         }
 
         // Setup row (shown whenever training locally OR local setup isn't ready yet).
-        if matches!(resolved, ResolvedTarget::Local(_)) || !train.install.ready() {
+        if here && (matches!(resolved, ResolvedTarget::Local(_)) || !train.install.ready()) {
             row_sep(ui);
             let what = base.label();
             if train.setup_running {
@@ -3587,6 +3616,89 @@ mod tests {
         assert_eq!(runs::remote_preview("preview_000250_1.png"), Some((250, PromptRole::NewScene)));
         assert_eq!(runs::remote_preview("preview_x_1.png"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where nothing trains (a Mac) every mode is a Link PC's, and without one
+    /// the reason says how to get it.
+    #[test]
+    fn a_computer_without_a_card_trains_on_a_link_pc() {
+        crate::link::RUNS_HERE_FOR_TEST.set(Some(false));
+        let mut st = TrainState::new();
+        let host = |key: &str, vram_gb: f32| crate::link::TrainingHost {
+            key: key.into(),
+            name: format!("PC {key}"),
+            addr: "192.168.1.20:47821".into(),
+            gpu_name: Some("RTX".into()),
+            vram_gb,
+            vram_free_gb: vram_gb,
+            shares_training: true,
+            training_ready: true,
+            paired: true,
+            active_receiver: false,
+        };
+        let picked = |st: &TrainState, mode, key: &str| {
+            let ts = TrainSettings { compute_mode: mode, preferred_host_key: key.into(), ..Default::default() };
+            match st.resolve_target(&ts, true) {
+                ResolvedTarget::Remote(h) => h.name,
+                ResolvedTarget::Unavailable(why) => why,
+                ResolvedTarget::Local(_) => "here".into(),
+            }
+        };
+        assert!(picked(&st, ComputeMode::Auto, "").contains("Pair one in Settings → Link"));
+        st.link_hosts = vec![host("small", 16.0), host("big", 32.0)];
+        for mode in [ComputeMode::Auto, ComputeMode::MostVram, ComputeMode::LocalOnly] {
+            assert_eq!(picked(&st, mode, "small"), "PC big");
+        }
+        assert_eq!(picked(&st, ComputeMode::SpecificLink, "small"), "PC small");
+        let off = st.resolve_target(&TrainSettings::default(), false);
+        assert!(matches!(off, ResolvedTarget::Unavailable(why) if why.contains("Turn on \"AI training\"")));
+        crate::link::RUNS_HERE_FOR_TEST.set(None);
+    }
+
+    /// A Radeon built into the processor trains by itself, but a graphics card
+    /// on a Link PC goes first, whichever has more memory; and it is never
+    /// what a PC with a card of its own sends its training to.
+    #[test]
+    fn a_graphics_card_goes_before_shared_memory() {
+        let radeon = "AMD Radeon(TM) 8060S Graphics";
+        let host = |name: &str, gpu: &str, vram_gb: f32| crate::link::TrainingHost {
+            key: name.into(),
+            name: name.into(),
+            addr: "192.168.1.20:47821".into(),
+            gpu_name: Some(gpu.into()),
+            vram_gb,
+            vram_free_gb: vram_gb,
+            shares_training: true,
+            training_ready: true,
+            paired: true,
+            active_receiver: false,
+        };
+        let mut st = TrainState::new();
+        let mut go = |here: (&str, f32, gpu::GpuBackend), hosts: Vec<crate::link::TrainingHost>, mode| {
+            st.local_gpu =
+                LocalGpu { name: Some(here.0.into()), vram_total_gb: here.1, vram_free_gb: here.1, backend: here.2 };
+            st.link_hosts = hosts;
+            match st.resolve_target(&TrainSettings { compute_mode: mode, ..Default::default() }, true) {
+                ResolvedTarget::Local(_) => "here".to_string(),
+                ResolvedTarget::Remote(h) => h.name,
+                ResolvedTarget::Unavailable(why) => why,
+            }
+        };
+        let shared = (radeon, 18.3, gpu::GpuBackend::Rocm);
+        let card = ("NVIDIA GeForce RTX 5080 Laptop GPU", 15.9, gpu::GpuBackend::Cuda);
+        let rtx = || host("rtx", "NVIDIA GeForce RTX 5080 Laptop GPU", 15.9);
+        for mode in [ComputeMode::Auto, ComputeMode::MostVram] {
+            assert_eq!(go(shared, vec![], mode), "here");
+            assert_eq!(go(shared, vec![host("other", radeon, 18.0)], mode), "here");
+            assert_eq!(go(shared, vec![host("big", radeon, 90.0), rtx()], mode), "rtx");
+            assert_eq!(go(card, vec![host("big", radeon, 90.0)], mode), "here");
+        }
+        assert_eq!(go(shared, vec![host("big", radeon, 90.0)], ComputeMode::MostVram), "big");
+        assert_eq!(go(shared, vec![rtx()], ComputeMode::LocalOnly), "here");
+        let mut hosts = vec![host("big", radeon, 90.0), rtx()];
+        crate::link::sort_training_hosts(&mut hosts);
+        assert_eq!(hosts[0].name, "rtx");
+        assert_eq!(hosts[1].gpu_label(), "Radeon(TM) 8060S Graphics · 90 GB shared memory");
     }
 
     #[test]

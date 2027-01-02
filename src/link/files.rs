@@ -280,7 +280,7 @@ fn check_list(files: &[BlobMeta]) -> Result<(), String> {
 /// A bare file name that's safe and valid on every OS: no folders (`/`, `\`),
 /// no drive or stream marks (`:`), none of Windows' other reserved
 /// characters, not hidden, no trailing dot or space.
-fn is_plain_name(name: &str) -> bool {
+pub(crate) fn is_plain_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
         && !name.starts_with('.')
@@ -340,7 +340,9 @@ fn send_files(peer: &Arc<Peer>, paths: &[PathBuf], temp: &Path) -> Result<usize,
         .iter()
         .map(|(name, src)| {
             let size = match src {
-                BlobSrc::File { path, .. } => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                BlobSrc::File { path, .. } | BlobSrc::Watched { path, .. } => {
+                    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+                }
                 BlobSrc::Bytes { data, .. } => data.len() as u64,
             };
             json!({ "name": name, "size": size })

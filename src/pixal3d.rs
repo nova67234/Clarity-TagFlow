@@ -1,6 +1,5 @@
-//! Pixal3D — image→3D generation panel, Linux/Windows only (this whole module is
-//! compiled out on macOS via `#[cfg(not(target_os = "macos"))]` on its `mod`
-//! declaration, since Pixal3D needs an NVIDIA CUDA GPU).
+//! Pixal3D — image→3D generation panel. It needs an NVIDIA CUDA GPU: a computer
+//! without one (every Mac) runs it on a PC connected through Link ([`remote`]).
 //!
 //! The view ([`view`]) has the generators' layout: the picture, the settings of
 //! TencentARC's Pixal3D web app (seed, resolution, the three stages' steps and
@@ -18,12 +17,18 @@
 //! nothing is compiled, so no CUDA Toolkit or MSVC.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::SystemTime;
 
 use eframe::egui;
+use serde::{Deserialize, Serialize};
 
+mod remote;
 mod view;
+pub(crate) use remote::remote_run;
+#[cfg(test)]
+pub(crate) use remote::{run_for_test, seed_for_test};
 pub use view::show;
 
 /// Messages streamed from a background runner (setup / generate) to the UI.
@@ -38,14 +43,15 @@ enum RunnerMsg {
 
 /// One of the pipeline's three stages: how many steps it takes, and how
 /// closely it follows the picture.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
 struct Stage {
     steps: i32,
     guidance: f32,
 }
 
 /// What a run is made with, each at Pixal3D's own default.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
 struct RunSettings {
     seed: i64,
     /// 1024 or 1536: the two its pipeline has.
@@ -66,6 +72,9 @@ const SHAPE: Stage = Stage { steps: 12, guidance: 7.5 };
 const TEXTURE: Stage = Stage { steps: 12, guidance: 1.0 };
 const TRIANGLES: i32 = 1_000_000;
 const TEXTURE_SIZE: i32 = 4096;
+/// What the view offers of these two.
+const RESOLUTIONS: [i32; 2] = [1024, 1536];
+const TEXTURE_SIZES: [i32; 3] = [1024, 2048, 4096];
 
 impl Default for RunSettings {
     fn default() -> Self {
@@ -79,6 +88,19 @@ impl Default for RunSettings {
             triangles: TRIANGLES,
             texture_size: TEXTURE_SIZE,
         }
+    }
+}
+
+impl RunSettings {
+    /// These, if they're ones the view can set: another PC's aren't taken as
+    /// given.
+    fn in_range(self) -> Result<RunSettings, String> {
+        let stage = |s: &Stage| (1..=50).contains(&s.steps) && (0.0..=12.0).contains(&s.guidance);
+        let ok = RESOLUTIONS.contains(&self.resolution)
+            && [&self.structure, &self.shape, &self.texture].into_iter().all(stage)
+            && (10_000..=TRIANGLES).contains(&self.triangles)
+            && TEXTURE_SIZES.contains(&self.texture_size);
+        if ok { Ok(self) } else { Err("That job's settings aren't allowed".into()) }
     }
 }
 
@@ -245,7 +267,12 @@ fn installed() -> Installed {
     if let Some(installed) = INSTALLED_FOR_TEST.get() {
         return installed;
     }
-    installed_in(&base_dir())
+    if crate::link::runs_here() { installed_in(&base_dir()) } else { Installed::No }
+}
+
+/// It's all there: a run can start on this PC.
+pub(crate) fn is_ready() -> bool {
+    installed() == Installed::Yes
 }
 
 fn installed_in(base: &Path) -> Installed {
@@ -351,74 +378,116 @@ fn run_args(image: &Path, out: &Path, weights: &Path, s: &RunSettings) -> Vec<St
     args
 }
 
-/// Run Pixal3D on `img` ([`RUNNER_PY`]), streaming output to the log. Produces a
-/// GLB under `tools/pixal3d/outputs`. `ATTN_BACKEND=sdpa` avoids the flash-attn
-/// dependency.
+/// Make a 3D model of `img`, on this PC or on a Link host ([`remote::place`]):
+/// a GLB in `tools/pixal3d/outputs`, with its log to the view's.
 fn start_generate(state: &mut Pixal3DState, ctx: &egui::Context, img: &Path) {
-    let base = base_dir();
-    let src = base.join("Pixal3D-master");
-    let py = python_in(&base);
-
     if state.randomize_seed {
         // Derive a fresh seed; no rng crate, so fold the wall clock.
         let n = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0);
         state.settings.seed = (n.unsigned_abs() % 1_000_000) as i64;
     }
+    let host = match remote::place() {
+        remote::Place::Host { .. } => crate::link::remote_3d(),
+        _ => None,
+    };
     let token = state.hf_token.trim().to_string();
+    let settings = state.settings.clone();
     let img = img.to_path_buf();
-    let out_dir = base.join("outputs");
     let stem = img.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
-    let out = out_dir.join(format!("{stem}_{}.glb", state.settings.seed));
-    let runner = base.join("run_pixal3d.py");
-    let mut args = vec![runner.to_string_lossy().into_owned()];
-    args.extend(run_args(&img, &out, &src.join("weights"), &state.settings));
+    let out = base_dir().join("outputs").join(format!("{stem}_{}.glb", settings.seed));
     #[cfg(test)]
     if INSTALLED_FOR_TEST.get().is_some() {
-        RUNS_FOR_TEST.with_borrow_mut(|runs| runs.push(args));
-        return;
-    }
-    let _ = std::fs::create_dir_all(&out_dir);
-    if let Err(e) = std::fs::write(&runner, RUNNER_PY) {
-        state.status = format!("Could not start: {e}");
-        state.status_err = true;
+        let weights = base_dir().join("Pixal3D-master").join("weights");
+        RUNS_FOR_TEST.with_borrow_mut(|runs| runs.push(run_args(&img, &out, &weights, &settings)));
         return;
     }
 
     let (tx, rx) = mpsc::channel();
     state.rx = Some(rx);
     state.running = true;
-    state.status = "Generating 3D…".into();
+    state.status = match &host {
+        Some((_, name, _)) => format!("Generating 3D on {name}…"),
+        None => "Generating 3D…".into(),
+    };
     state.status_err = false;
     state.log.clear();
 
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let send = |line: String| {
-            let _ = tx.send(RunnerMsg::Line(line));
-            ctx.request_repaint();
-        };
-        send(format!("Generating 3D from {}", img.display()));
-        send(format!("Output: {}", out.display()));
-
-        let py = py.to_string_lossy().to_string();
-        let mut env: Vec<(&str, &str)> = vec![("ATTN_BACKEND", "sdpa")];
-        if !token.is_empty() {
-            env.push(("HF_TOKEN", &token));
-        }
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let ok = run_streamed(&tx, &ctx, &src, &py, &args, &env);
-
-        if ok {
-            send(format!("== Done. GLB saved to {}", out.display()));
-            let _ = tx.send(RunnerMsg::Output(out.clone()));
-            let _ = tx.send(RunnerMsg::Status("3D generated".into()));
+        let ok = if let Some((peer, name, _)) = host {
+            remote::run_on_host(&peer, &name, &img, &settings, &out, &tx, &ctx)
         } else {
-            send("== Generation failed — see errors above.".into());
-            let _ = tx.send(RunnerMsg::Status("Generation failed — see log".into()));
-        }
+            let ok = run_here(&img, &settings, &out, &token, &tx, &ctx, &AtomicBool::new(false));
+            let (last, status) = if ok {
+                (format!("== Done. GLB saved to {}", out.display()), "3D generated")
+            } else {
+                ("== Generation failed — see errors above.".into(), "Generation failed — see log")
+            };
+            let _ = tx.send(RunnerMsg::Line(last));
+            if ok {
+                let _ = tx.send(RunnerMsg::Output(out));
+            }
+            let _ = tx.send(RunnerMsg::Status(status.into()));
+            ok
+        };
         let _ = tx.send(RunnerMsg::Done(ok));
         ctx.request_repaint();
     });
+}
+
+/// A run is going on this PC: its own, or a Link device's. (Two at once don't
+/// fit on a graphics card.)
+static RUN_GOING: AtomicBool = AtomicBool::new(false);
+
+/// Run Pixal3D on `img` on this PC ([`RUNNER_PY`]), writing the GLB to `out`,
+/// with its output streamed to the log; stopped when `cancel` turns true. True
+/// when the model is there. `ATTN_BACKEND=sdpa` avoids the flash-attn
+/// dependency.
+fn run_here(
+    img: &Path,
+    settings: &RunSettings,
+    out: &Path,
+    token: &str,
+    tx: &mpsc::Sender<RunnerMsg>,
+    ctx: &egui::Context,
+    cancel: &AtomicBool,
+) -> bool {
+    let send = |line: String| {
+        let _ = tx.send(RunnerMsg::Line(line));
+        ctx.request_repaint();
+    };
+    if RUN_GOING.swap(true, Ordering::SeqCst) {
+        send("ERROR: this PC is already making a 3D model — try again when it finishes.".into());
+        return false;
+    }
+    struct Over;
+    impl Drop for Over {
+        fn drop(&mut self) {
+            RUN_GOING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _over = Over;
+
+    send(format!("Generating 3D from {}", img.display()));
+    send(format!("Output: {}", out.display()));
+    let base = base_dir();
+    let src = base.join("Pixal3D-master");
+    let runner = base.join("run_pixal3d.py");
+    if let Some(dir) = out.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&runner, RUNNER_PY) {
+        send(format!("ERROR: could not start: {e}"));
+        return false;
+    }
+    let mut args = vec![runner.to_string_lossy().into_owned()];
+    args.extend(run_args(img, out, &src.join("weights"), settings));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut env: Vec<(&str, &str)> = vec![("ATTN_BACKEND", "sdpa")];
+    if !token.is_empty() {
+        env.push(("HF_TOKEN", token));
+    }
+    run_until(cancel, tx, ctx, &src, &python_in(&base).to_string_lossy(), &args, &env)
 }
 
 // --- Real setup pipeline ---------------------------------------------------
@@ -777,7 +846,21 @@ fn run_streamed(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> bool {
-    use std::io::{BufRead, BufReader};
+    run_until(&AtomicBool::new(false), tx, ctx, cwd, program, args, env)
+}
+
+/// [`run_streamed`], stopping the command (and what it started) once `cancel`
+/// turns true: then false.
+fn run_until(
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<RunnerMsg>,
+    ctx: &egui::Context,
+    cwd: &Path,
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> bool {
+    use std::io::{BufRead, BufReader, Read};
     use std::process::{Command, Stdio};
 
     let _ = tx.send(RunnerMsg::Line(format!("$ {program} {}", args.join(" "))));
@@ -806,28 +889,38 @@ fn run_streamed(
         }
     };
 
-    // stderr on its own thread; stdout on this one.
-    let stderr = child.stderr.take();
-    let err_handle = stderr.map(|err| {
-        let txe = tx.clone();
-        let cte = ctx.clone();
-        std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                let _ = txe.send(RunnerMsg::Line(line));
-                cte.request_repaint();
-            }
+    // Its output is read on threads of its own; this one waits for the end.
+    let read = |out: Option<Box<dyn Read + Send>>| {
+        let (tx, ctx) = (tx.clone(), ctx.clone());
+        out.map(|out| {
+            std::thread::spawn(move || {
+                for line in BufReader::new(out).lines().map_while(Result::ok) {
+                    let _ = tx.send(RunnerMsg::Line(line));
+                    ctx.request_repaint();
+                }
+            })
         })
-    });
-    if let Some(out) = child.stdout.take() {
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            let _ = tx.send(RunnerMsg::Line(line));
-            ctx.request_repaint();
+    };
+    let readers = [
+        read(child.stdout.take().map(|out| Box::new(out) as Box<dyn Read + Send>)),
+        read(child.stderr.take().map(|err| Box::new(err) as Box<dyn Read + Send>)),
+    ];
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if cancel.load(Ordering::SeqCst) => {
+                crate::train::krea2::kill_tree(&mut child);
+                let _ = tx.send(RunnerMsg::Line("== Stopped".into()));
+                break false;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(_) => break false,
         }
+    };
+    for reader in readers.into_iter().flatten() {
+        let _ = reader.join();
     }
-    if let Some(h) = err_handle {
-        let _ = h.join();
-    }
-    matches!(child.wait(), Ok(s) if s.success())
+    ok
 }
 
 /// Stream a URL to `dest` through the shared resumable downloader (net.rs:

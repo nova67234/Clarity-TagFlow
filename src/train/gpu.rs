@@ -15,6 +15,12 @@ use std::time::{Duration, Instant};
 /// so a check against 12.0 turned real 12 GB cards away.
 pub const MIN_KREA2_VRAM_GB: f32 = 11.5;
 
+/// Of the memory a GPU built into the processor could take, what is left to
+/// the rest of the PC: Windows, this app's own window and everything else
+/// live in that same memory.
+#[cfg(any(windows, test))]
+const SHARED_LEFT_GB: f32 = 6.0;
+
 /// How [`MIN_KREA2_VRAM_GB`] is written for people.
 pub const MIN_KREA2_VRAM_LABEL: &str = "12 GB";
 
@@ -31,6 +37,8 @@ pub enum GpuBackend {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LocalGpu {
     pub name: Option<String>,
+    /// For a GPU that shares the PC's memory: what training may take of it
+    /// (see [`shared_memory_gb`]).
     pub vram_total_gb: f32,
     pub vram_free_gb: f32,
     pub backend: GpuBackend,
@@ -43,14 +51,47 @@ impl LocalGpu {
         self.backend != GpuBackend::None && self.vram_total_gb >= MIN_KREA2_VRAM_GB
     }
 
+    /// Whether it's built into the processor, without memory of its own.
+    pub fn shares_memory(&self) -> bool {
+        self.name.as_deref().is_some_and(shares_memory)
+    }
+
     /// Short human label, e.g. `"RTX 4090 · 24 GB VRAM"` or `"No supported training GPU"`.
     pub fn label(&self) -> String {
-        match self.name.as_deref().map(short_gpu_name) {
-            Some(n) if self.vram_total_gb > 0.1 => format!("{n} · {:.0} GB VRAM", self.vram_total_gb),
-            Some(n) => n.to_string(),
+        match self.name.as_deref() {
+            Some(n) if self.vram_total_gb > 0.1 => {
+                format!("{} · {}", short_gpu_name(n), memory_label(Some(n), self.vram_total_gb))
+            }
+            Some(n) => short_gpu_name(n).to_string(),
             None => "No supported training GPU".to_string(),
         }
     }
+}
+
+/// A GPU's memory for people: `16 GB VRAM`, or `18 GB shared memory`.
+pub fn memory_label(gpu: Option<&str>, gb: f32) -> String {
+    format!("{gb:.0} GB {}", if gpu.is_some_and(shares_memory) { "shared memory" } else { "VRAM" })
+}
+
+/// Whether the GPU of this name is one built into the processor that uses the
+/// PC's own memory: of those AMD's PyTorch runs on (see `voice::rocm_card`),
+/// the Ryzen AI Max and Ryzen AI 300 ones.
+pub fn shares_memory(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("radeon") && ["8060s", "8050s", "8040s", "890m", "880m"].iter().any(|m| name.contains(m))
+}
+
+/// What training may take on a GPU that shares the PC's memory, from what is
+/// set aside for graphics (often only 512 MB, which used to be all that was
+/// counted: "0 GB VRAM") and the `ram_gb` Windows has left.
+///
+/// PyTorch can use the part set aside and 3/8 of the rest: 110457 MB with
+/// 96 GB set aside and 32407 MB of RAM, 89977 MB with 64 GB and 65175 MB
+/// (ComfyUI's logs from two Radeon 8060S PCs, ComfyUI issue 18769 and
+/// SeedVR2's 494).
+#[cfg(any(windows, test))]
+fn shared_memory_gb(set_aside_gb: f32, ram_gb: f32) -> f32 {
+    (set_aside_gb + ram_gb * 0.375 - SHARED_LEFT_GB).max(0.0)
 }
 
 /// A GPU's name without its maker's prefix: `NVIDIA GeForce RTX 4090` →
@@ -394,28 +435,29 @@ fn probe_amd() -> Option<LocalGpu> {
     {
         let card = crate::voice::rocm_card()?;
         // WMI AdapterRAM is uint32 (caps at 4 GB); query the 64-bit registry
-        // qwMemorySize value for true 16/24/32 GB VRAM on Radeon cards.
+        // qwMemorySize value for true 16/24/32 GB VRAM on Radeon cards. (Some
+        // drivers write it as eight bytes instead of a number.)
         let mut cmd = std::process::Command::new("powershell");
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-ItemProperty -Path 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | Where-Object { $_.'HardwareInformation.qwMemorySize' -gt 0 } | Sort-Object 'HardwareInformation.qwMemorySize' -Descending | Select-Object -First 1).'HardwareInformation.qwMemorySize'",
+            "Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' -ErrorAction SilentlyContinue | ForEach-Object { $m = $_.'HardwareInformation.qwMemorySize'; if ($m -is [byte[]]) { $m = [BitConverter]::ToUInt64($m, 0) }; [string]$_.DriverDesc + '|' + $m }",
         ]);
         crate::pixal3d::hide_window(&mut cmd);
-        let bytes = cmd
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        let total_gb = bytes as f32 / (1024.0 * 1024.0 * 1024.0);
-        Some(LocalGpu {
-            name: Some(card),
-            vram_total_gb: total_gb,
-            vram_free_gb: (total_gb * 0.85).max(0.0),
-            backend: GpuBackend::Rocm,
-        })
+        // (Its output whatever the exit code, which a key it may not read sets.)
+        let listed = cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        const GB: f32 = 1024.0 * 1024.0 * 1024.0;
+        let own_gb = listed_memory(&listed, &card) as f32 / GB;
+        let (total_gb, free_gb) = if shares_memory(&card) {
+            let mut memory = sysinfo::System::new();
+            memory.refresh_memory();
+            let total_gb = shared_memory_gb(own_gb, memory.total_memory() as f32 / GB);
+            (total_gb, total_gb.min(own_gb + memory.available_memory() as f32 / GB))
+        } else {
+            (own_gb, own_gb * 0.85)
+        };
+        Some(LocalGpu { name: Some(card), vram_total_gb: total_gb, vram_free_gb: free_gb, backend: GpuBackend::Rocm })
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -423,9 +465,76 @@ fn probe_amd() -> Option<LocalGpu> {
     }
 }
 
+/// The memory of `card` in bytes, of the display adapters the registry lists
+/// (`name|bytes` a line; 0 when it isn't there). Adapters no longer in the PC
+/// stay listed: a graphics card under another name still counts, as before,
+/// but never for a GPU that has no memory of its own.
+#[cfg(any(windows, test))]
+fn listed_memory(listed: &str, card: &str) -> u64 {
+    let most = |own: bool| {
+        listed
+            .lines()
+            .filter_map(|line| line.rsplit_once('|'))
+            .filter(|(name, _)| !own || name.trim().eq_ignore_ascii_case(card.trim()))
+            .filter_map(|(_, bytes)| bytes.trim().parse::<u64>().ok())
+            .max()
+    };
+    most(true).or_else(|| most(false).filter(|_| !shares_memory(card))).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const RADEON_8060S: &str = "AMD Radeon(TM) 8060S Graphics";
+
+    /// A Radeon 8060S has only what's set aside for it in the registry: it
+    /// was "0 GB VRAM" and couldn't train, with 64 GB in the PC.
+    #[test]
+    fn a_gpu_in_the_processor_counts_the_memory_it_shares() {
+        // What PyTorch itself said on two such PCs, in MB.
+        for (set_aside, ram, pytorch) in [(98304.0, 32407.0, 110457.0), (65536.0, 65175.0, 89977.0)] {
+            let gb = shared_memory_gb(set_aside / 1024.0, ram / 1024.0) + SHARED_LEFT_GB;
+            assert!((gb * 1024.0 - pytorch).abs() < 2.0, "{gb}");
+        }
+        let gpu = |set_aside: f32, ram: f32| LocalGpu {
+            name: Some(RADEON_8060S.into()),
+            vram_total_gb: shared_memory_gb(set_aside, ram),
+            backend: GpuBackend::Rocm,
+            ..Default::default()
+        };
+        // 64 GB with the smallest part set aside, or none found.
+        for set_aside in [0.0, 0.5] {
+            let small = gpu(set_aside, 63.4);
+            assert!(small.can_train_krea2() && small.shares_memory());
+            assert_eq!(small.label(), "Radeon(TM) 8060S Graphics · 18 GB shared memory");
+            // (The plan with room to spare: 15.4 GB at its most.)
+            let plan = plan_for_vram(small.vram_total_gb, small.backend, TurboAssets::NONE);
+            assert_eq!((plan.blocks_to_swap, plan.stream_swap), (18, false));
+        }
+        // With more set aside, or 128 GB, nothing has to be swapped.
+        for (set_aside, ram) in [(32.0, 31.4), (0.5, 127.0)] {
+            assert_eq!(plan_for_vram(gpu(set_aside, ram).vram_total_gb, GpuBackend::Rocm, TurboAssets::NONE).blocks_to_swap, 0);
+        }
+        // A 32 GB laptop has too little for two.
+        assert!(!gpu(0.5, 31.4).can_train_krea2());
+        for name in ["AMD Radeon RX 7900 XTX", "NVIDIA GeForce RTX 5080 Laptop GPU", "Intel(R) Arc(TM) 140T GPU (16GB)"] {
+            assert!(!shares_memory(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_cards_memory_is_read_from_its_own_entry() {
+        let listed = "AMD Radeon(TM) 8060S Graphics|536870912\r\nNVIDIA GeForce RTX 4090|25757220864\r\nParsec Display|\r\n";
+        assert_eq!(listed_memory(listed, RADEON_8060S), 536870912);
+        // Not listed: never the memory of a card that was taken out.
+        assert_eq!(listed_memory("NVIDIA GeForce RTX 4090|25757220864", RADEON_8060S), 0);
+        assert_eq!(listed_memory("AMD Radeon(TM) 8060S Graphics|\r\n", RADEON_8060S), 0);
+        let card = "AMD Radeon RX 7900 XTX";
+        assert_eq!(listed_memory("AMD Radeon RX 7900 XTX|25753026560\nAMD Radeon RX 7900 XTX|1", card), 25753026560);
+        assert_eq!(listed_memory("AMD Radeon RX 7900 Series|25753026560", card), 25753026560);
+        assert_eq!(listed_memory("", card), 0);
+    }
 
     #[test]
     fn nvidia_csv_picks_largest_vram_gpu() {

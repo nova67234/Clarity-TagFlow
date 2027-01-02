@@ -134,8 +134,9 @@ mod safebooru;
 mod wallhaven;
 mod gallery;
 mod gallery_detail;
-// Flux text-to-image generation (ComfyUI backend) — NVIDIA-only, like Pixal3D.
-#[cfg(not(target_os = "macos"))]
+// Text to Image and Text to Video (ComfyUI backend). They need an NVIDIA or AMD
+// card, like Pixal3D: a Mac runs them on a PC connected through Link
+// (`link::runs_here`).
 mod generate;
 mod gif_info;
 mod left_browser;
@@ -151,17 +152,14 @@ mod link;
 mod llm;
 mod mp4;
 mod net;
+mod notice;
 // PDFs in the AI chat: reading them, and what of them the AI is shown.
 mod pdf;
-// Pixal3D image->3D requirement setup — Linux/Windows only (compiled out on macOS).
-#[cfg(not(target_os = "macos"))]
+// Pixal3D: a 3D model from a picture.
 mod pixal3d;
 // What the generators' views (Text to Image, Text to Video, Pixal3D) share.
-#[cfg(not(target_os = "macos"))]
 mod view_parts;
-// Interactive 3D viewer for Pixal3D's GLB output (centre panel). Linux/Windows
-// only, like Pixal3D — pulls in three-d, which is a not-macOS dependency.
-#[cfg(not(target_os = "macos"))]
+// Interactive 3D viewer for Pixal3D's GLB output (centre panel).
 mod scene3d;
 mod raw_preview;
 mod research;
@@ -572,7 +570,6 @@ struct ViewerApp {
 
     /// Interactive 3D viewer shown in the centre when the Pixal3D view is active
     /// (displays the generated GLB instead of the selected image).
-    #[cfg(not(target_os = "macos"))]
     scene3d: scene3d::Scene3D,
 
     /// In-flight background-removal job (right-click → Remove Background).
@@ -654,7 +651,6 @@ impl Default for ViewerApp {
             tile_delete_skip: false,
             zoom: zoom::ZoomState::default(),
             similar: similar::Similar::default(),
-            #[cfg(not(target_os = "macos"))]
             scene3d: scene3d::Scene3D::new(),
             bg_job: None,
             bg_toast: None,
@@ -1187,12 +1183,10 @@ impl ViewerApp {
                 let pick = self.choose_model(&mut scene, &text);
                 // The chat model is about to load, and an idle image model
                 // may have the graphics card: it steps aside first.
-                #[cfg(not(target_os = "macos"))]
                 let turns = (self.settings.ai_assistant_swap || generate::amd_takes_turns())
                     && link::remote_chat().is_none()
                     && !llm::worker_loaded()
                     && !self.right_state.generating();
-                #[cfg(not(target_os = "macos"))]
                 llm::image_model_steps_aside(turns);
                 roleplay::advanced::refresh(&mut self.llm, &mut self.settings);
                 let sent = if let Some(image) = attached {
@@ -1207,7 +1201,6 @@ impl ViewerApp {
                         self.settings.ai_assistant_model = Some(key.to_string());
                     }
                 } else {
-                    #[cfg(not(target_os = "macos"))]
                     llm::image_model_steps_aside(false);
                 }
             }
@@ -1226,26 +1219,18 @@ impl ViewerApp {
     /// the model to keep as the user's pick, when `text` answers that
     /// question.
     fn choose_model(&self, scene: &mut assistant::Scene, text: &str) -> Option<&'static str> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            let models = self.right_state.image_models(!scene.gallery, &self.settings.gen_uses);
-            let (model, pick) = assistant::choose_model(
-                &models,
-                text,
-                self.settings.ai_assistant_model.as_deref(),
-                self.llm.assistant.model_question,
-            );
-            if model.is_none() {
-                scene.models = assistant::offered(&models);
-            }
-            scene.model = model;
-            pick
+        let models = self.right_state.image_models(!scene.gallery, &self.settings.gen_uses);
+        let (model, pick) = assistant::choose_model(
+            &models,
+            text,
+            self.settings.ai_assistant_model.as_deref(),
+            self.llm.assistant.model_question,
+        );
+        if model.is_none() {
+            scene.models = assistant::offered(&models);
         }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = (scene, text);
-            None
-        }
+        scene.model = model;
+        pick
     }
 
     /// Where the user is, for the assistant: the layout, the right panel's
@@ -1266,17 +1251,15 @@ impl ViewerApp {
         } else {
             String::new()
         };
-        #[cfg(not(target_os = "macos"))]
         let generating = self.right_state.generating();
-        #[cfg(target_os = "macos")]
-        let generating = false;
         assistant::Scene {
             gallery,
             view: self.right_state.view_label(),
             selected,
             size,
             generating,
-            can_generate: cfg!(not(target_os = "macos")),
+            // (A Mac makes them on a PC connected through Link.)
+            can_generate: link::runs_here() || link::remote_gen(false).is_some(),
             model: None,
             models: Vec::new(),
             folder_count: self.images.len(),
@@ -1293,73 +1276,46 @@ impl ViewerApp {
     fn carry_out(&mut self, action: assistant::Action, ctx: &egui::Context) {
         match action {
             assistant::Action::Open(place) => {
-                if assistant::open(place, &mut self.settings, &mut self.right_state) {
-                    self.llm.assistant_did(assistant::did_open(place));
-                } else {
-                    self.llm.assistant_could_not(&format!("{} isn't in this build of the app.", place.label()));
-                }
+                assistant::open(place, &mut self.settings, &mut self.right_state);
+                self.llm.assistant_did(assistant::did_open(place));
             }
             assistant::Action::OpenModel(key) => {
-                #[cfg(not(target_os = "macos"))]
-                {
-                    if let Some(title) = self.right_state.open_gen_model(key) {
-                        self.settings.layout = settings::Layout::Panels;
-                        self.llm.assistant_did(assistant::did_open_model(title));
-                    } else {
-                        self.llm.assistant_could_not(&format!("unknown model `{key}`."));
-                    }
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = key;
-                    self.llm.assistant_could_not("Generation views aren't in the macOS build.");
+                if let Some(title) = self.right_state.open_gen_model(key) {
+                    self.settings.layout = settings::Layout::Panels;
+                    self.llm.assistant_did(assistant::did_open_model(title));
+                } else {
+                    self.llm.assistant_could_not(&format!("unknown model `{key}`."));
                 }
             }
             assistant::Action::Generate(prompt) => {
-                #[cfg(not(target_os = "macos"))]
-                {
-                    // (Text to Image is in the right panel.)
-                    self.settings.layout = settings::Layout::Panels;
-                    let key = self.llm.assistant.scene.model.as_ref().map(|model| model.key);
-                    let view = self.right_state.open_text_to_image(key);
-                    let model = view.family_title();
-                    // The image model gets the graphics card: the chat model
-                    // steps aside (not one on a Link host, which isn't on
-                    // this card) — before the run starts, which waits for it
-                    // to be gone: ComfyUI launched beside a chat model still
-                    // on the card may never come up.
-                    if self.settings.ai_assistant_swap && link::remote_chat().is_none() {
-                        self.llm.step_aside();
-                    }
-                    match view.assistant_generate(&prompt, ctx) {
-                        Ok(()) => self.llm.assistant_did(assistant::did_generate(model)),
-                        Err(why) => self.llm.assistant_could_not(&why),
-                    }
+                // (Text to Image is in the right panel.)
+                self.settings.layout = settings::Layout::Panels;
+                let key = self.llm.assistant.scene.model.as_ref().map(|model| model.key);
+                let view = self.right_state.open_text_to_image(key);
+                let model = view.family_title();
+                // The image model gets the graphics card: the chat model
+                // steps aside (not one on a Link host, which isn't on
+                // this card) — before the run starts, which waits for it
+                // to be gone: ComfyUI launched beside a chat model still
+                // on the card may never come up.
+                if self.settings.ai_assistant_swap && link::remote_chat().is_none() {
+                    self.llm.step_aside();
                 }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = (prompt, ctx);
-                    self.llm.assistant_could_not("Text to Image isn't in the macOS build.");
+                match view.assistant_generate(&prompt, ctx) {
+                    Ok(()) => self.llm.assistant_did(assistant::did_generate(model)),
+                    Err(why) => self.llm.assistant_could_not(&why),
                 }
             }
             assistant::Action::GenerateVideo(prompt) => {
-                #[cfg(not(target_os = "macos"))]
-                {
-                    self.settings.layout = settings::Layout::Panels;
-                    let view = self.right_state.open_text_to_video_mut();
-                    let model = view.family_title();
-                    if self.settings.ai_assistant_swap && link::remote_chat().is_none() {
-                        self.llm.step_aside();
-                    }
-                    match view.assistant_generate(&prompt, ctx) {
-                        Ok(()) => self.llm.assistant_did(assistant::did_generate(model)),
-                        Err(why) => self.llm.assistant_could_not(&why),
-                    }
+                self.settings.layout = settings::Layout::Panels;
+                let view = self.right_state.open_text_to_video_mut();
+                let model = view.family_title();
+                if self.settings.ai_assistant_swap && link::remote_chat().is_none() {
+                    self.llm.step_aside();
                 }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = (prompt, ctx);
-                    self.llm.assistant_could_not("Text to Video isn't in the macOS build.");
+                match view.assistant_generate(&prompt, ctx) {
+                    Ok(()) => self.llm.assistant_did(assistant::did_generate(model)),
+                    Err(why) => self.llm.assistant_could_not(&why),
                 }
             }
             assistant::Action::AutoTag => {
@@ -1422,17 +1378,14 @@ impl ViewerApp {
         if self.tag_manager.settings != self.settings.tag_manager {
             self.tag_manager.settings = self.settings.tag_manager.clone();
         }
-        #[cfg(not(target_os = "macos"))]
+        let (krea2, own) = (&mut self.right_state.krea2, &mut self.llm.advanced);
+        if own.picture_settings != own.view_had
+            && let Some(new) = own.picture_settings
         {
-            let (krea2, own) = (&mut self.right_state.krea2, &mut self.llm.advanced);
-            if own.picture_settings != own.view_had
-                && let Some(new) = own.picture_settings
-            {
-                krea2.set_picture_settings(new);
-            }
-            own.view_had = Some(krea2.picture_settings());
-            own.picture_settings = own.view_had;
+            krea2.set_picture_settings(new);
         }
+        own.view_had = Some(krea2.picture_settings());
+        own.picture_settings = own.view_had;
     }
 
     /// Arrow-key navigation through what the browser actually shows — the
@@ -1466,7 +1419,6 @@ impl ViewerApp {
     /// list came back under the new folder's name).
     fn restore_folder_list(&mut self) {
         if self.flux_active {
-            #[cfg(not(target_os = "macos"))]
             self.remember_input_selection();
             if let Some((imgs, sel)) = self.images_backup.take() {
                 self.images = imgs;
@@ -1480,7 +1432,6 @@ impl ViewerApp {
     /// folder selection (found by path — a crop inserted into the shown list
     /// shifts positions), so the folder view — and LTX/Wan again later — come
     /// back to it.
-    #[cfg(not(target_os = "macos"))]
     fn remember_input_selection(&mut self) {
         if self.flux_combine
             && let Some((stash, sel)) = &mut self.images_backup
@@ -1494,105 +1445,98 @@ impl ViewerApp {
     /// While the Generate (Flux) view is open, show the session's generated images
     /// in the browser + viewer; restore the real folder list when it closes.
     fn sync_flux_browser(&mut self, in_flux: bool) {
-        #[cfg(target_os = "macos")]
-        {
-            let _ = in_flux;
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            if in_flux {
-                // Which generation tab is active picks the source list (0 = Flux,
-                // 1 = Z-Image, 2 = LTX, 3 = Wan, 4 = SDXL); the index is folded into
-                // `sig` so a tab switch refreshes the browser.
-                let (tab, gen_list) = match self.right_state.view {
-                    right_details::RightView::ZImage => (1u8, self.right_state.zimage.gen_images().to_vec()),
-                    right_details::RightView::Ltx => (2u8, self.right_state.ltx.gen_images().to_vec()),
-                    right_details::RightView::Wan => (3u8, self.right_state.wan.gen_images().to_vec()),
-                    right_details::RightView::Sdxl => (4u8, self.right_state.sdxl.gen_images().to_vec()),
-                    right_details::RightView::Anima => (5u8, self.right_state.anima.gen_images().to_vec()),
-                    right_details::RightView::Krea2 => (6u8, self.right_state.krea2.gen_images().to_vec()),
-                    right_details::RightView::MiniMax => (7u8, self.right_state.minimax.gen_images().to_vec()),
-                    _ => (0u8, self.right_state.generate.gen_images().to_vec()),
-                };
-                // The LTX and Wan Directors are image-to-video, so they keep the
-                // loaded input folder visible in the browser alongside their
-                // generated videos (appended below) — you can pick another input
-                // image and make more videos without reopening the folder. The
-                // other (text-to-image) views just show their generated results.
-                let combine = matches!(
-                    self.right_state.view,
-                    right_details::RightView::Ltx | right_details::RightView::Wan | right_details::RightView::MiniMax
-                );
-                let sig = (tab, gen_list.len());
-                // Outputs moved or deleted from the browser stay gone (the
-                // generator still lists them). Checked only when the list is
-                // rebuilt, not every frame.
-                let rebuild = !self.flux_active || self.flux_sig != sig;
-                let gen_list: Vec<PathBuf> =
-                    if rebuild { gen_list.into_iter().filter(|p| p.exists()).collect() } else { gen_list };
-                if !self.flux_active {
-                    // Entering: stash the folder list.
-                    self.images_backup = Some((std::mem::take(&mut self.images), self.selected.take()));
-                    if combine {
-                        // Show folder images, then the generated videos under them;
-                        // keep the input image the user already had selected.
-                        let orig = self.images_backup.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
-                        let keep = self.images_backup.as_ref().and_then(|(_, s)| *s);
-                        self.images = orig;
-                        self.images.extend(gen_list);
-                        self.selected = keep;
-                    } else {
-                        self.images = gen_list;
-                        self.selected = if self.images.is_empty() { None } else { Some(self.images.len() - 1) };
-                    }
-                    self.update_filtered();
-                    self.flux_active = true;
-                    self.flux_sig = sig;
-                    self.flux_combine = combine;
-                } else if self.flux_sig != sig {
-                    // Switched gen tab or a new output arrived — refresh + select newest.
-                    if combine {
-                        let orig = self.images_backup.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
-                        let orig_len = orig.len();
-                        self.images = orig;
-                        self.images.extend(gen_list);
-                        // A generated video is present → select the newest (at the
-                        // end); otherwise keep whatever input image is selected.
-                        if self.images.len() > orig_len {
-                            self.selected = Some(self.images.len() - 1);
-                        } else if !self.flux_combine || self.selected.is_some_and(|i| i >= self.images.len()) {
-                            // Coming from a text-to-image tab, `selected` indexed
-                            // THAT tab's output list — out of range here (a panic
-                            // the next frame) or, worse, in range and naming some
-                            // other folder image, which LTX/Wan then animated.
-                            // Fall back to the stashed folder selection (an index
-                            // into `orig`, so always valid here).
-                            self.selected = self
-                                .images_backup
-                                .as_ref()
-                                .and_then(|(_, s)| *s)
-                                .filter(|&i| i < self.images.len())
-                                .or(if self.images.is_empty() { None } else { Some(0) });
-                        }
-                    } else {
-                        self.remember_input_selection();
-                        self.images = gen_list;
-                        self.selected = if self.images.is_empty() { None } else { Some(self.images.len() - 1) };
-                    }
-                    self.update_filtered();
-                    self.flux_sig = sig;
-                    self.flux_combine = combine;
+        if in_flux {
+            // Which generation tab is active picks the source list (0 = Flux,
+            // 1 = Z-Image, 2 = LTX, 3 = Wan, 4 = SDXL); the index is folded into
+            // `sig` so a tab switch refreshes the browser.
+            let (tab, gen_list) = match self.right_state.view {
+                right_details::RightView::ZImage => (1u8, self.right_state.zimage.gen_images().to_vec()),
+                right_details::RightView::Ltx => (2u8, self.right_state.ltx.gen_images().to_vec()),
+                right_details::RightView::Wan => (3u8, self.right_state.wan.gen_images().to_vec()),
+                right_details::RightView::Sdxl => (4u8, self.right_state.sdxl.gen_images().to_vec()),
+                right_details::RightView::Anima => (5u8, self.right_state.anima.gen_images().to_vec()),
+                right_details::RightView::Krea2 => (6u8, self.right_state.krea2.gen_images().to_vec()),
+                right_details::RightView::MiniMax => (7u8, self.right_state.minimax.gen_images().to_vec()),
+                _ => (0u8, self.right_state.generate.gen_images().to_vec()),
+            };
+            // The LTX and Wan Directors are image-to-video, so they keep the
+            // loaded input folder visible in the browser alongside their
+            // generated videos (appended below) — you can pick another input
+            // image and make more videos without reopening the folder. The
+            // other (text-to-image) views just show their generated results.
+            let combine = matches!(
+                self.right_state.view,
+                right_details::RightView::Ltx | right_details::RightView::Wan | right_details::RightView::MiniMax
+            );
+            let sig = (tab, gen_list.len());
+            // Outputs moved or deleted from the browser stay gone (the
+            // generator still lists them). Checked only when the list is
+            // rebuilt, not every frame.
+            let rebuild = !self.flux_active || self.flux_sig != sig;
+            let gen_list: Vec<PathBuf> =
+                if rebuild { gen_list.into_iter().filter(|p| p.exists()).collect() } else { gen_list };
+            if !self.flux_active {
+                // Entering: stash the folder list.
+                self.images_backup = Some((std::mem::take(&mut self.images), self.selected.take()));
+                if combine {
+                    // Show folder images, then the generated videos under them;
+                    // keep the input image the user already had selected.
+                    let orig = self.images_backup.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
+                    let keep = self.images_backup.as_ref().and_then(|(_, s)| *s);
+                    self.images = orig;
+                    self.images.extend(gen_list);
+                    self.selected = keep;
+                } else {
+                    self.images = gen_list;
+                    self.selected = if self.images.is_empty() { None } else { Some(self.images.len() - 1) };
                 }
-            } else if self.flux_active {
-                // Leaving: restore the real folder list.
-                self.remember_input_selection();
-                if let Some((imgs, sel)) = self.images_backup.take() {
-                    self.images = imgs;
-                    self.selected = sel;
-                    self.update_filtered();
+                self.update_filtered();
+                self.flux_active = true;
+                self.flux_sig = sig;
+                self.flux_combine = combine;
+            } else if self.flux_sig != sig {
+                // Switched gen tab or a new output arrived — refresh + select newest.
+                if combine {
+                    let orig = self.images_backup.as_ref().map(|(v, _)| v.clone()).unwrap_or_default();
+                    let orig_len = orig.len();
+                    self.images = orig;
+                    self.images.extend(gen_list);
+                    // A generated video is present → select the newest (at the
+                    // end); otherwise keep whatever input image is selected.
+                    if self.images.len() > orig_len {
+                        self.selected = Some(self.images.len() - 1);
+                    } else if !self.flux_combine || self.selected.is_some_and(|i| i >= self.images.len()) {
+                        // Coming from a text-to-image tab, `selected` indexed
+                        // THAT tab's output list — out of range here (a panic
+                        // the next frame) or, worse, in range and naming some
+                        // other folder image, which LTX/Wan then animated.
+                        // Fall back to the stashed folder selection (an index
+                        // into `orig`, so always valid here).
+                        self.selected = self
+                            .images_backup
+                            .as_ref()
+                            .and_then(|(_, s)| *s)
+                            .filter(|&i| i < self.images.len())
+                            .or(if self.images.is_empty() { None } else { Some(0) });
+                    }
+                } else {
+                    self.remember_input_selection();
+                    self.images = gen_list;
+                    self.selected = if self.images.is_empty() { None } else { Some(self.images.len() - 1) };
                 }
-                self.flux_active = false;
+                self.update_filtered();
+                self.flux_sig = sig;
+                self.flux_combine = combine;
             }
+        } else if self.flux_active {
+            // Leaving: restore the real folder list.
+            self.remember_input_selection();
+            if let Some((imgs, sel)) = self.images_backup.take() {
+                self.images = imgs;
+                self.selected = sel;
+                self.update_filtered();
+            }
+            self.flux_active = false;
         }
     }
 
@@ -2227,14 +2171,10 @@ impl ViewerApp {
         }
         // A drop onto a generator's prompt box is consumed by that view (it
         // imports the file's metadata + installs the workflow's custom nodes),
-        // so don't also add the file to the gallery. (The generate module is
-        // compiled out on macOS, so there's no prompt box to claim drops there.)
-        #[cfg(not(target_os = "macos"))]
-        {
-            let drop_pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
-            if crate::generate::generator_claims_drop(ctx, drop_pos) {
-                return;
-            }
+        // so don't also add the file to the gallery.
+        let drop_pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+        if crate::generate::generator_claims_drop(ctx, drop_pos) {
+            return;
         }
         // Likewise, a drop onto the AI Chat's input card attaches the image
         // to the draft there (ai_chat.rs consumes it), not to the gallery.
@@ -2294,7 +2234,6 @@ impl ViewerApp {
     /// Text to Image's info button on the picture on show, and the card it
     /// opens over it: how the picture was made. True while that covers it.
     fn made_card(&mut self, ui: &mut egui::Ui, viewer: egui::Rect, path: &std::path::Path) -> bool {
-        #[cfg(not(target_os = "macos"))]
         if self.settings.advanced_tools
             && self.flux_active
             && let Some(state) = self.right_state.text_to_image()
@@ -2379,17 +2318,10 @@ impl ViewerApp {
             self.right_state.view,
             right_details::RightView::Details | right_details::RightView::Civitai
         ) || {
-            #[cfg(not(target_os = "macos"))]
-            {
-                matches!(
-                    self.right_state.view,
-                    right_details::RightView::Ltx | right_details::RightView::Wan | right_details::RightView::MiniMax
-                )
-            }
-            #[cfg(target_os = "macos")]
-            {
-                false
-            }
+            matches!(
+                self.right_state.view,
+                right_details::RightView::Ltx | right_details::RightView::Wan | right_details::RightView::MiniMax
+            )
         };
         if !plays_media {
             self.video_player = None;
@@ -2404,7 +2336,6 @@ impl ViewerApp {
             .show_inside(ui, |ui| {
                 // When the Pixal3D view is active, the centre shows the generated
                 // 3D model (orbit viewer) instead of the selected image/video.
-                #[cfg(not(target_os = "macos"))]
                 if self.right_state.view == right_details::RightView::Pixal3D {
                     let glb = self.right_state.pixal3d.last_glb.clone();
                     self.scene3d.show(ui, glb.as_deref());
@@ -2425,7 +2356,6 @@ impl ViewerApp {
                 // The LTX / Wan Directors play videos but leave the centre blank for
                 // still images — clicking through images doesn't load or show them.
                 // Release any player so a clip stops when you move onto an image.
-                #[cfg(not(target_os = "macos"))]
                 if matches!(
                     self.right_state.view,
                     right_details::RightView::Ltx | right_details::RightView::Wan | right_details::RightView::MiniMax
@@ -2691,10 +2621,7 @@ impl eframe::App for ViewerApp {
 
         // The black hole backdrop leaves the graphics card to whatever is made
         // or trained on it, and dims where the chat's text is right on it.
-        #[cfg(not(target_os = "macos"))]
         let making = self.right_state.generating() || train::krea2::training_in_progress();
-        #[cfg(target_os = "macos")]
-        let making = train::krea2::training_in_progress();
         black_hole::set_mood(making, self.settings.ai_chat);
 
         // Paint the theme's full-window background (the Space theme's animated
@@ -2788,7 +2715,6 @@ impl eframe::App for ViewerApp {
 
         // While the Generate (Flux) view is open, swap the browser/viewer over to
         // the session's generated images (restored on exit).
-        #[cfg(not(target_os = "macos"))]
         let in_flux = self.settings.layout == settings::Layout::Panels
             && matches!(
                 self.right_state.view,
@@ -2801,8 +2727,6 @@ impl eframe::App for ViewerApp {
                     | right_details::RightView::Anima
                     | right_details::RightView::Krea2
             );
-        #[cfg(target_os = "macos")]
-        let in_flux = false;
         self.sync_flux_browser(in_flux);
 
         // Drive the auto-playing video-tile previews: push the setting and reset
@@ -2820,7 +2744,6 @@ impl eframe::App for ViewerApp {
         }
         // What the user generates with, counted (nothing shows it: the
         // assistant takes the most used image model for their usual one).
-        #[cfg(not(target_os = "macos"))]
         for (model, runs) in self.right_state.take_runs() {
             *self.settings.gen_uses.entry(model.to_string()).or_default() += runs;
         }
@@ -2858,7 +2781,6 @@ impl eframe::App for ViewerApp {
             // left the way its switch in Settings leaves it — its model
             // freed, so Krea 2 has the graphics card — and stays as it is
             // for coming back to.
-            #[cfg(not(target_os = "macos"))]
             if let Some(prompt) = self.llm.to_image.take() {
                 self.right_state.krea2.set_prompt(prompt);
                 self.right_state.view = right_details::RightView::Krea2;
@@ -3047,6 +2969,10 @@ impl eframe::App for ViewerApp {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.train.ask_before_closing();
         }
+        if let Some(tab) = settings::tab_asked_for(ui.ctx()) {
+            self.settings.open = true;
+            self.settings.tab = tab;
+        }
         settings::show(
             ui.ctx(),
             &mut self.settings,
@@ -3061,6 +2987,8 @@ impl eframe::App for ViewerApp {
         train::close_dialog(ui.ctx(), &mut self.train);
         // Files another PC offers over Link.
         link::offer_prompt(ui.ctx(), &mut self.link);
+        // What's going on in the background, at the top (a LoRA's upload).
+        notice::show(ui.ctx(), self.settings.ai_assistant && self.assistant.open);
 
         // The floating voice-sample recorder (its own always-on-top window,
         // usable while other apps are focused). A finished recording becomes

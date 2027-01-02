@@ -102,6 +102,7 @@ impl HostShared {
             vram_gb,
             vram_free_gb,
             training_ready: c.services.training && self.backend.training_ready(),
+            ready_3d: c.services.models_3d && self.backend.ready_3d(),
         }
     }
 
@@ -484,7 +485,7 @@ struct HostHandler {
 
 /// Largest attachment of a chat question (a video).
 const CHAT_FILE_MAX: u64 = 1024 * 1024 * 1024;
-/// Largest start image of an image-to-video job.
+/// Largest start image of an image-to-video job, or picture of a 3D model.
 const GEN_FILE_MAX: u64 = 256 * 1024 * 1024;
 /// Largest dataset archive uploaded for a remote AI training job (2 GiB).
 const TRAIN_FILE_MAX: u64 = 2 * 1024 * 1024 * 1024;
@@ -500,7 +501,7 @@ impl Handler for HostHandler {
             return Err(format!("{name} isn't taking requests right now — try again in a moment"));
         }
         let temp = self.shared.backend.temp_dir();
-        if !matches!(service, "llm.ask" | "gen.run" | "files.send" | "train.run") && !blobs.is_empty() {
+        if !matches!(service, "llm.ask" | "gen.run" | "gen.lora_put" | "files.send" | "train.run" | "3d.run") && !blobs.is_empty() {
             return Err("Unexpected files".into());
         }
         match service {
@@ -520,6 +521,15 @@ impl Handler for HostHandler {
                 }
                 Ok(temp)
             }
+            "gen.lora_put" => {
+                if !(services.loras && (services.images || services.video)) {
+                    return Err(off("LoRA uploads"));
+                }
+                let [lora] = blobs else { return Err("One LoRA at a time".into()) };
+                // Before a long upload, not after it.
+                self.shared.backend.lora_room(&lora.name, lora.size)?;
+                Ok(temp)
+            }
             "gen.run" => {
                 match self.shared.backend.gen_is_video(body) {
                     Some(true) if !services.video => return Err(off("video generation")),
@@ -527,7 +537,8 @@ impl Handler for HostHandler {
                     None => return Err("Unknown generator".into()),
                     _ => {}
                 }
-                // A video's first frame and the picture it ends on.
+                // A video's first frame and the picture it ends on; for an
+                // image, the picture whose depth it follows.
                 if blobs.len() > 2 || blobs.iter().any(|b| b.size > GEN_FILE_MAX) {
                     return Err("That start image is too large to send".into());
                 }
@@ -548,6 +559,18 @@ impl Handler for HostHandler {
                 }
                 if blobs.iter().any(|b| b.size > TRAIN_FILE_MAX) {
                     return Err("That training dataset archive is too large to send (2 GB max)".into());
+                }
+                Ok(temp)
+            }
+            "3d.run" => {
+                if !services.models_3d {
+                    return Err(off("3D models"));
+                }
+                if blobs.len() != 1 {
+                    return Err("A 3D model is made from one picture".into());
+                }
+                if blobs[0].size > GEN_FILE_MAX {
+                    return Err("That picture is too large to send".into());
                 }
                 Ok(temp)
             }
@@ -583,6 +606,8 @@ impl Handler for HostHandler {
             "llm.ask" => Some("AI chat"),
             "gen.run" => Some(if backend.gen_is_video(&call.body) == Some(true) { "Generating a video" } else { "Generating an image" }),
             "train.run" => Some("Training Krea 2 LoRA"),
+            "3d.run" => Some("Making a 3D model"),
+            "gen.lora_put" => Some("Adding a LoRA"),
             "files.send" => Some("Sending files"),
             _ => None,
         };
@@ -595,7 +620,9 @@ impl Handler for HostHandler {
             "gen.run" => backend.gen_run(&call),
             "gen.thumbs" => backend.gen_thumbs(&call),
             "gen.lora_info" => backend.gen_lora_info(&call),
+            "gen.lora_put" => backend.take_lora(&call),
             "train.run" => backend.train_run(&call),
+            "3d.run" => backend.make_3d(&call),
             "files.offer" => {
                 let (background, unasked) = {
                     let c = self.shared.config.lock().unwrap_or_else(|e| e.into_inner());

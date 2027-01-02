@@ -738,7 +738,6 @@ pub(crate) fn decode_small(path: &Path, max_edge: u32) -> Option<image::RgbImage
 
 /// `path` as a view of its own shows it (Pixal3D's picture): upright, no
 /// bigger than `max_edge`, see-through where it is. `None` if it can't be read.
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn decode_view(path: &Path, max_edge: u32) -> Option<egui::ColorImage> {
     static GATE: Semaphore = Semaphore::new(1);
     decode_still(path, max_edge, &GATE)

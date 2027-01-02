@@ -36,6 +36,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) use files::is_plain_name;
 pub(crate) use peer::{BlobSrc, Call, CallEvent, HostInfo, Incoming, Peer, Services};
 
 use crate::theme::{MUTED, TEXT};
@@ -65,6 +66,10 @@ pub struct LinkSettings {
     pub share_video: bool,
     pub share_files: bool,
     pub share_training: bool,
+    /// Make 3D models (Pixal3D) for paired devices.
+    pub share_3d: bool,
+    /// Paired devices can add their LoRAs to this PC's.
+    pub share_loras: bool,
     /// Save files from paired devices without asking.
     pub accept_files_unasked: bool,
     /// Keep hosting (in the background) when the app is closed.
@@ -80,6 +85,8 @@ pub struct LinkSettings {
     pub use_gen: bool,
     /// Offload AI LoRA training to the host (or highest-VRAM paired PC on Link).
     pub use_training: bool,
+    /// Make 3D models (Pixal3D) on the host, where it has that set up.
+    pub use_3d: bool,
     /// Where files from the other PC are saved ("" = the default folder).
     pub received_folder: String,
 }
@@ -94,6 +101,8 @@ impl Default for LinkSettings {
             share_video: true,
             share_files: true,
             share_training: true,
+            share_3d: true,
+            share_loras: true,
             accept_files_unasked: false,
             background: false,
             autostart: false,
@@ -101,6 +110,7 @@ impl Default for LinkSettings {
             use_chat: true,
             use_gen: true,
             use_training: true,
+            use_3d: true,
             received_folder: String::new(),
         }
     }
@@ -142,8 +152,23 @@ pub(crate) fn job_dir(kind: &str) -> PathBuf {
     temp_dir().join(format!("{kind}-{}", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
 }
 
-/// Image and video generation exist here (not on macOS).
-const GEN_AVAILABLE: bool = cfg!(not(target_os = "macos"));
+/// This computer can run the image, video, 3D and training models itself. They
+/// need an NVIDIA or AMD card, which no Mac has: there the views are the same,
+/// and what they make is made on a PC connected here ([`missing`] says what
+/// that takes).
+pub(crate) fn runs_here() -> bool {
+    #[cfg(test)]
+    if let Some(here) = RUNS_HERE_FOR_TEST.get() {
+        return here;
+    }
+    cfg!(not(target_os = "macos"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`runs_here`] answers in a test that sets it.
+    pub(crate) static RUNS_HERE_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Where a host's LoRA / embedding previews are cached on a receiver.
 pub(crate) fn host_cache_dir(key: &[u8]) -> PathBuf {
@@ -165,10 +190,12 @@ fn host_config(s: &LinkSettings, background: bool) -> host::HostConfig {
         port: s.port,
         services: Services {
             chat: s.share_chat,
-            images: s.share_images && GEN_AVAILABLE,
-            video: s.share_video && GEN_AVAILABLE,
+            images: s.share_images && runs_here(),
+            video: s.share_video && runs_here(),
             files: s.share_files,
-            training: s.share_training && GEN_AVAILABLE,
+            training: s.share_training && runs_here(),
+            models_3d: s.share_3d && runs_here(),
+            loras: s.share_loras && runs_here(),
         },
         accept_files_unasked: s.accept_files_unasked,
         background,
@@ -210,6 +237,25 @@ pub(crate) trait Backend: Send + Sync + 'static {
         let _ = call;
         Err("AI training isn't available on this host".into())
     }
+    /// Can a LoRA called `name`, `size` bytes, be put on this host? Asked
+    /// before it's sent; `Err` says why not.
+    fn lora_room(&self, name: &str, size: u64) -> Result<(), String> {
+        let _ = (name, size);
+        Err("This host doesn't take LoRAs".into())
+    }
+    /// Put the LoRA a device sent with this host's own.
+    fn take_lora(&self, call: &Incoming) -> Result<Value, String> {
+        let _ = call;
+        Err("This host doesn't take LoRAs".into())
+    }
+    /// Whether this host has Pixal3D set up.
+    fn ready_3d(&self) -> bool {
+        false
+    }
+    fn make_3d(&self, call: &Incoming) -> Result<Value, String> {
+        let _ = call;
+        Err("Making 3D models isn't available on this host".into())
+    }
 }
 
 /// The real thing: this app's chat model and generators.
@@ -241,15 +287,7 @@ impl Backend for AppBackend {
     }
 
     fn gen_is_video(&self, body: &Value) -> Option<bool> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            crate::generate::remote_is_video(body)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = body;
-            None
-        }
+        crate::generate::remote_is_video(body)
     }
 
     fn llm_ask(&self, call: &Incoming) -> Result<Value, String> {
@@ -257,50 +295,19 @@ impl Backend for AppBackend {
     }
 
     fn gen_catalog(&self) -> Result<Value, String> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            crate::generate::remote_catalog()
-        }
-        #[cfg(target_os = "macos")]
-        {
-            Err("Generation isn't available on macOS".into())
-        }
+        crate::generate::remote_catalog()
     }
 
     fn gen_run(&self, call: &Incoming) -> Result<Value, String> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            crate::generate::remote_run(call, &self.ctx)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = call;
-            Err("Generation isn't available on macOS".into())
-        }
+        crate::generate::remote_run(call, &self.ctx)
     }
 
     fn gen_thumbs(&self, call: &Incoming) -> Result<Value, String> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            crate::generate::remote_thumbs(call, &self.ctx)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = call;
-            Err("Generation isn't available on macOS".into())
-        }
+        crate::generate::remote_thumbs(call, &self.ctx)
     }
 
     fn gen_lora_info(&self, call: &Incoming) -> Result<Value, String> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            crate::generate::remote_lora_info(call)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = call;
-            Err("Generation isn't available on macOS".into())
-        }
+        crate::generate::remote_lora_info(call)
     }
 
     fn gpu_info(&self) -> (Option<String>, f32, f32) {
@@ -313,15 +320,23 @@ impl Backend for AppBackend {
     }
 
     fn train_run(&self, call: &Incoming) -> Result<Value, String> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            crate::train::serve_remote(call, &self.ctx)
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let _ = call;
-            Err("AI training isn't available on macOS".into())
-        }
+        crate::train::serve_remote(call, &self.ctx)
+    }
+
+    fn lora_room(&self, name: &str, size: u64) -> Result<(), String> {
+        crate::generate::remote_lora_room(name, size)
+    }
+
+    fn take_lora(&self, call: &Incoming) -> Result<Value, String> {
+        crate::generate::remote_take_lora(call)
+    }
+
+    fn ready_3d(&self) -> bool {
+        crate::pixal3d::is_ready()
+    }
+
+    fn make_3d(&self, call: &Incoming) -> Result<Value, String> {
+        crate::pixal3d::remote_run(call, &self.ctx)
     }
 }
 
@@ -348,6 +363,7 @@ struct ReceiverView {
     use_chat: bool,
     use_gen: bool,
     use_training: bool,
+    use_3d: bool,
 }
 
 static RECEIVER: Mutex<Option<ReceiverView>> = Mutex::new(None);
@@ -376,10 +392,17 @@ impl TrainingHost {
         self.paired && self.shares_training && self.vram_gb >= crate::train::gpu::MIN_KREA2_VRAM_GB
     }
 
+    /// Whether its GPU is a graphics card: one built into the processor
+    /// shares the PC's memory, and is far slower whatever it has of that.
+    pub fn has_card(&self) -> bool {
+        !self.gpu_name.as_deref().is_some_and(crate::train::gpu::shares_memory)
+    }
+
     pub fn gpu_label(&self) -> String {
-        match self.gpu_name.as_deref().map(crate::train::gpu::short_gpu_name) {
-            Some(g) if self.vram_gb > 0.1 => format!("{g} · {:.0} GB VRAM", self.vram_gb),
-            Some(g) => g.to_string(),
+        use crate::train::gpu::{memory_label, short_gpu_name};
+        match self.gpu_name.as_deref() {
+            Some(g) if self.vram_gb > 0.1 => format!("{} · {}", short_gpu_name(g), memory_label(Some(g), self.vram_gb)),
+            Some(g) => short_gpu_name(g).to_string(),
             None if self.vram_gb > 0.1 => format!("{:.0} GB VRAM", self.vram_gb),
             None => "Unknown GPU".into(),
         }
@@ -500,13 +523,15 @@ pub(crate) fn probe_training_hosts(port: u16) -> Vec<TrainingHost> {
     out
 }
 
-/// Sort candidate training hosts with eligible paired hosts first, ordered by
-/// highest total VRAM descending (tie-breaking on free VRAM, then readiness).
+/// Sort candidate training hosts with eligible paired hosts first, graphics
+/// cards before GPUs that share the PC's memory, ordered by highest total VRAM
+/// descending (tie-breaking on free VRAM, then readiness).
 pub(crate) fn sort_training_hosts(hosts: &mut [TrainingHost]) {
     hosts.sort_by(|a, b| {
         b.eligible()
             .cmp(&a.eligible())
             .then_with(|| b.paired.cmp(&a.paired))
+            .then_with(|| b.has_card().cmp(&a.has_card()))
             .then_with(|| b.vram_gb.total_cmp(&a.vram_gb))
             .then_with(|| b.vram_free_gb.total_cmp(&a.vram_free_gb))
             .then_with(|| b.training_ready.cmp(&a.training_ready))
@@ -515,11 +540,13 @@ pub(crate) fn sort_training_hosts(hosts: &mut [TrainingHost]) {
 }
 
 /// Pick the paired Link host with the **most VRAM** that shares AI training
-/// and has at least `MIN_KREA2_VRAM_GB` VRAM.
+/// and has at least `MIN_KREA2_VRAM_GB` VRAM; a graphics card before any GPU
+/// that shares the PC's memory.
 pub(crate) fn pick_best_training_host(hosts: &[TrainingHost]) -> Option<&TrainingHost> {
     hosts.iter().filter(|h| h.eligible()).max_by(|a, b| {
-        a.vram_gb
-            .total_cmp(&b.vram_gb)
+        a.has_card()
+            .cmp(&b.has_card())
+            .then_with(|| a.vram_gb.total_cmp(&b.vram_gb))
             .then_with(|| a.vram_free_gb.total_cmp(&b.vram_free_gb))
             .then_with(|| a.training_ready.cmp(&b.training_ready))
     })
@@ -572,10 +599,7 @@ pub fn finish_handover() {
     };
     while started.elapsed() < Duration::from_secs(30 * 60) && !background::installing() {
         h.shared.wind_down();
-        #[cfg(not(target_os = "macos"))]
         let comfy_busy = crate::generate::server_busy_if_ours();
-        #[cfg(target_os = "macos")]
-        let comfy_busy = false;
         if !working(&h) && !comfy_busy {
             break;
         }
@@ -610,6 +634,59 @@ pub(crate) fn remote_gen(video: bool) -> Option<(Arc<Peer>, String)> {
     let v = r.as_ref()?;
     let shared = if video { v.info.services.video } else { v.info.services.images };
     (v.use_gen && shared && !v.peer.is_closed()).then(|| (v.peer.clone(), v.info.name.clone()))
+}
+
+/// `peer`, the host, takes LoRAs. (False too for one that can't yet.)
+pub(crate) fn takes_loras(peer: &Peer) -> bool {
+    let r = RECEIVER.lock().unwrap_or_else(|e| e.into_inner());
+    r.as_ref().is_some_and(|v| v.peer.key == peer.key && v.info.services.loras)
+}
+
+/// The host 3D models are made on, and whether it has Pixal3D set up.
+pub(crate) fn remote_3d() -> Option<(Arc<Peer>, String, bool)> {
+    let r = RECEIVER.lock().unwrap_or_else(|e| e.into_inner());
+    let v = r.as_ref()?;
+    (v.use_3d && v.info.services.models_3d && !v.peer.is_closed())
+        .then(|| (v.peer.clone(), v.info.name.clone(), v.info.ready_3d))
+}
+
+/// What only runs on a PC with a graphics card, for [`missing`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Make {
+    Images,
+    Video,
+    Models3D,
+}
+
+/// What is missing for `what` to be made on another PC, where this computer
+/// can't make it itself ([`runs_here`]).
+pub(crate) fn missing(what: Make) -> String {
+    let r = RECEIVER.lock().unwrap_or_else(|e| e.into_inner());
+    let host = r.as_ref().filter(|v| !v.peer.is_closed());
+    why_not(what, host.map(|v| (v.info.name.as_str(), v.info.services, if what == Make::Models3D { v.use_3d } else { v.use_gen })))
+}
+
+/// See [`missing`]. `host`: its name, what it shares, and whether this computer
+/// is set to use it for `what`.
+fn why_not(what: Make, host: Option<(&str, Services, bool)>) -> String {
+    let Some((name, shares, uses)) = host else {
+        return "Connect to a PC with a graphics card in Settings → Link.".to_string();
+    };
+    let (shared, title, switch) = match what {
+        Make::Images => (shares.images, "image generation", "Image and video generation"),
+        Make::Video => (shares.video, "video generation", "Image and video generation"),
+        Make::Models3D => (shares.models_3d, "3D models", "3D models"),
+    };
+    if !shared {
+        // (One from before 3D models were shared can't say that it doesn't.)
+        let or = if what == Make::Models3D { ", or update the app there" } else { "" };
+        format!("{name} doesn't share {title}. Turn it on in Settings → Link on that PC{or}.")
+    } else if !uses {
+        format!("Turn on \"{switch}\" in Settings → Link to use {name}.")
+    } else {
+        // (It went a moment ago.)
+        format!("Connecting to {name} again…")
+    }
 }
 
 /// The host's chat model label, while the chat runs there.
@@ -686,9 +763,10 @@ pub struct LinkState {
     /// When loading the identity last failed (tried again every 10 s while
     /// Link is on: a key file locked for a moment by a virus scanner).
     identity_failed: Option<Instant>,
-    /// Host: the chat model its devices were last told about, and when it
-    /// was last checked (a model set up or picked in AI Model reaches them).
-    told_model: Option<(Option<String>, bool)>,
+    /// Host: the chat model its devices were last told about, whether 3D
+    /// models can be made here, and when that was last checked (what's set up
+    /// or picked here reaches them).
+    told_model: Option<(Option<String>, bool, bool)>,
     model_checked: Option<Instant>,
 }
 
@@ -801,7 +879,7 @@ impl LinkState {
             && self.model_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(2))
         {
             self.model_checked = Some(Instant::now());
-            let now = (self.backend.chat_model(), self.backend.chat_thinks());
+            let now = (self.backend.chat_model(), self.backend.chat_thinks(), self.backend.ready_3d());
             if self.told_model.as_ref().is_some_and(|told| *told != now) {
                 h.shared.announce();
             }
@@ -919,7 +997,14 @@ impl LinkState {
         let view = self.client.as_ref().and_then(|c| {
             let peer = c.shared.peer()?;
             let info = c.shared.info()?;
-            Some(ReceiverView { peer, info, use_chat: s.use_chat, use_gen: s.use_gen, use_training: s.use_training })
+            Some(ReceiverView {
+                peer,
+                info,
+                use_chat: s.use_chat,
+                use_gen: s.use_gen,
+                use_training: s.use_training,
+                use_3d: s.use_3d,
+            })
         });
         *RECEIVER.lock().unwrap_or_else(|e| e.into_inner()) = view;
     }
@@ -1300,7 +1385,7 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
         };
         toggle_row(ui, "AI chat", Some(&chat_sub), &mut settings.link.share_chat);
         row_sep(ui);
-        if GEN_AVAILABLE {
+        if runs_here() {
             toggle_row(
                 ui,
                 "Image generation",
@@ -1310,6 +1395,13 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
             row_sep(ui);
             toggle_row(ui, "Video generation", Some("LTX, Wan, and MiniMax H3."), &mut settings.link.share_video);
             row_sep(ui);
+            toggle_row(
+                ui,
+                "LoRA uploads",
+                Some("Let paired devices add their LoRAs to this PC's, to generate with them here."),
+                &mut settings.link.share_loras,
+            );
+            row_sep(ui);
             let local_gpu = crate::train::gpu::cached_local_gpu();
             let train_sub = if local_gpu.can_train_krea2() {
                 format!("Let lower-VRAM PCs train Krea 2 LoRAs on this GPU ({}).", local_gpu.label())
@@ -1317,8 +1409,16 @@ fn host_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link: &m
                 format!("Share Krea 2 LoRA training ({}).", local_gpu.label())
             };
             toggle_row(ui, "AI training", Some(&train_sub), &mut settings.link.share_training);
+            row_sep(ui);
+            let sub_3d = if link.backend.ready_3d() {
+                "Pixal3D makes 3D models from their pictures on this GPU."
+            } else {
+                "Needs Pixal3D's Setup Requirements run here first."
+            };
+            toggle_row(ui, "3D models", Some(sub_3d), &mut settings.link.share_3d);
         } else {
-            row(ui, "Image, video & AI training", Some("Not available on macOS."), |_| {});
+            let sub = "Need a PC with an NVIDIA or AMD card. To use one from here, pick Receiver above.";
+            row(ui, "Image, video, 3D & AI training", Some(sub), |_| {});
         }
         row_sep(ui);
         toggle_row(
@@ -1533,12 +1633,15 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
                 if i.services.training {
                     shares.push("AI training");
                 }
+                if i.services.models_3d {
+                    shares.push("3D models");
+                }
                 if i.services.files {
                     shares.push("files");
                 }
                 let what = if shares.is_empty() { "nothing right now".to_string() } else { shares.join(", ") };
                 let gpu_note = match &i.gpu_name {
-                    Some(g) if i.vram_gb > 0.1 => format!(" ({g} · {:.0} GB VRAM)", i.vram_gb),
+                    Some(g) if i.vram_gb > 0.1 => format!(" ({g} · {})", crate::train::gpu::memory_label(Some(g), i.vram_gb)),
                     _ => String::new(),
                 };
                 row(ui, &format!("Connected to {}", i.name), Some(&format!("Shares: {what}{gpu_note}.")), |ui| {
@@ -1596,7 +1699,8 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
             "Offloads Krea 2 training automatically when this PC doesn't have enough VRAM.".to_string()
         } else if i.services.training {
             if i.vram_gb > 0.1 {
-                format!("Trains Krea 2 LoRAs on {} ({:.0} GB VRAM); auto-picks the highest-VRAM paired PC.", i.name, i.vram_gb)
+                let memory = crate::train::gpu::memory_label(i.gpu_name.as_deref(), i.vram_gb);
+                format!("Trains Krea 2 LoRAs on {} ({memory}); auto-picks the highest-VRAM paired PC.", i.name)
             } else {
                 format!("Trains Krea 2 LoRAs on {} when needed.", i.name)
             }
@@ -1604,7 +1708,19 @@ fn receiver_ui(ui: &mut egui::Ui, settings: &mut crate::settings::Settings, link
             "Not shared by the host.".to_string()
         };
         toggle_row(ui, "AI training", Some(&train_sub), &mut settings.link.use_training);
-        hint(ui, "Off runs locally on this PC. Traffic to the host is end-to-end encrypted and never stored there.");
+        row_sep(ui);
+        let sub_3d = if info.is_none() {
+            "When the host shares them."
+        } else if !i.services.models_3d {
+            "Not shared by the host."
+        } else if i.ready_3d {
+            "Pixal3D runs on the host."
+        } else {
+            "The host hasn't set up Pixal3D."
+        };
+        toggle_row(ui, "3D models", Some(sub_3d), &mut settings.link.use_3d);
+        let off = if runs_here() { "Off runs locally on this PC. " } else { "" };
+        hint(ui, &format!("{off}Traffic to the host is end-to-end encrypted, and only the LoRAs you upload stay there."));
     });
 
     let hosts = link.trust.hosts.clone();
@@ -1741,7 +1857,7 @@ pub fn offer_prompt(ctx: &egui::Context, link: &mut LinkState) {
     }
 }
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     let b = bytes as f64;
     if b >= 1e9 {
         format!("{:.1} GB", b / 1e9)

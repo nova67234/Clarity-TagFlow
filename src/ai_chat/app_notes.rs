@@ -119,12 +119,9 @@ fn prompt(ui: &mut egui::Ui, text: &str, done: bool) -> bool {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            // (Text to Image isn't in the macOS build.)
-            if cfg!(not(target_os = "macos")) {
-                let tip = "Put this prompt in Text to Image, on Krea 2, and open it. That leaves the chat and frees \
-                           its model, so Krea 2 has the graphics card.";
-                taken = crate::scan::pill(ui, super::TO_IMAGE, Pill::Outline, None, true).on_hover_text(tip).clicked();
-            }
+            let tip = "Put this prompt in Text to Image, on Krea 2, and open it. That leaves the chat and frees its \
+                       model, so Krea 2 has the graphics card.";
+            taken = crate::scan::pill(ui, super::TO_IMAGE, Pill::Outline, None, true).on_hover_text(tip).clicked();
             let copy = egui::include_image!("../../icons/copy.svg");
             if super::msg_icon_button(ui, copy, 15.0, "Copy the prompt", true).clicked() {
                 ui.ctx().copy_text(text.to_string());
@@ -431,7 +428,6 @@ mod tests {
 
     /// A prompt for Krea 2 is there to read, and its button takes it to Text
     /// to Image — and nothing else does.
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn a_prompt_is_taken_to_text_to_image_by_a_click() {
         let text = "A red fox stands in deep snow at the edge of a pine forest, its breath steaming in the cold. ".repeat(4);

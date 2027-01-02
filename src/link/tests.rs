@@ -83,6 +83,28 @@ impl Backend for Fake {
     fn gen_lora_info(&self, _call: &Incoming) -> Result<Value, String> {
         Ok(json!({}))
     }
+
+    fn lora_room(&self, name: &str, size: u64) -> Result<(), String> {
+        crate::generate::room_in(&self.dir.join("loras"), name, size)
+    }
+
+    fn take_lora(&self, call: &Incoming) -> Result<Value, String> {
+        let (name, path) = &call.blobs[0];
+        crate::generate::take_in(&self.dir.join("loras"), name, path)?;
+        Ok(json!({}))
+    }
+
+    fn ready_3d(&self) -> bool {
+        true
+    }
+
+    /// The picture back as the model, once the job's settings are fine.
+    fn make_3d(&self, call: &Incoming) -> Result<Value, String> {
+        let seed = crate::pixal3d::seed_for_test(&call.body)?;
+        call.event(json!({ "line": format!("Sampling with seed {seed}") }));
+        call.blob("model.glb", &call.blobs[0].1)?;
+        Ok(json!({ "ok": true }))
+    }
 }
 
 fn pattern(n: usize) -> Vec<u8> {
@@ -134,7 +156,7 @@ fn side(name: &str) -> Side {
 }
 
 fn all_shared() -> Services {
-    Services { chat: true, images: true, video: true, files: true, training: true }
+    Services { chat: true, images: true, video: true, files: true, training: true, models_3d: true, loras: true }
 }
 
 fn start_host(h: &Side, port: u16, services: Services, accept_files_unasked: bool) -> Host {
@@ -359,7 +381,7 @@ fn calls_stream_events_and_files_both_ways() {
 fn what_the_host_doesnt_share_is_refused() {
     let (h, r) = (side("share_h"), side("share_r"));
     let port = free_port();
-    let host = start_host(&h, port, Services { chat: false, images: true, video: false, files: false, training: false }, false);
+    let host = start_host(&h, port, Services { images: true, ..Default::default() }, false);
     let c = pair(&host, &r, port);
     let peer = c.shared.peer().unwrap();
     let dir = r.dir.join("incoming");
@@ -468,6 +490,78 @@ fn files_go_both_ways_with_their_tags() {
     let events = sender.join().unwrap();
     assert!(matches!(events.as_slice(), [FileEvent::NotSent { .. }]), "{events:?}");
     assert!(!r.dir.join("received").join("other.mp4").exists());
+    c.stop();
+}
+
+/// A 3D model is made on the host from the picture sent there: its log and
+/// then the model come back, and jobs that aren't fine don't run.
+#[test]
+fn a_3d_model_is_made_on_the_host() {
+    let (h, r) = (side("3d_h"), side("3d_r"));
+    let port = free_port();
+    let host = start_host(&h, port, all_shared(), false);
+    let c = pair(&host, &r, port);
+    assert!(c.shared.info().unwrap().ready_3d);
+    let peer = c.shared.peer().unwrap();
+    let (picture, out) = (r.dir.join("a cat.png"), r.dir.join("outputs").join("a cat_7.glb"));
+    std::fs::write(&picture, pattern(90_000)).unwrap();
+
+    let (ok, log) = crate::pixal3d::run_for_test(&peer, &picture, &out);
+    assert!(ok, "{log:?}");
+    assert!(log.iter().any(|l| l == "Sampling with seed 7"), "{log:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), pattern(90_000));
+
+    // Settings no view can have set.
+    for bad in [json!({ "resolution": 9000 }), json!({ "shape": { "steps": 100_000, "guidance": 3.0 } }), json!("none")] {
+        let blob = BlobSrc::File { name: "a.png".into(), path: picture.clone() };
+        let mut call = peer.call("3d.run", json!({ "settings": bad }), vec![blob], &r.dir.join("temp")).unwrap();
+        assert!(super::finish_call(&mut call, &|| false, &mut |_| {}).is_err(), "{bad} was taken");
+    }
+
+    // Not shared, it says so.
+    let mut some = all_shared();
+    some.models_3d = false;
+    host.shared.config.lock().unwrap().services = some;
+    let (ok, log) = crate::pixal3d::run_for_test(&peer, &picture, &r.dir.join("no.glb"));
+    assert!(!ok && log.iter().any(|l| l.contains("HOST doesn't share 3D models")), "{log:?}");
+    c.stop();
+}
+
+/// A LoRA goes to the host whole, counted as it goes; one that's there
+/// already, or was called off, or isn't wanted, doesn't.
+#[test]
+fn a_lora_is_uploaded_to_the_host() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let (h, r) = (side("lora_h"), side("lora_r"));
+    let port = free_port();
+    let host = start_host(&h, port, all_shared(), false);
+    let c = pair(&host, &r, port);
+    let peer = c.shared.peer().unwrap();
+    let path = r.dir.join("mine.safetensors");
+    let bytes = crate::generate::lora_bytes(3_000_000);
+    std::fs::write(&path, &bytes).unwrap();
+    let there = |name: &str| h.dir.join("work").join("loras").join(name);
+    let send = |name: &str, stopped: bool| {
+        let sent = Arc::new(AtomicU64::new(0));
+        let result = crate::generate::send_lora(&peer, name, &path, &sent, &Arc::new(AtomicBool::new(stopped)));
+        (result, sent.load(Ordering::SeqCst))
+    };
+
+    assert_eq!(send("mine.safetensors", false), (Ok(()), bytes.len() as u64));
+    assert_eq!(std::fs::read(there("mine.safetensors")).unwrap(), bytes);
+    let (again, _) = send("Mine.safetensors", false);
+    assert!(again.as_ref().is_err_and(|why| why.contains("already has a LoRA called Mine")), "{again:?}");
+    assert!(send("../out.safetensors", false).0.is_err());
+    let (off, gone) = send("off.safetensors", true);
+    assert!(off.is_err() && gone == 0, "{off:?}");
+    // The connection is as good as before.
+    assert_eq!(send("next.safetensors", false).0, Ok(()));
+    assert!(!there("off.safetensors").exists());
+
+    host.shared.config.lock().unwrap().services.loras = false;
+    let (unwanted, _) = send("late.safetensors", false);
+    assert!(unwanted.as_ref().is_err_and(|why| why.contains("HOST doesn't share LoRA uploads")), "{unwanted:?}");
+    assert!(!there("late.safetensors").exists());
     c.stop();
 }
 
