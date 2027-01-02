@@ -3660,6 +3660,8 @@ mod tests {
     /// what a PC with a card of its own sends its training to.
     #[test]
     fn a_graphics_card_goes_before_shared_memory() {
+        // (As on a PC, also where the tests run on a Mac.)
+        crate::link::RUNS_HERE_FOR_TEST.set(Some(true));
         let radeon = "AMD Radeon(TM) 8060S Graphics";
         let host = |name: &str, gpu: &str, vram_gb: f32| crate::link::TrainingHost {
             key: name.into(),
@@ -3703,6 +3705,8 @@ mod tests {
 
     #[test]
     fn most_vram_mode_picks_bigger_link_pc_even_when_local_can_train() {
+        // (As on a PC, also where the tests run on a Mac.)
+        crate::link::RUNS_HERE_FOR_TEST.set(Some(true));
         let mut st = TrainState::new();
         st.local_gpu = LocalGpu {
             name: Some("RTX 4070".into()),
